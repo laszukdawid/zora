@@ -46,7 +46,7 @@ plugin exits on stdin/fd EOF
 
 | Message | Fields | Notes |
 |---|---|---|
-| `segment` | `seq, generation, session, start_ns, end_ns, text` | Final results only, never revised. Requires `end_ns ≥ start_ns`, both within `[now − 15 min, now + 1 s]`. |
+| `segment` | `seq, generation, session, start_ns, end_ns, text`, optional `voice: {min, max}`, `playback` | Final results only, never revised. Requires `end_ns ≥ start_ns`, both within `[now − 15 min, now + 1 s]`. `voice` is the lowest and highest similarity to the enrolled owner's voice over the segment (omitted when unscored); `playback: true` means this machine's speakers were playing meanwhile. |
 | `gap` | `seq, generation, at_ns, reason` | Audio continuity was lost (dropped audio, device change, sleep/wake, engine error). |
 | `status` | `seq, generation, ready, reason` | e.g. model missing. |
 | `partial` | `seq, generation, session, text, epoch` | Optional live, unfinished text (at most ~4/s). The core uses it **only** to show the "listening" notification early; it never affects commands and may be dropped under load. `epoch` is the listening epoch in force when the audio was captured; the core drops a partial whose epoch isn't the current one, or that has none. |

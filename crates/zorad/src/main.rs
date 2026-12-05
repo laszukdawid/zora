@@ -35,7 +35,8 @@ const USAGE: &str = "usage: zorad <command> [options]
   resume                    Start listening again.
   settings [set <json>] [--dry-run]
                             Print, or change, the settings the menu bar edits, as JSON: wakeNames,
-                            phrases {start,end,cancel}, harness (claude, codex, pi or custom),
+                            phrases {start,end,cancel}, voice {commands,threshold,blockWhilePlaying},
+                            harness (claude, codex, pi or custom),
                             customCommand (e.g. `opencode run {prompt}`) and workspace (of the
                             default harness). An `expect` object with the values you loaded refuses
                             (exit 3) if they changed.
@@ -228,7 +229,11 @@ fn cmd_transcript(rest: &[String]) -> i32 {
         } else {
             ""
         };
-        println!("{h:02}:{m:02}:{sec:02}Z{tag} {}", seg.text);
+        let who = match seg.speaker.as_str() {
+            "unknown" => String::new(),
+            s => format!(" [{s}]"),
+        };
+        println!("{h:02}:{m:02}:{sec:02}Z{who}{tag} {}", seg.text);
     }
     0
 }
@@ -393,8 +398,18 @@ struct SettingsChange {
     harness: Option<String>,
     /// The command line of the `custom` harness.
     custom_command: Option<String>,
+    /// Owner voice settings; only the fields given change.
+    voice: Option<VoiceChange>,
     /// The values the editor loaded for the fields it changes; the change is refused if the file differs.
     expect: Option<SettingsExpect>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct VoiceChange {
+    commands: Option<String>,
+    threshold: Option<f64>,
+    block_while_playing: Option<bool>,
 }
 
 #[derive(serde::Deserialize)]
@@ -510,6 +525,7 @@ fn settings_json(config: &Config, path: &std::path::Path, dry_run: bool) -> serd
         "configPath": path,
         "locale": config.locale,
         "dictationBundleIDs": config.dictation.bundle_ids,
+        "voice": config.voice,
         "problems": checked.validate(),
     })
 }
@@ -603,6 +619,21 @@ fn apply_settings(
             if let Some(new) = new {
                 doc["phrases"][key] = json!(clean_list(new));
             }
+        }
+    }
+    if let Some(v) = change.voice {
+        if !doc["voice"].is_object() {
+            doc["voice"] = json!({});
+        }
+        if let Some(c) = v.commands {
+            doc["voice"]["commands"] = json!(c);
+        }
+        if let Some(t) = v.threshold {
+            // Two decimals: the slider and the enrolment don't need more, and the file stays readable.
+            doc["voice"]["threshold"] = json!((t * 100.0).round() / 100.0);
+        }
+        if let Some(b) = v.block_while_playing {
+            doc["voice"]["blockWhilePlaying"] = json!(b);
         }
     }
     // The agent first, so a folder in the same change lands on the agent it was chosen for.
@@ -783,7 +814,7 @@ fn cmd_simulate(path: Option<PathBuf>, rest: &[String]) -> i32 {
                             capturing: s.is_dictating(),
                         });
                     }
-                    Effect::Store { segment, kind } => println!(
+                    Effect::Store { segment, kind, .. } => println!(
                         "{:7.2}  {}{}",
                         (segment.start - base) as f64 / 1e9,
                         if kind.as_str() == "dictation" {
@@ -881,6 +912,8 @@ fn cmd_simulate(path: Option<PathBuf>, rest: &[String]) -> i32 {
                     start: at(t),
                     end: at(t + 1.0),
                     text: tail.to_string(),
+                    voice: None,
+                    playback: false,
                 };
                 run(&mut c, Input::Segment(seg), clock);
             }

@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import ZoraMac
 
 /// Names, coding agent, project folder and phrases. Reads and writes through `zorad settings`, which validates the change;
 /// the running core picks it up within a second.
@@ -72,6 +73,10 @@ final class SettingsModel {
     var start = ""
     var end = ""
     var cancel = ""
+    var ownerOnly = false
+    var threshold = 0.5
+    var ignoreWhilePlaying = true
+    var enrolled = false
     var problems: [String] = []
     var error: String?
     var loaded = false
@@ -150,6 +155,13 @@ final class SettingsModel {
             change["phrases"] = phrases
             expect["phrases"] = oldPhrases
         }
+        if let v = original.voice {
+            var voice: [String: Any] = [:]
+            if ownerOnly != (v.commands == "owner") { voice["commands"] = ownerOnly ? "owner" : "anyone" }
+            if abs(threshold - Double(v.threshold)) > 0.001 { voice["threshold"] = threshold }
+            if ignoreWhilePlaying != v.blockWhilePlaying { voice["blockWhilePlaying"] = ignoreWhilePlaying }
+            if !voice.isEmpty { change["voice"] = voice }
+        }
         guard !change.isEmpty else { return close() }
         guard let json = Self.json(change.merging(["expect": expect]) { a, _ in a }) else { return }
         busy = true
@@ -189,6 +201,10 @@ final class SettingsModel {
         end = s.phrases.end.joined(separator: "\n")
         cancel = s.phrases.cancel.joined(separator: "\n")
         problems = s.problems
+        ownerOnly = s.voice?.commands == "owner"
+        threshold = (Double(s.voice?.threshold ?? 0.5) * 100).rounded() / 100
+        ignoreWhilePlaying = s.voice?.blockWhilePlaying ?? true
+        enrolled = VoiceProfile.load() != nil
     }
 
     private static func json(_ object: [String: Any]) -> String? {
@@ -297,6 +313,31 @@ struct SettingsView: View {
                     }
                 }
 
+                Section {
+                    Toggle("Only my voice runs commands", isOn: $model.ownerOnly)
+                        .disabled(!model.enrolled && !model.ownerOnly)
+                    if model.ownerOnly {
+                        LabeledContent("Match needed") {
+                            HStack {
+                                Slider(value: $model.threshold, in: 0.1...0.8, step: 0.05)
+                                    .accessibilityLabel("Match needed")
+                                    .accessibilityValue(String(format: "%.2f", model.threshold))
+                                Text(String(format: "%.2f", model.threshold)).monospacedDigit()
+                            }
+                        }
+                        Toggle("Ignore speech while the speakers play", isOn: $model.ignoreWhilePlaying)
+                    }
+                } header: {
+                    Text("Voice (experimental)")
+                } footer: {
+                    Text(!model.enrolled
+                         ? "Run `zora voice enroll` in Terminal first: about a minute of your voice, kept on this Mac."
+                         : model.ownerOnly
+                         ? "Lower it if Zora misses you; raise it if it reacts to other people. `zora voice score <recording>` shows your scores."
+                         : "Others nearby can't start or add to your commands. Re-enroll with `zora voice enroll`.")
+                        .foregroundStyle(.secondary)
+                }
+
                 if !model.problems.isEmpty {
                     Section("Needs attention") {
                         ForEach(model.problems, id: \.self) { Text($0).foregroundStyle(.orange) }
@@ -325,7 +366,7 @@ struct SettingsView: View {
             }
             .padding(20)
         }
-        .frame(width: 480, height: 640)
+        .frame(width: 480, height: 720)
         .onChange(of: model.loaded) { _, loaded in if loaded { nameFieldFocused = true } }
     }
 

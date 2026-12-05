@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 use tokio_util::codec::{FramedRead, LinesCodec};
 use zora_core::clock::{CLOCK_DOMAIN, MILLI, Ns, SECOND, now_ns};
 use zora_core::coordinator::Input;
-use zora_core::model::Segment;
+use zora_core::model::{Segment, VoiceScore};
 use zora_core::suppression::DictationSignal;
 
 pub const PROTOCOL: u32 = 1;
@@ -45,6 +45,10 @@ pub enum FromPlugin {
         start_ns: Ns,
         end_ns: Ns,
         text: String,
+        #[serde(default)]
+        voice: Option<VoiceScore>,
+        #[serde(default)]
+        playback: bool,
     },
     Gap {
         seq: u64,
@@ -884,6 +888,8 @@ async fn connected(
                 start_ns,
                 end_ns,
                 text,
+                voice,
+                playback,
                 ..
             } if transcript => {
                 if end_ns < start_ns || !ts_ok(start_ns, now) || !ts_ok(end_ns, now) {
@@ -896,6 +902,9 @@ async fn connected(
                     start: start_ns,
                     end: end_ns,
                     text,
+                    voice: voice
+                        .filter(|v| v.min.is_finite() && v.max.is_finite() && v.min <= v.max),
+                    playback,
                 })));
             }
             FromPlugin::Partial { text, epoch: e, .. } if transcript => {

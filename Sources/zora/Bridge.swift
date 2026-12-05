@@ -470,6 +470,29 @@ final class Bridge: @unchecked Sendable {
     }
 
     /// The pipeline's engine stopped on its own (a failed restart after a device change).
+    /// Loads the voiceprint now and again whenever `zora voice enroll` or `forget` changes it, so no restart is needed.
+    private func watchVoiceprint(_ pipeline: SpeechPipeline) {
+        let path = VoiceID.profileURL.path
+        func stamp() -> Date? { (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date }
+        func load() {
+            pipeline.voice = VoiceScorer.loadIfEnrolled()
+            if let p = pipeline.voice?.profile {
+                log.info("voice verification on (enrolled \(p.created, privacy: .public))")
+            } else {
+                log.info("voice verification off (no voiceprint)")
+            }
+        }
+        load()
+        Task.detached {
+            var last = stamp()
+            while true {
+                try? await Task.sleep(for: .seconds(3))
+                let now = stamp()
+                if now != last { last = now; load() }
+            }
+        }
+    }
+
     private func micLost(tag: CaptureTag?, reason: String) {
         onMic { [weak self] in
             guard let self, micRunning, runningTag == tag, let pipeline else { return }
@@ -557,7 +580,10 @@ final class Bridge: @unchecked Sendable {
             switch event {
             case .segment(let s):
                 // File input has no tag and is never paused.
-                self?.send(["t": "segment", "session": s.session, "start_ns": HostClock.nanos(s.start), "end_ns": HostClock.nanos(s.end), "text": s.text],
+                var msg: [String: Any] = ["t": "segment", "session": s.session, "start_ns": HostClock.nanos(s.start), "end_ns": HostClock.nanos(s.end), "text": s.text]
+                if let v = s.voice { msg["voice"] = ["min": v.min, "max": v.max] }
+                if s.playback { msg["playback"] = true }
+                self?.send(msg,
                            only: s.tag.map { .output($0) } ?? .any)
             case .gap(let reason, let at):
                 self?.send(["t": "gap", "at_ns": HostClock.nanos(at), "reason": reason])
@@ -573,6 +599,11 @@ final class Bridge: @unchecked Sendable {
             log.info("early wake enabled")
         }
         pipeline.onMicLost = { [weak self] tag, reason in self?.micLost(tag: tag, reason: reason) }
+        // Owner voice verification: scores go to the core, which decides (`voice` in the config).
+        watchVoiceprint(pipeline)
+        let playback = PlaybackMonitor()
+        playback.start()
+        pipeline.playback = playback
         lock.withLock { self.pipeline = pipeline }
         updateGrant(bump: false)
         if let file = options.audioFile {

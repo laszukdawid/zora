@@ -89,6 +89,9 @@ struct CoreSettings: Decodable, Sendable {
     var workspace: String
     var locale: String
     var dictationBundleIDs: [String]
+    struct Voice: Decodable, Sendable { var commands: String; var threshold: Float; var blockWhilePlaying: Bool }
+    /// Missing from an older core.
+    var voice: Voice?
     var problems: [String]
 
     static func decode(_ out: String) -> CoreSettings? {

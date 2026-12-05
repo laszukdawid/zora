@@ -10,6 +10,8 @@ pub struct StoredSegment {
     pub end: f64,
     pub text: String,
     pub kind: String,
+    /// "me", "them", "mixed" or "unknown" (see `voice` in the config).
+    pub speaker: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -38,7 +40,7 @@ pub struct CommandRow {
 
 pub struct Store {
     db: Connection,
-    pending: Vec<(i64, f64, f64, String, String)>,
+    pending: Vec<(i64, f64, f64, String, String, String)>,
     last_flush: Instant,
     failure: Option<String>,
 }
@@ -96,6 +98,14 @@ impl Store {
                         .map_err(|e| e.to_string())?;
                 }
             }
+            let exists: bool = db
+                .prepare("SELECT 1 FROM pragma_table_info('segments') WHERE name = 'speaker'")
+                .and_then(|mut s| s.exists([]))
+                .map_err(|e| e.to_string())?;
+            if !exists {
+                db.execute_batch("ALTER TABLE segments ADD COLUMN speaker TEXT")
+                    .map_err(|e| e.to_string())?;
+            }
             for side in ["-wal", "-shm"] {
                 set_mode(Path::new(&format!("{}{side}", path.display())), 0o600);
             }
@@ -109,13 +119,22 @@ impl Store {
         })
     }
 
-    pub fn append(&mut self, session: u64, start_wall: f64, end_wall: f64, text: &str, kind: &str) {
+    pub fn append(
+        &mut self,
+        session: u64,
+        start_wall: f64,
+        end_wall: f64,
+        text: &str,
+        kind: &str,
+        speaker: &str,
+    ) {
         self.pending.push((
             session as i64,
             start_wall,
             end_wall,
             text.to_string(),
             kind.to_string(),
+            speaker.to_string(),
         ));
         if self.pending.len() >= 32 {
             let _ = self.flush();
@@ -133,9 +152,9 @@ impl Store {
         let result = (|| -> rusqlite::Result<()> {
             let tx = self.db.transaction()?;
             {
-                let mut stmt = tx.prepare_cached("INSERT INTO segments(session,start_wall,end_wall,text,kind) VALUES(?1,?2,?3,?4,?5)")?;
+                let mut stmt = tx.prepare_cached("INSERT INTO segments(session,start_wall,end_wall,text,kind,speaker) VALUES(?1,?2,?3,?4,?5,?6)")?;
                 for r in &rows {
-                    stmt.execute(params![r.0, r.1, r.2, r.3, r.4])?;
+                    stmt.execute(params![r.0, r.1, r.2, r.3, r.4, r.5])?;
                 }
             }
             tx.commit()
@@ -267,9 +286,23 @@ impl Store {
         let _ = self.db.execute_batch("PRAGMA wal_checkpoint(PASSIVE)");
     }
 
+    /// The speaker column, or a stand-in on a database the daemon hasn't migrated yet (read-only CLI).
+    fn speaker_col(&self) -> &'static str {
+        let has = self
+            .db
+            .prepare("SELECT 1 FROM pragma_table_info('segments') WHERE name = 'speaker'")
+            .and_then(|mut s| s.exists([]))
+            .unwrap_or(false);
+        if has {
+            "COALESCE(speaker,'unknown')"
+        } else {
+            "'unknown'"
+        }
+    }
+
     pub fn segments_since(&mut self, since_wall: f64) -> Vec<StoredSegment> {
         let _ = self.flush();
-        let Ok(mut stmt) = self.db.prepare("SELECT start_wall,end_wall,text,kind FROM segments WHERE end_wall >= ?1 ORDER BY start_wall") else {
+        let Ok(mut stmt) = self.db.prepare(&format!("SELECT start_wall,end_wall,text,kind,{} FROM segments WHERE end_wall >= ?1 ORDER BY start_wall", self.speaker_col())) else {
             return vec![];
         };
         stmt.query_map([since_wall], |r| {
@@ -278,6 +311,7 @@ impl Store {
                 end: r.get(1)?,
                 text: r.get(2)?,
                 kind: r.get(3)?,
+                speaker: r.get(4)?,
             })
         })
         .map(|rows| rows.filter_map(Result::ok).collect())
@@ -292,10 +326,11 @@ impl Store {
     ) -> Result<Vec<StoredSegment>, String> {
         let mut stmt = self
             .db
-            .prepare(
-                "SELECT start_wall,end_wall,text,kind FROM segments WHERE end_wall >= ?1 \
-                 ORDER BY start_wall DESC, id DESC LIMIT ?2",
-            )
+            .prepare(&format!(
+                "SELECT start_wall,end_wall,text,kind,{} FROM segments WHERE end_wall >= ?1 \
+                     ORDER BY start_wall DESC, id DESC LIMIT ?2",
+                self.speaker_col()
+            ))
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![since_wall, limit as i64], |r| {
@@ -304,6 +339,7 @@ impl Store {
                     end: r.get(1)?,
                     text: r.get(2)?,
                     kind: r.get(3)?,
+                    speaker: r.get(4)?,
                 })
             })
             .map_err(|e| e.to_string())?;

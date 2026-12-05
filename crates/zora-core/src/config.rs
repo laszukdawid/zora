@@ -85,6 +85,29 @@ impl Default for Dictation {
     }
 }
 
+/// Owner voice verification (experimental). The plugin scores each segment against the enrolled voiceprint.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Voice {
+    /// "anyone" (default): any voice can give commands. "owner": only segments that sound like the enrolled
+    /// owner reach the command detector; with no voiceprint enrolled, no command runs.
+    pub commands: String,
+    /// Cosine similarity at or above which a segment counts as the owner's.
+    pub threshold: f32,
+    /// In "owner" mode, also ignore speech heard while the laptop's own speakers are playing.
+    pub block_while_playing: bool,
+}
+
+impl Default for Voice {
+    fn default() -> Self {
+        Voice {
+            commands: "anyone".into(),
+            threshold: 0.5,
+            block_while_playing: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Harness {
@@ -214,6 +237,7 @@ pub struct Config {
     pub phrases: Phrases,
     pub capture: Capture,
     pub dictation: Dictation,
+    pub voice: Voice,
     pub default_harness: String,
     pub harnesses: BTreeMap<String, Harness>,
     pub jobs: Jobs,
@@ -250,6 +274,7 @@ impl Default for Config {
             phrases: Phrases::default(),
             capture: Capture::default(),
             dictation: Dictation::default(),
+            voice: Voice::default(),
             default_harness: "claude".into(),
             harnesses: BTreeMap::from([("claude".to_string(), Harness::default())]),
             jobs: Jobs::default(),
@@ -518,6 +543,12 @@ impl Config {
         }
         if !matches!(self.dictation.monitor.as_str(), "plugin" | "none") {
             problems.push("dictation.monitor must be 'plugin' or 'none'".into());
+        }
+        if !matches!(self.voice.commands.as_str(), "anyone" | "owner") {
+            problems.push("voice.commands must be 'anyone' or 'owner'".into());
+        }
+        if !(-1.0..=1.0).contains(&self.voice.threshold) {
+            problems.push("voice.threshold must be between -1 and 1".into());
         }
         let Some(harness) = self.harnesses.get(&self.default_harness) else {
             problems.push(format!(
