@@ -21,6 +21,8 @@ Ask these before you start, and keep the answers for later steps:
 3. **Dictation app.** Do they use a push-to-talk dictation app (TypeWhisper, Superwhisper, macOS Dictation…)? Zora
    holds back while it is dictating, so it needs to know which one.
 4. **Claude Code only:** may it edit files without asking? If yes, you'll set `permissionMode` to `acceptEdits`.
+5. **Claude Code only: hands-free desktop helper?** Besides coding, Zora can open apps and web pages, read Notion
+   and draft Slack messages, for when the person is away from the keyboard. If yes, do step 11.
 
 ## 2. Check the Mac
 
@@ -48,7 +50,7 @@ Without `gh`, download both files from the release page into a new, empty folder
 
 ## 4. Copy the app into Applications
 
-If Zora is already installed and running, step 11 restarts it. Then:
+If Zora is already installed and running, step 12 restarts it. Then:
 
 ```bash
 vol=$(hdiutil attach -nobrowse -readonly "$dl"/Zora-*.dmg | awk -F'\t' '/\/Volumes\//{print $NF}')
@@ -170,7 +172,106 @@ go on.
 installed and config `ok`. If the login item says it requires approval, ask the person to turn Zora on in System
 Settings → General → Login Items. A waveform icon then appears in the menu bar.
 
-## 11. Updating
+## 11. Optional: hands-free desktop helper (Claude Code)
+
+Do this only if the person said yes to question 5. Afterwards they can say things like "Hey Zora, open Firefox and
+get me to my Gmail. Do it, Zora", "pull up the latest docs from Notion and tell me what's in them" or "draft a Slack
+message to Anna that I'm running late".
+
+Zora runs one agent in one folder. Use a separate folder with no code in it, for example `~/zora-workspace`, and make it
+Zora's project folder. If the person would rather keep their coding project as Zora's folder, put the instructions
+below into that project's `AGENTS.md` instead and skip the `workspace` change.
+
+**The folder and its instructions.** The `app` helper is the only way the agent opens apps, so it can't use `open` to
+run a script or open a local file. The instructions are appended, so an `AGENTS.md` already in the folder keeps
+its content:
+
+```bash
+D=~/zora-workspace
+mkdir -p "$D/bin"
+cat > "$D/bin/app" <<'EOF'
+#!/bin/bash
+# app <App name> [http(s) URL]: open or bring an app to the front, optionally at a web page.
+# app --list: installed apps.
+set -euo pipefail
+if [[ ${1:-} == --list ]]; then
+    for d in /Applications /System/Applications /System/Applications/Utilities "$HOME/Applications"; do
+        [[ -d $d ]] && /bin/ls "$d"
+    done | sed -n 's/\.app$//p' | sort -u
+    exit 0
+fi
+name=${1:?usage: app <App name> [http(s) URL] | app --list}
+url=${2:-}
+if [[ $name == -* || $name == */* ]]; then echo "app: give an app name, not a path: $name" >&2; exit 2; fi
+if [[ -n $url && ! $url =~ ^https?:// ]]; then echo "app: only http and https URLs: $url" >&2; exit 2; fi
+exec /usr/bin/open -a "$name" ${url:+"$url"}
+EOF
+chmod +x "$D/bin/app"
+cat >> "$D/AGENTS.md" <<EOF
+# Zora desktop helper
+
+Zora heard a spoken command and started you with it. Nobody watches this terminal: the person may be across the
+room. Your final answer is all they get, so keep it to a few short sentences. When they ask for information, the
+answer is the information itself.
+
+- Open or switch to an app: \`$D/bin/app <App name> [https URL]\`. "Highlight Firefox" or "bring up Slack" mean
+  \`bin/app <name>\`; "get me to my Gmail" means \`bin/app Firefox https://mail.google.com\`. \`bin/app --list\` lists
+  installed apps. Don't use \`open\` or \`osascript\` directly.
+- Notion: \`notion-search\` or \`notion-list-recent-pages\` to find pages, \`notion-fetch\` to read them. "The latest
+  docs" means the most recently edited pages.
+- Slack: find people and channels with \`slack_search_users\` and \`slack_search_channels\`. Write messages with
+  \`slack_send_message_draft\`; the person sends the draft. Say who it is for and what it says.
+- Speech-to-text garbles words: "dogs" next to Notion means docs, "fire fox" means Firefox.
+EOF
+```
+
+**Which connectors exist.** Run `claude mcp list` from the folder. Notion and Slack connected through claude.ai show
+as `claude.ai Notion` and `claude.ai Slack`, and their tools are named `mcp__claude_ai_Notion__…` and
+`mcp__claude_ai_Slack__…`. A server added with `claude mcp add <name>` uses `mcp__<name>__…`. If one shows
+`Needs authentication`, ask the person to connect it in Claude first, or leave it out.
+
+**The allowlist.** Nobody is there to approve a prompt, so Claude refuses any tool that isn't listed. Leave the
+sending tools (`slack_send_message`) off the list: drafts are safe to get wrong, a sent message to a misheard name is
+not. Using `edit` from step 7, drop the lines for connectors the person doesn't have:
+
+```bash
+edit --arg d "$D" '.harnesses.claude.allowedTools += [
+  "Bash(" + $d + "/bin/app *)",
+  "mcp__claude_ai_Notion__notion-search",
+  "mcp__claude_ai_Notion__notion-fetch",
+  "mcp__claude_ai_Notion__notion-list-recent-pages",
+  "mcp__claude_ai_Slack__slack_search_users",
+  "mcp__claude_ai_Slack__slack_search_channels",
+  "mcp__claude_ai_Slack__slack_read_channel",
+  "mcp__claude_ai_Slack__slack_send_message_draft"
+] | .harnesses.claude.allowedTools |= unique'
+```
+
+`$d` must be the full path (jq doesn't expand `~`), which `$D` already is.
+
+**Make it Zora's folder**, unless the instructions went into the project's `AGENTS.md`. Use the workspace that
+`"$Z/zorad" settings` prints as `workspace`:
+
+```bash
+"$Z/zorad" settings set "{\"workspace\": \"$D\", \"expect\": {\"harness\": \"claude\", \"workspace\": \"<current workspace>\"}}"
+```
+
+`problems` must be empty.
+
+**Check it.** Run what Zora runs, from the folder. Firefox (or the person's browser) should come to the front at
+example.com, and Claude should print a one-line answer:
+
+```bash
+cd "$D"
+tools=(); while IFS= read -r t; do tools+=("$t"); done < <(jq -r '.harnesses.claude.allowedTools[]' ~/.config/zora/config.json)
+claude -p "Open Firefox at example.com" --output-format text \
+  --permission-mode "$(jq -r '.harnesses.claude.permissionMode // "default"' ~/.config/zora/config.json)" \
+  --allowedTools "${tools[@]}" < /dev/null
+```
+
+If Notion is connected, try `"Tell me the titles of my three most recently edited Notion pages"` the same way.
+
+## 12. Updating
 
 For a new version, repeat steps 3 and 4, then restart the running copy (it starts again by itself):
 
@@ -178,9 +279,10 @@ For a new version, repeat steps 3 and 4, then restart the running copy (it start
 launchctl kickstart -k gui/$(id -u)/dev.zora.agent
 ```
 
-## 12. Tell the person
+## 13. Tell the person
 
-Summarize what you set up: the project folder, the agent, any changes to `path`, `permissionMode` or dictation apps.
+Summarize what you set up: the project folder, the agent, any changes to `path`, `permissionMode` or dictation apps,
+and, if you did step 11, which apps and connectors the desktop helper may use.
 Then remind them how to use it:
 
 - Say **"Hey Zora"**, the task, then **"Do it, Zora"**. A notification shows the agent's answer.
