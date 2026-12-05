@@ -109,14 +109,10 @@ cfg=~/.config/zora/config.json
 edit() { jq "$@" "$cfg" > "$cfg.new" && cat "$cfg.new" > "$cfg" && rm "$cfg.new"; }
 ```
 
-**Make the agent findable.** Zora doesn't read the shell's `PATH`. It searches the `path` setting, which by default
-is `/opt/homebrew/bin:/usr/local/bin:~/.local/bin:/usr/bin:/bin`. If the folder from `command -v <agent>` (step 2)
-isn't in it, add it at the front. Agents installed with npm under a Node version manager (nvm, fnm, volta) also need
-`node`, which normally sits in the same folder:
-
-```bash
-edit --arg d "$(dirname "$(command -v pi)")" '.path = $d + ":" + .path'
-```
+**The agent's folder needs nothing.** Zora searches the `path` setting first, then every folder on the person's
+login shell `PATH` (what `"$SHELL" -ilc 'echo $PATH'` prints). An agent found by `command -v <agent>` in a new
+terminal is found by Zora too, including one installed with npm under nvm, fnm or volta, along with its `node`. Edit
+`path` only for an agent that a new terminal can't find.
 
 **Claude Code edits (if the person agreed):**
 
@@ -281,7 +277,7 @@ launchctl kickstart -k gui/$(id -u)/dev.zora.agent
 
 ## 13. Tell the person
 
-Summarize what you set up: the project folder, the agent, any changes to `path`, `permissionMode` or dictation apps,
+Summarize what you set up: the project folder, the agent, any changes to `permissionMode` or dictation apps,
 and, if you did step 11, which apps and connectors the desktop helper may use.
 Then remind them how to use it:
 
@@ -294,7 +290,7 @@ Then remind them how to use it:
 | Symptom | Check |
 |---|---|
 | Menu bar shows a gear with a cross | `"$Z/zorad" status` lists the config problems. Zora starts listening by itself once they're fixed. |
-| `<agent> not found on PATH` in a failed task | The agent's folder isn't in the `path` setting (step 7). |
+| `<agent> not found on PATH` in a failed task | A new terminal can't find the agent either (`command -v <agent>`). Fix the shell's `PATH`, or add the folder to the `path` setting. |
 | Codex tasks fail with a Git error | The project folder isn't in a Git repository. Use one, or add `--skip-git-repo-check` to `harnesses.codex.extraArgs`. |
 | Microphone `denied` in `zora status` | System Settings → Privacy & Security → Microphone: turn Zora on. |
 | No menu-bar icon | Check `~/Library/Logs/Zora/zora.log`, then run `"$Z/zora" install` again. |

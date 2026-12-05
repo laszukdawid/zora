@@ -62,6 +62,8 @@ pub struct JobManager {
     events: mpsc::UnboundedSender<JobEvent>,
     store: StoreHandle,
     search_path: Vec<String>,
+    /// The login shell's folders, added after `search_path`; `None` leaves them out (tests).
+    shell_path: Option<Arc<tokio::sync::Mutex<Option<Vec<String>>>>>,
     timeout: Duration,
     max_queue: usize,
     max_age: Duration,
@@ -88,11 +90,31 @@ impl JobManager {
             events,
             store,
             search_path,
+            shell_path: None,
             timeout,
             max_queue,
             max_age,
             kill_grace: Duration::from_secs(5),
         }
+    }
+
+    /// Also search the folders on the user's login shell `PATH`.
+    pub fn with_shell_path(mut self) -> JobManager {
+        self.shell_path = Some(Arc::default());
+        self
+    }
+
+    /// The configured folders, then the login shell's. `refresh` asks the shell again, for an agent installed
+    /// since the last look.
+    pub async fn search_path(&self, refresh: bool) -> Vec<String> {
+        let Some(cache) = &self.shell_path else {
+            return self.search_path.clone();
+        };
+        let mut dirs = cache.lock().await;
+        if refresh || dirs.is_none() {
+            *dirs = Some(crate::shell_path::user_path().await);
+        }
+        crate::shell_path::merge(&self.search_path, dirs.as_deref().unwrap_or_default())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -254,13 +276,19 @@ impl JobManager {
                 true,
             );
         }
-        let mut argv = match resolve_command(&job.spec.executable, &self.search_path) {
+        let mut search_path = self.search_path(false).await;
+        let mut resolved = resolve_command(&job.spec.executable, &search_path);
+        if resolved.is_err() && self.shell_path.is_some() {
+            search_path = self.search_path(true).await;
+            resolved = resolve_command(&job.spec.executable, &search_path);
+        }
+        let mut argv = match resolved {
             Ok(argv) => argv,
             Err(e) => return (fail(e), true),
         };
         let mut env: Vec<(String, String)> =
             std::env::vars().filter(|(k, _)| k != "PATH").collect();
-        env.push(("PATH".into(), self.search_path.join(PATH_SEPARATOR)));
+        env.push(("PATH".into(), search_path.join(PATH_SEPARATOR)));
         env.extend(job.spec.env.iter().cloned());
         argv.extend(job.spec.argv(&job.prompt));
         let spec = JobSpec {
