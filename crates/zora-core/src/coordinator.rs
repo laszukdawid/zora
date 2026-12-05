@@ -2,9 +2,9 @@
 //! input through one ordered queue and executes the effects.
 
 use crate::clock::{Ns, SECOND, secs};
-use crate::config::Config;
+use crate::config::{Config, Voice};
 use crate::detector::{CommandDetector, DetectorOutput};
-use crate::model::{Command, DiscardReason, Segment, SegmentKind, ZoraEvent};
+use crate::model::{Command, DiscardReason, Segment, SegmentKind, Speaker, ZoraEvent};
 use crate::suppression::{DictationSignal, Suppression, Verdict};
 use std::collections::BTreeMap;
 
@@ -34,6 +34,7 @@ pub enum Effect {
     Store {
         segment: Segment,
         kind: SegmentKind,
+        speaker: Speaker,
     },
     Retag {
         from: Ns,
@@ -69,6 +70,7 @@ pub struct Coordinator {
     next_detector: Option<crate::detector::DetectorConfig>,
     /// When the early (live-text) "listening" notification was last sent.
     early_listening: Option<Ns>,
+    voice: Voice,
 }
 
 impl Coordinator {
@@ -93,6 +95,7 @@ impl Coordinator {
             dictation_began: None,
             next_detector: None,
             early_listening: None,
+            voice: config.voice.clone(),
         }
     }
 
@@ -157,6 +160,11 @@ impl Coordinator {
         }
     }
 
+    /// Applies new voice settings; they take effect from the next segment.
+    pub fn reload_voice(&mut self, voice: Voice) {
+        self.voice = voice;
+    }
+
     /// Closes admission: pending and awaiting commands are dropped and no further Dispatch is emitted.
     pub fn shutdown(&mut self) {
         self.accepting = false;
@@ -180,13 +188,25 @@ impl Coordinator {
         } else {
             None
         };
+        let speaker = Speaker::of(seg.voice, self.voice.threshold);
+        // A line too short to score can still finish the owner's own open command ("Do it, Zora").
+        let unscored_in_command = speaker == Speaker::Unknown && self.detector.is_capturing();
+        let not_owner = self.voice.commands == "owner"
+            && ((speaker != Speaker::Me && !unscored_in_command)
+                || (self.voice.block_while_playing && seg.playback));
         let mut outputs = match blocked {
             Some(reason) => self.detector.abort(reason),
+            // Someone else talking over an open command is left out of it; while idle, their words also clear
+            // any half-heard start phrase, so "hey" from the owner and "zora" from someone else never join up.
+            None if not_owner && self.detector.is_capturing() => vec![],
+            None if not_owner => self.detector.abort(DiscardReason::NotOwner),
             None => self.detector.feed(&seg),
         };
+        let skipped = blocked.or(not_owner.then_some(DiscardReason::NotOwner));
         // Live text already announced "listening" for speech that won't be matched: say it was dropped, so
         // nothing keeps showing a capture that doesn't exist.
-        if let Some(reason) = blocked
+        if let Some(reason) = skipped
+            && !self.detector.is_capturing()
             && outputs.is_empty()
             && self
                 .early_listening
@@ -203,6 +223,7 @@ impl Coordinator {
             } else {
                 SegmentKind::Speech
             },
+            speaker,
         });
     }
 

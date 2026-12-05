@@ -1,13 +1,57 @@
 use crate::clock::Ns;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Segment {
     pub generation: u64,
     pub session: u64,
     pub start: Ns,
     pub end: Ns,
     pub text: String,
+    /// How much the segment sounds like the enrolled owner; None when the plugin didn't score it.
+    #[serde(default)]
+    pub voice: Option<VoiceScore>,
+    /// The laptop's own speakers were playing while this was heard.
+    #[serde(default)]
+    pub playback: bool,
+}
+
+/// Cosine similarity to the owner's voiceprint over the segment's windows (lowest and highest).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct VoiceScore {
+    pub min: f32,
+    pub max: f32,
+}
+
+/// Who said a segment, judged from its voice score against `voice.threshold`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Speaker {
+    Me,
+    Them,
+    /// Some windows match the owner and some don't.
+    Mixed,
+    /// Not scored: no voiceprint enrolled, too little audio, or a plugin without voice support.
+    Unknown,
+}
+
+impl Speaker {
+    pub fn of(voice: Option<VoiceScore>, threshold: f32) -> Speaker {
+        match voice {
+            None => Speaker::Unknown,
+            Some(v) if v.min >= threshold => Speaker::Me,
+            Some(v) if v.max < threshold => Speaker::Them,
+            Some(_) => Speaker::Mixed,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Speaker::Me => "me",
+            Speaker::Them => "them",
+            Speaker::Mixed => "mixed",
+            Speaker::Unknown => "unknown",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +88,7 @@ pub enum DiscardReason {
     SuppressionUnknown,
     QueueFull,
     Expired,
+    NotOwner,
 }
 
 impl DiscardReason {
@@ -58,6 +103,7 @@ impl DiscardReason {
             DiscardReason::SuppressionUnknown => "suppressionUnknown",
             DiscardReason::QueueFull => "queueFull",
             DiscardReason::Expired => "expired",
+            DiscardReason::NotOwner => "notOwner",
         }
     }
 }

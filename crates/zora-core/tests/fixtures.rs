@@ -87,6 +87,8 @@ fn run_case(case: &Value) -> (Vec<String>, Vec<String>) {
                 start: t(&s[0]),
                 end: t(&s[1]),
                 text: s[2].as_str().unwrap().to_string(),
+                voice: None,
+                playback: false,
             })
         } else {
             Input::Tick

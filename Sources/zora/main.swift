@@ -16,6 +16,7 @@ usage: zora <command> [options]
                              and set the project folder your coding agent works in (asks if not given).
   install | uninstall        Start/stop Zora at login (SMAppService; run from Zora.app).
   status                     Show permissions, speech model, login item and the dictation monitor.
+  voice <command>            Owner voice verification (experimental): enroll, record, score, status, forget.
 
   --config <path>            Config file (default ~/.config/zora/config.json).
 
@@ -152,6 +153,8 @@ case "status":
         let (locale, asset) = await SpeechPipeline.assetStatus(for: Locale(identifier: settings.locale))
         print("speech model:", locale?.identifier ?? "unsupported locale \(settings.locale)", "\(asset)")
         print("config:", settings.problems.isEmpty ? "ok" : settings.problems.joined(separator: "; "))
+        print("voice:", VoiceProfile.load() == nil ? "no voiceprint" : "voiceprint enrolled",
+              "· commands from \(settings.voice?.commands ?? "anyone")")
         if let snap = CoreAudioDictationMonitor.snapshot(bundleIDs: settings.dictationBundleIDs) {
             print("dictation apps:", snap.isEmpty ? "none running" : snap.map { "\($0.bundleID) pid \($0.pid) capturing=\($0.capturing)" }.joined(separator: ", "))
         } else {
@@ -159,6 +162,9 @@ case "status":
         }
         return 0
     }
+
+case "voice":
+    runMain { try await voiceCommand(rest) }
 
 case "-h", "--help", "help":
     print(usage)

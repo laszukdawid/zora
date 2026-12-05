@@ -373,8 +373,8 @@ fn store_batches_prunes_both_tables_and_keeps_live_jobs() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs_f64();
-    s.append(1, now - 7200.0, now - 7190.0, "old", "speech");
-    s.append(1, now - 5.0, now - 4.0, "new", "speech");
+    s.append(1, now - 7200.0, now - 7190.0, "old", "speech", "unknown");
+    s.append(1, now - 5.0, now - 4.0, "new", "speech", "unknown");
     s.record_command("a", "cmd", "h", "succeeded");
     s.record_command("b", "live", "h", "running");
     assert_eq!(
@@ -416,7 +416,7 @@ fn store_retag_owner_and_read_only() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs_f64();
-    s.append(1, now - 2.0, now - 1.0, "dictated", "speech");
+    s.append(1, now - 2.0, now - 1.0, "dictated", "speech", "unknown");
     s.retag_dictation(now - 3.0, now);
     assert_eq!(s.segments_since(0.0)[0].kind, "dictation");
     s.record_command("j", "c", "h", "queued");
@@ -448,6 +448,8 @@ mod coordinator_regressions {
                 start,
                 end,
                 text: text.into(),
+                voice: None,
+                playback: false,
             }),
             now,
         )
@@ -546,7 +548,7 @@ mod coordinator_regressions {
 fn flush_reports_a_failed_commit_and_keeps_the_batch() {
     let path = tmp("z.sqlite");
     let mut s = Store::open(&path, false).unwrap();
-    s.append(1, 1.0, 2.0, "kept", "speech");
+    s.append(1, 1.0, 2.0, "kept", "speech", "unknown");
     let blocker = rusqlite::Connection::open(&path).unwrap();
     blocker.execute_batch("BEGIN EXCLUSIVE").unwrap();
     assert!(s.flush().is_err());
@@ -589,6 +591,8 @@ fn okay_zora_do_it_ends_rather_than_restarts_with_user_aliases() {
         start: 0,
         end: 1_000_000_000,
         text: t.into(),
+        voice: None,
+        playback: false,
     };
     let out = d.feed(&seg("Hey Zara, run the tests. Okay Zora, do it."));
     let cmds: Vec<_> = out
@@ -652,6 +656,8 @@ fn misheard_name_still_delimits_a_command() {
         start: s,
         end: s + 1,
         text: t.into(),
+        voice: None,
+        playback: false,
     };
     let mut out = d.feed(&seg("Hey, Zora, reply with just the word palm.", 0));
     out.extend(d.feed(&seg("Do it, Zura.", 2)));
@@ -672,6 +678,8 @@ fn any_configured_name_fills_the_name_slot() {
         start: 0,
         end: 1_000_000_000,
         text: t.into(),
+        voice: None,
+        playback: false,
     };
     for (said, want) in [
         ("Hey Nova, list my tasks. Do it, Nova.", "list my tasks"),
@@ -754,6 +762,8 @@ mod early_listening {
             start: now - SECOND,
             end: now + 2 * SECOND,
             text: "Hey Nova, add a task.".into(),
+            voice: None,
+            playback: false,
         };
         let fx = c.handle(Input::Segment(seg), now + 3 * SECOND);
         assert_eq!(listening(&fx), 0, "{fx:?}");
@@ -796,6 +806,8 @@ mod early_listening {
             start: now - SECOND,
             end: now + SECOND,
             text: "Hey Zora, say hi.".into(),
+            voice: None,
+            playback: false,
         };
         let fx = c.handle(Input::Segment(seg), now + 2 * SECOND);
         assert!(
@@ -847,6 +859,8 @@ fn every_cancel_phrase_works_with_every_name() {
         start: 0,
         end: 1_000_000_000,
         text: t.into(),
+        voice: None,
+        playback: false,
     };
     for said in [
         "Hey Zora, wipe it. Dismiss Zora.",
@@ -881,6 +895,8 @@ fn greeting_fused_onto_the_name_still_wakes_zora() {
         start: 0,
         end: 1_000_000_000,
         text: t.into(),
+        voice: None,
+        playback: false,
     };
     for (said, want) in [
         (
@@ -945,6 +961,8 @@ fn stop_it_outside_a_capture_targets_the_running_job() {
         start: 0,
         end: 1_000_000_000,
         text: t.into(),
+        voice: None,
+        playback: false,
     };
     let mut d = CommandDetector::new(cfg.detector_config());
     assert_eq!(
@@ -966,10 +984,17 @@ fn last_segments_returns_the_newest_lines_oldest_first() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs_f64();
-    s.append(1, now - 7200.0, now - 7190.0, "too old", "speech");
+    s.append(
+        1,
+        now - 7200.0,
+        now - 7190.0,
+        "too old",
+        "speech",
+        "unknown",
+    );
     for i in 0..5 {
         let t = now - 50.0 + i as f64;
-        s.append(1, t, t + 0.5, &format!("line {i}"), "speech");
+        s.append(1, t, t + 0.5, &format!("line {i}"), "speech", "unknown");
     }
     s.flush().unwrap();
     let r = Store::open(&path, true).unwrap();
@@ -981,4 +1006,159 @@ fn last_segments_returns_the_newest_lines_oldest_first() {
     );
     assert_eq!(texts(r.last_segments(now - 3600.0, 100).unwrap()).len(), 5);
     assert_eq!(texts(r.last_segments(0.0, 100).unwrap())[0], "too old");
+}
+
+mod owner_voice {
+    use zora_core::clock::{SECOND, secs};
+    use zora_core::config::Config;
+    use zora_core::coordinator::{Coordinator, Effect, Input};
+    use zora_core::model::{Segment, Speaker, VoiceScore};
+    use zora_core::suppression::DictationSignal;
+
+    fn setup(commands: &str) -> (Coordinator, i64) {
+        let mut cfg = Config::default();
+        cfg.voice.commands = commands.into();
+        let t0 = secs(10_000.0);
+        let mut c = Coordinator::new(&cfg, t0);
+        c.handle(
+            Input::Dictation(DictationSignal::Health {
+                healthy: true,
+                at: t0,
+            }),
+            t0,
+        );
+        (c, t0)
+    }
+
+    fn seg(text: &str, at: i64, score: Option<f32>, playback: bool) -> Input {
+        Input::Segment(Segment {
+            generation: 0,
+            session: 1,
+            start: at,
+            end: at + SECOND,
+            text: text.into(),
+            voice: score.map(|s| VoiceScore { min: s, max: s }),
+            playback,
+        })
+    }
+
+    fn speakers(fx: &[Effect]) -> Vec<Speaker> {
+        fx.iter()
+            .filter_map(|e| match e {
+                Effect::Store { speaker, .. } => Some(*speaker),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Runs hold-back and the dictation barrier; returns the dispatched command texts.
+    fn dispatched(c: &mut Coordinator, now: i64) -> Vec<String> {
+        let later = now + 10 * SECOND;
+        let mut out = vec![];
+        for e in c.handle(Input::Tick, later) {
+            if let Effect::Sync { id, .. } = e {
+                for e in c.handle(
+                    Input::Synced {
+                        id,
+                        at: later,
+                        healthy: true,
+                        capturing: false,
+                    },
+                    later,
+                ) {
+                    if let Effect::Dispatch(cmd) = e {
+                        out.push(cmd.text);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn speaker_follows_the_threshold() {
+        let v = |min, max| Some(VoiceScore { min, max });
+        assert_eq!(Speaker::of(None, 0.5), Speaker::Unknown);
+        assert_eq!(Speaker::of(v(0.6, 0.8), 0.5), Speaker::Me);
+        assert_eq!(Speaker::of(v(0.1, 0.4), 0.5), Speaker::Them);
+        assert_eq!(Speaker::of(v(0.3, 0.7), 0.5), Speaker::Mixed);
+    }
+
+    #[test]
+    fn anyone_mode_runs_unscored_commands_and_labels_them_unknown() {
+        let (mut c, t0) = setup("anyone");
+        let now = t0 + 10 * SECOND;
+        let fx = c.handle(
+            seg("Hey Zora, run the tests. Do it, Zora.", now, None, false),
+            now + SECOND,
+        );
+        assert_eq!(speakers(&fx), [Speaker::Unknown]);
+        assert_eq!(dispatched(&mut c, now), ["run the tests"]);
+    }
+
+    #[test]
+    fn owner_mode_ignores_other_voices_and_unscored_speech() {
+        for (score, playback) in [(Some(0.1), false), (None, false), (Some(0.9), true)] {
+            let (mut c, t0) = setup("owner");
+            let now = t0 + 10 * SECOND;
+            c.handle(
+                seg(
+                    "Hey Zora, run the tests. Do it, Zora.",
+                    now,
+                    score,
+                    playback,
+                ),
+                now + SECOND,
+            );
+            assert!(!c.is_capturing());
+            assert!(dispatched(&mut c, now).is_empty(), "{score:?} {playback}");
+        }
+    }
+
+    #[test]
+    fn owner_mode_lets_a_short_unscored_line_finish_the_owners_command() {
+        let (mut c, t0) = setup("owner");
+        let now = t0 + 10 * SECOND;
+        c.handle(
+            seg("Hey Zora, run the tests", now, Some(0.8), false),
+            now + SECOND,
+        );
+        c.handle(
+            seg("Do it, Zora.", now + SECOND, None, false),
+            now + 2 * SECOND,
+        );
+        assert_eq!(dispatched(&mut c, now), ["run the tests"]);
+    }
+
+    #[test]
+    fn owner_mode_leaves_a_colleague_out_of_an_open_command() {
+        let (mut c, t0) = setup("owner");
+        let now = t0 + 10 * SECOND;
+        c.handle(
+            seg("Hey Zora, run the tests", now, Some(0.8), false),
+            now + SECOND,
+        );
+        assert!(c.is_capturing());
+        let fx = c.handle(
+            seg("and delete the database", now + SECOND, Some(0.1), false),
+            now + 2 * SECOND,
+        );
+        assert_eq!(speakers(&fx), [Speaker::Them]);
+        assert!(c.is_capturing());
+        c.handle(
+            seg("on main. Do it, Zora.", now + 2 * SECOND, Some(0.7), false),
+            now + 3 * SECOND,
+        );
+        assert_eq!(dispatched(&mut c, now), ["run the tests on main"]);
+    }
+
+    #[test]
+    fn voice_settings_are_validated() {
+        let mut cfg = Config::default();
+        cfg.voice.commands = "me".into();
+        cfg.voice.threshold = 2.0;
+        let p = cfg.validate();
+        assert!(p.iter().any(|p| p.contains("voice.commands")), "{p:?}");
+        assert!(p.iter().any(|p| p.contains("voice.threshold")), "{p:?}");
+    }
 }

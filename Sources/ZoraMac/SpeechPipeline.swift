@@ -83,6 +83,18 @@ public final class SpeechPipeline: @unchecked Sendable {
 
     /// Live, unfinished text (for early UI feedback only). Setting it before `prepare()` turns on volatile results.
     public var onPartial: (@Sendable (_ session: UInt64, _ text: String, _ tag: CaptureTag?) -> Void)?
+    /// Scores each final segment against the enrolled owner's voice; can change while running (a new enrolment).
+    public var voice: VoiceScorer? {
+        get { voiceLock.withLock { $0 } }
+        set { voiceLock.withLock { $0 = newValue } }
+    }
+    private let voiceLock = OSAllocatedUnfairLock<VoiceScorer?>(initialState: nil)
+    /// Marks segments heard while this Mac's speakers were playing.
+    public var playback: PlaybackMonitor?
+    /// Recent audio for `voice`, in memory only.
+    private let ring = VoiceRing()
+    private let resampler = MonoResampler()
+
     /// The microphone closed on its own (a restart after a device change failed). The engine is stopped, but
     /// the consumer still runs: call `pauseMicrophone()` to release the rest.
     public var onMicLost: (@Sendable (_ tag: CaptureTag?, _ reason: String) -> Void)?
@@ -182,6 +194,7 @@ public final class SpeechPipeline: @unchecked Sendable {
         chunks = nil
         consumer = nil
         lastEnd = nil
+        ring.reset()
         restartRequested.withLock { $0 = false }
         dropped.withLock { $0 = false }
         discarding.withLock { $0 = false }
@@ -192,6 +205,7 @@ public final class SpeechPipeline: @unchecked Sendable {
         closeEngine()
         chunks?.finish()
         await consumer?.value
+        ring.reset()
     }
 
     private func closeEngine() {
@@ -272,7 +286,9 @@ public final class SpeechPipeline: @unchecked Sendable {
 
     // MARK: File (integration testing through the same path)
 
-    public func transcribeFile(_ url: URL) async throws {
+    /// `realTime: false` reads as fast as the analyzer takes it (`zora voice score`); timestamps then lie in the
+    /// future, so it is not for feeding the core.
+    public func transcribeFile(_ url: URL, realTime: Bool = true) async throws {
         startConsumer(bounded: false)
         let file = try AVAudioFile(forReading: url)
         let format = file.processingFormat
@@ -287,7 +303,7 @@ public final class SpeechPipeline: @unchecked Sendable {
             let offset = Double(position) / format.sampleRate
             // Real-time pace, like a microphone: segment timestamps must never lie in the future.
             let wait = h0 + offset - HostClock.now()
-            if wait > 0 { try await Task.sleep(for: .seconds(wait)) }
+            if realTime, wait > 0 { try await Task.sleep(for: .seconds(wait)) }
             chunks?.yield(Chunk(buffer: buf, host: h0 + offset, wall: wall0.addingTimeInterval(offset), tag: nil))
             position += AVAudioFramePosition(buf.frameLength)
         }
@@ -331,6 +347,7 @@ public final class SpeechPipeline: @unchecked Sendable {
         }
         let duration = Double(chunk.buffer.frameLength) / chunk.buffer.format.sampleRate
         lastEnd = (chunk.host + duration, chunk.wall.addingTimeInterval(duration))
+        if voice != nil, let mono = resampler.convert(chunk.buffer) { ring.append(mono, at: chunk.host) }
 
         if session == nil {
             do { try await startSession(h0: chunk.host, tag: chunk.tag) } catch {
@@ -391,8 +408,11 @@ public final class SpeechPipeline: @unchecked Sendable {
                         continue
                     }
                     lastPartial = ""
+                    let (start, end) = (h0 + r.range.start.seconds, h0 + r.range.end.seconds)
+                    let voice = self.flatMap { me in me.voice?.score(me.ring.slice(from: start, to: end)) }
                     onEvent(.segment(TranscriptSegment(
-                        session: id, start: h0 + r.range.start.seconds, end: h0 + r.range.end.seconds, text: text, tag: tag
+                        session: id, start: start, end: end, text: text, tag: tag,
+                        voice: voice, playback: self?.playback?.wasPlaying(since: start) ?? false
                     )))
                 }
             } catch {

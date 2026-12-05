@@ -269,6 +269,7 @@ its output file (nothing is linked).
 | `zorad simulate script.txt` | Feed a scripted transcript through the command logic (dry run) |
 | `zora setup [--project <dir>]` (macOS) | Permissions, speech model, config and project folder |
 | `zora status` (macOS) | Permissions, speech model, login item, dictation monitor |
+| `zora voice enroll\|record\|score\|status\|forget` (macOS) | [Owner voice](#owner-voice-experimental) (experimental) |
 | `zora install` / `uninstall` (macOS) | Start Zora at login, or stop doing so |
 
 On macOS both live in `Zora.app/Contents/MacOS/`: `/Applications` for a release, `~/Applications` for a
@@ -326,7 +327,7 @@ the same way twice. A name must be one word of at least 3 letters.
 ## Configuration
 
 Config lives at `~/.config/zora/config.json`. Missing keys fall back to defaults, and v1 config files still load.
-Names, phrases, capture limits and the default harness apply live; everything else needs a restart.
+Names, phrases, capture limits, `voice` and the default harness apply live; everything else needs a restart.
 
 ```json
 {
@@ -336,6 +337,7 @@ Names, phrases, capture limits and the default harness apply live; everything el
   "phrases": { "start": ["hey zora"], "end": ["do it zora", "zora do it"], "cancel": ["zora cancel", "never mind zora"] },
   "capture": { "holdBackSeconds": 1.5, "timeoutSeconds": 180, "maxGapSeconds": 30, "maxChars": 4000 },
   "dictation": { "bundleIDs": ["com.typewhisper.mac"], "linuxApps": ["my-dictation-tool"], "windowsApps": ["MyDictation.exe"], "windowsExperimental": false, "padSeconds": 1, "monitor": "plugin" },
+  "voice": { "commands": "anyone", "threshold": 0.5, "blockWhilePlaying": true },
   "defaultHarness": "claude",
   "harnesses": {
     "claude": { "type": "claude", "workspace": "~/projects/some-repo", "permissionMode": "acceptEdits" },
@@ -377,6 +379,43 @@ Names, phrases, capture limits and the default harness apply live; everything el
   starts `codex` or `pi`; any other program gets only the generic checks.
 - Jobs on the same workspace run one at a time.
 - `plugins.macos.config.sounds: false` turns the menu-bar sounds off.
+- `voice` is the experimental owner voice check; see [Owner voice](#owner-voice-experimental).
+
+## Owner voice (experimental)
+
+On macOS, Zora can tell your voice from other people's. Once you enrol, the app scores every transcript line against
+your voiceprint and the transcript shows `[me]`, `[them]` or `[mixed]`. With `"voice": {"commands": "owner"}`, only
+your lines reach the command detector: someone else's "Hey Zora … do it Zora" does nothing, and their words are left
+out of a command you're giving. Unscored lines (no voiceprint, too little speech, Linux) count as not yours, so in
+`owner` mode nothing runs until you enrol; the exception is a line too short to score while your own command is open,
+so a quick "Do it, Zora" still runs it. `blockWhilePlaying` (on by default) also ignores speech heard while this
+Mac's built-in or display speakers are playing, which covers calls and videos, including recordings of you.
+Headphones don't count as playing.
+
+```bash
+Z=~/Applications/Zora.app/Contents/MacOS/zora
+$Z voice enroll                    # about a minute of you talking; downloads the 8 MB model the first time
+$Z voice record ~/voice/office.wav # record a test (Enter stops), e.g. you and a colleague taking turns
+$Z voice score ~/voice/office.wav  # each line with its score and me/them/mixed
+$Z voice status                    # voiceprint, settings, speakers
+$Z voice forget                    # delete the voiceprint
+```
+
+Enrolling needs only you. It pauses Zora while you read, talk freely and say a few short commands, then sets
+`voice.threshold` from your own speech: it scores 0.75 s pieces (about the voiced part of a short command) against a
+voiceprint built without them and takes the 10th percentile minus 0.05, kept between 0.2 and 0.5. It then offers to
+turn on `owner` mode. The running app picks up a new voiceprint within a few seconds. **Settings → Voice** has the
+switch and a slider for the threshold: lower it if Zora misses you, raise it if it reacts to other people. `score`
+shows the numbers behind it, and `enroll --file` takes a recording of only you instead of the microphone.
+
+How it works: the app keeps the last minute of microphone audio in memory, cuts each final line's audio to its
+voiced part, and runs it through a WeSpeaker speaker-embedding model (CoreML, from
+[FluidInference/speaker-diarization-coreml](https://huggingface.co/FluidInference/speaker-diarization-coreml),
+CC-BY-4.0) in windows of about 3 seconds. The lowest and highest cosine similarity to your voiceprint go to the core
+as the segment's `voice`; the core turns them into the label and decides. The voiceprint (256 numbers) is in
+`~/Library/Application Support/Zora/voice/owner.json`; audio is never written to disk except by `voice record`.
+It catches people talking near you and audio from the speakers; it is not protection against someone playing a
+recording of you through another device.
 
 ## ACDC task board
 

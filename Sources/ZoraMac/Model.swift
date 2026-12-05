@@ -35,6 +35,10 @@ public struct TranscriptSegment: Sendable, Equatable {
     public var text: String
     /// nil for file input.
     public var tag: CaptureTag?
+    /// Similarity to the enrolled owner's voice; nil when no voiceprint is enrolled or too little audio.
+    public var voice: VoiceScore? = nil
+    /// This Mac's speakers were playing while it was said.
+    public var playback = false
 }
 
 public enum TranscriptEvent: Sendable, Equatable {

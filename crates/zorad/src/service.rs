@@ -503,6 +503,7 @@ pub async fn run(config: Config, opts: Options) -> i32 {
                         let problems = new.validate();
                         if problems.is_empty() {
                             coordinator.reload_detector(new.detector_config());
+                            coordinator.reload_voice(new.voice.clone());
                             // Jobs already queued keep the harness they were submitted with.
                             harness = HarnessSpec::from_config(
                                 &new.default_harness,
@@ -604,9 +605,22 @@ fn execute(
     plugins: &mut HashMap<String, Plugin>,
 ) {
     match fx {
-        Effect::Store { segment, kind } => {
+        Effect::Store {
+            segment,
+            kind,
+            speaker,
+        } => {
             let (s, e) = (wall_secs(segment.start, now), wall_secs(segment.end, now));
-            store.send(move |st| st.append(segment.session, s, e, &segment.text, kind.as_str()));
+            store.send(move |st| {
+                st.append(
+                    segment.session,
+                    s,
+                    e,
+                    &segment.text,
+                    kind.as_str(),
+                    speaker.as_str(),
+                )
+            });
         }
         Effect::Retag { from, to } => {
             let (f, t) = (wall_secs(from, now), wall_secs(to, now));
