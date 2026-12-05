@@ -30,6 +30,7 @@ pub fn merge(configured: &[String], extra: &[String]) -> Vec<String> {
 
 #[cfg(unix)]
 async fn login_shell_path() -> Result<Vec<String>, String> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
     use tokio::process::Command;
     let shell = std::env::var("SHELL")
         .ok()
@@ -53,11 +54,27 @@ async fn login_shell_path() -> Result<Vec<String>, String> {
             Ok(())
         });
     }
-    let out = tokio::time::timeout(Duration::from_secs(10), cmd.output())
-        .await
-        .map_err(|_| format!("{shell} took over 10 s"))?
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("cannot run {shell}: {e}"))?;
-    parse(&String::from_utf8_lossy(&out.stdout)).ok_or_else(|| format!("{shell} printed no PATH"))
+    let stdout = child.stdout.take().ok_or("no stdout")?;
+    // Stop at the marker line: an rc file may leave a background job holding stdout open (as in ACDC's
+    // `login_path`), and the cap bounds an rc file that floods it.
+    let mut lines = BufReader::new(stdout.take(1 << 20)).lines();
+    let read = async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Some(dirs) = parse(&line) {
+                return Some(dirs);
+            }
+        }
+        None
+    };
+    let found = tokio::time::timeout(Duration::from_secs(5), read).await;
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+    found
+        .map_err(|_| format!("{shell} took over 5 s"))?
+        .ok_or_else(|| format!("{shell} printed no PATH"))
 }
 
 #[cfg(windows)]
@@ -66,9 +83,9 @@ async fn login_shell_path() -> Result<Vec<String>, String> {
     Ok(Vec::new())
 }
 
-/// The folders after the last marker; rc files may print before it.
-fn parse(stdout: &str) -> Option<Vec<String>> {
-    let line = stdout.lines().rev().find_map(|l| l.strip_prefix(MARKER))?;
+/// The folders on a marker line.
+fn parse(line: &str) -> Option<Vec<String>> {
+    let line = line.strip_prefix(MARKER)?;
     Some(
         line.split(':')
             .filter(|d| d.starts_with('/'))
@@ -82,10 +99,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_takes_the_last_marker_and_keeps_absolute_folders() {
-        let out = "welcome\n__ZORA_PATH__=/old\nmotd\n__ZORA_PATH__=/a/bin::rel:/usr/bin\n";
-        assert_eq!(parse(out), Some(vec!["/a/bin".into(), "/usr/bin".into()]));
-        assert_eq!(parse("no marker\n"), None);
+    fn parse_keeps_absolute_folders_of_a_marker_line() {
+        let line = "__ZORA_PATH__=/a/bin::rel:/usr/bin";
+        assert_eq!(parse(line), Some(vec!["/a/bin".into(), "/usr/bin".into()]));
+        assert_eq!(parse("welcome"), None);
     }
 
     #[test]

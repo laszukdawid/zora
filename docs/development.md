@@ -368,7 +368,7 @@ Names, phrases, capture limits, `voice` and the default harness apply live; ever
 - A running Zora applies the config only when `zorad settings` lists no problems. A save that leaves any is written
   but not in effect, and Settings says so.
 - Each agent must be found on `path` or on the login shell's `PATH`, which zorad reads at start with
-  `"$SHELL" -ilc` (in a new session, 10 s limit) and again when an agent isn't found. Those folders follow `path`, in
+  `"$SHELL" -ilc` (in a new session, 5 s limit, as ACDC's desktop app does) and again when an agent isn't found. Those folders follow `path`, in
   the job's `PATH` too, so version-manager installs (`~/.nvm/.../bin/pi`) need no setting.
 - `permissionMode` is one of `acceptEdits`, `auto`, `dontAsk`, `manual` or `plan`. Without it, Claude Code uses its
   own settings, and anything it would ask about is refused because nobody is there to answer.

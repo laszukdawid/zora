@@ -314,7 +314,8 @@ fn an_agent_on_the_login_shells_path_is_found() {
     std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(
         env.home.join(".profile"),
-        "PATH=\"$HOME/agent-bin:$PATH\"; export PATH\n",
+        // The background job keeps the shell's stdout open after it prints PATH.
+        "PATH=\"$HOME/agent-bin:$PATH\"; export PATH; sleep 15 &\n",
     )
     .unwrap();
     let cfg = env.config(
