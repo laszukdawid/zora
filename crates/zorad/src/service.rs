@@ -142,8 +142,12 @@ pub async fn run(config: Config, opts: Options) -> i32 {
         config.jobs.max_queue,
         Duration::from_secs_f64(config.jobs.max_age_seconds),
         job_tx,
-    );
+    )
+    .with_shell_path();
     {
+        // Ask the login shell now, so the first task doesn't wait for it.
+        let j = jobs.clone();
+        tokio::spawn(async move { drop(j.search_path(false).await) });
         let q = queue.clone();
         tokio::spawn(async move {
             while let Some(ev) = job_rx.recv().await {

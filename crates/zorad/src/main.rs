@@ -6,6 +6,7 @@ mod os;
 mod pause;
 mod queue;
 mod service;
+mod shell_path;
 mod store_thread;
 
 use std::path::PathBuf;

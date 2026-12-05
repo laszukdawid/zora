@@ -145,7 +145,7 @@ play too: a tick when Zora hears its name, a pop when the task starts, a chime w
 | No icon in the menu bar | Zora isn't running. Check `~/Library/Logs/Zora/zora.log`, then run `/Applications/Zora.app/Contents/MacOS/zora install`. |
 | The icon never changes when you say "Hey Zora" | Make sure it isn't paused (crossed-out microphone), then run `/Applications/Zora.app/Contents/MacOS/zora status` to check microphone access and the speech model. |
 | "Hey Zora" is heard, but the task never runs | A dictation app may have been listening at the same time, or the task took longer than three minutes. The notification says why it was dropped. |
-| A task fails with "not found on PATH" | Zora can't find your agent. The [install guide](docs/agentic-installation.md#7-edit-the-config-file-where-needed) shows how to add its folder. |
+| A task fails with "not found on PATH" | Zora looks where a new terminal looks. Check that `command -v <agent>` finds it in a new terminal; if it only works elsewhere, add its folder to `path` ([install guide](docs/agentic-installation.md#7-edit-the-config-file-where-needed)). |
 | Your name is often misheard | Add a second, more distinct name in **Settings…**. Zora already accepts common mishearings ("Zara", "Sora" for "Zora"). |
 
 ## Other platforms

@@ -301,6 +301,44 @@ fn spoken_command_runs_and_service_stops_cleanly() {
     );
 }
 
+/// Zora.app starts zorad with only the system folders; an agent the login shell puts on `PATH` is still found.
+#[cfg(unix)]
+#[test]
+fn an_agent_on_the_login_shells_path_is_found() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new();
+    let bin = env.home.join("agent-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let agent = bin.join("my-agent");
+    std::fs::write(&agent, "#!/bin/sh\necho \"ran: $1\"\n").unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        env.home.join(".profile"),
+        // The background job keeps the shell's stdout open after it prints PATH.
+        "PATH=\"$HOME/agent-bin:$PATH\"; export PATH; sleep 15 &\n",
+    )
+    .unwrap();
+    let cfg = env.config(
+        json!([{"delayMs": 3500, "say": "Hey Zora, say hi. Do it, Zora.", "durMs": 800}]),
+        sh("", &[]),
+    );
+    let mut c: Value = read_json(&cfg);
+    c["harnesses"]["sh"]["executable"] = json!("my-agent");
+    c["harnesses"]["sh"]["args"] = json!(["{prompt}"]);
+    std::fs::write(&cfg, serde_json::to_vec_pretty(&c).unwrap()).unwrap();
+    let child = env.start_with(&cfg, &[("SHELL", "/bin/sh"), ("PATH", "/usr/bin:/bin")]);
+    let done = wait_for(Duration::from_secs(20), || {
+        env.commands()
+            .into_iter()
+            .find(|c| c.2 != "queued" && c.2 != "running")
+    });
+    let (_, err) = term_and_collect(child);
+    let (_, _, state, summary) =
+        done.unwrap_or_else(|| panic!("no finished command; stderr:\n{err}"));
+    assert_eq!(state, "succeeded", "summary: {summary:?}; stderr:\n{err}");
+    assert_eq!(summary.as_deref(), Some("ran: say hi"));
+}
+
 impl Env {
     fn zorad(&self, args: &[&str]) {
         let ok = self
