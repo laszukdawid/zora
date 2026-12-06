@@ -8,6 +8,8 @@ mod queue;
 mod service;
 mod shell_path;
 mod store_thread;
+#[cfg(unix)]
+mod tools;
 
 use std::path::PathBuf;
 use zora_core::clock::{now_ns, secs};
@@ -44,8 +46,12 @@ const USAGE: &str = "usage: zorad <command> [options]
                             --dry-run lists problems as `run --dry-run` sees them.
   simulate <script>         Feed a scripted transcript through the command logic (dry run).
 
-  --config <path>           Config file (default ~/.config/zora/config.json; Windows:
-                            %APPDATA%\\Zora\\config.json).";
+  Tools for jobs (macOS; each needs its `capabilities` entry enabled in the config):
+  screenshot                Capture the screen to capabilities.screenshot.dir; prints the file.
+  record start|stop|status  Screen recording with ffmpeg into capabilities.screenRecording.dir.
+
+  --config <path>           Config file (default ~/.config/zora/config.yaml, or config.json there
+                            when only that exists; Windows: %APPDATA%\\Zora\\config.yaml).";
 
 fn main() {
     #[cfg(unix)]
@@ -77,6 +83,8 @@ fn main() {
         "resume" => cmd_resume(),
         "settings" => cmd_settings(config_path, &rest),
         "simulate" => cmd_simulate(config_path, &rest),
+        #[cfg(unix)]
+        "screenshot" | "record" => cmd_tool(config_path, &command, &rest),
         "-h" | "--help" | "help" => {
             println!("{USAGE}");
             0
@@ -145,6 +153,33 @@ fn cmd_run(path: Option<PathBuf>, rest: &[String]) -> i32 {
     #[cfg(windows)]
     rt.shutdown_background();
     code
+}
+
+#[cfg(unix)]
+fn cmd_tool(path: Option<PathBuf>, command: &str, rest: &[String]) -> i32 {
+    // Run from a job: the config of the daemon that started it.
+    let path = path.or_else(|| std::env::var_os("ZORA_CONFIG").map(PathBuf::from));
+    let config = match load_config(path, false) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let result = match command {
+        "screenshot" => tools::screenshot(&config),
+        _ => tools::record(&config, rest),
+    };
+    match result {
+        Ok(out) => {
+            println!("{out}");
+            0
+        }
+        Err(e) => {
+            println!("{e}");
+            1
+        }
+    }
 }
 
 fn cmd_status(path: Option<PathBuf>) -> i32 {

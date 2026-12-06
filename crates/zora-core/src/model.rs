@@ -75,6 +75,12 @@ pub struct Command {
     pub text: String,
     pub capture_start: Ns,
     pub capture_end: Ns,
+    /// Captured in the follow-up window after a job finished: it carries on that conversation.
+    pub follow_up: bool,
+    /// Ended with "answer me": a question to talk about, not an action to take.
+    pub answer: bool,
+    /// For a follow-up: the job whose reply it answers, as the window was when the capture started.
+    pub context: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

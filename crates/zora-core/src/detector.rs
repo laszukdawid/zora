@@ -101,6 +101,14 @@ pub struct DetectorConfig {
     /// it matches every configured name and their sound-alikes ("zara", "zura", "sora" for "zora"), because
     /// speech engines rarely spell a made-up name right and not everyone pronounces the same name.
     pub names: Vec<String>,
+    /// Shorter phrases that work only in the follow-up window after a job asked a question ("Zora", "do it").
+    pub follow_up_start: Vec<Vec<String>>,
+    pub follow_up_end: Vec<Vec<String>>,
+    /// End phrases for a conversational turn ("answer me"): the command asks for an answer, not an action.
+    pub answer_end: Vec<Vec<String>>,
+    /// Commands complete in themselves ("Zora, stop recording"): said on their own, they run with no end phrase.
+    /// The command text is the phrase without the name.
+    pub direct: Vec<Vec<String>>,
 }
 
 /// Whether a transcribed token is a sound-alike of `name`: same word after folding a leading s→z, doubled
@@ -158,6 +166,22 @@ impl DetectorConfig {
             .map(|n| fold(n))
             .filter(|n| !n.is_empty())
             .collect();
+        self
+    }
+
+    pub fn with_follow_up(mut self, start: &[String], end: &[String]) -> Self {
+        self.follow_up_start = phrases(start);
+        self.follow_up_end = phrases(end);
+        self
+    }
+
+    pub fn with_direct(mut self, direct: &[String]) -> Self {
+        self.direct = phrases(direct);
+        self
+    }
+
+    pub fn with_answer_end(mut self, end: &[String]) -> Self {
+        self.answer_end = phrases(end);
         self
     }
 
@@ -247,12 +271,6 @@ impl DetectorConfig {
         max_gap: f64,
         max_chars: usize,
     ) -> Self {
-        let phrases = |list: &[String]| {
-            list.iter()
-                .map(|p| tokens(p))
-                .filter(|t| !t.is_empty())
-                .collect()
-        };
         DetectorConfig {
             start: phrases(start),
             end: phrases(end),
@@ -263,8 +281,19 @@ impl DetectorConfig {
             idle_tail_tokens: 6,
             idle_tail_ttl: secs(3.0),
             names: vec!["zora".into()],
+            follow_up_start: vec![],
+            follow_up_end: vec![],
+            answer_end: vec![],
+            direct: vec![],
         }
     }
+}
+
+fn phrases(list: &[String]) -> Vec<Vec<String>> {
+    list.iter()
+        .map(|p| tokens(p))
+        .filter(|t| !t.is_empty())
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -292,6 +321,10 @@ pub struct CommandDetector {
     capture_start: Ns,
     last_activity: Ns,
     next_id: u64,
+    /// The follow-up window `[from, until]` (segment times) after a job asked a question.
+    follow_up: Option<(Ns, Ns, String)>,
+    /// The open capture started inside the follow-up window: "do it" ends it, and its command is a follow-up.
+    capture_follow_up: Option<String>,
 }
 
 impl CommandDetector {
@@ -303,7 +336,34 @@ impl CommandDetector {
             capture_start: 0,
             last_activity: Ns::MIN / 2,
             next_id: 0,
+            follow_up: None,
+            capture_follow_up: None,
         }
+    }
+
+    /// A job finished: until `until`, speech from `from` on may carry on the conversation with the shorter phrases.
+    /// `context` names that job, so the reply goes back to its agent and session.
+    pub fn open_follow_up(&mut self, from: Ns, until: Ns, context: String) {
+        if self.config.follow_up_start.is_empty() && self.config.follow_up_end.is_empty() {
+            return;
+        }
+        self.follow_up = Some((from, until, context));
+    }
+
+    pub fn follow_up_open(&self) -> bool {
+        self.follow_up.is_some()
+    }
+
+    fn in_follow_up(&self, t: Ns) -> bool {
+        self.follow_up_context(t).is_some()
+    }
+
+    /// The job whose reply opened the window, when `t` falls inside it.
+    fn follow_up_context(&self, t: Ns) -> Option<String> {
+        self.follow_up
+            .as_ref()
+            .filter(|(from, until, _)| *from <= t && t <= *until)
+            .map(|(_, _, c)| c.clone())
     }
 
     pub fn is_capturing(&self) -> bool {
@@ -326,6 +386,45 @@ impl CommandDetector {
             self.units.clear();
         }
         let mut parts = units(&seg.text);
+        // Said on its own after a pause, "Do it." often loses its first word. In a follow-up turn a segment
+        // that is only "it" can't be anything else.
+        if self.capturing
+            && self.capture_follow_up.is_some()
+            && parts.len() == 1
+            && parts[0].norm == "it"
+        {
+            parts = units("Do it.");
+        }
+        // Outside a capture, a direct phrase said on its own ("Zora, stop recording.") is a command already. The same
+        // rule as for cancel below keeps it from firing inside ordinary talk.
+        if !self.capturing {
+            let norms: Vec<&str> = parts.iter().map(|u| u.norm.as_str()).collect();
+            if let Some((first, last)) = self.config.find(&norms, &self.config.direct)
+                && last + 1 == norms.len()
+                && first <= 2
+                && self.config.find(&norms, &self.config.start).is_none()
+            {
+                let text = norms[first..=last]
+                    .iter()
+                    .filter(|t| !self.config.matches_name(t))
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                self.units.clear();
+                self.last_activity = self.last_activity.max(seg.end);
+                self.next_id += 1;
+                out.push(DetectorOutput::Command(Command {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    text,
+                    capture_start: seg.start,
+                    capture_end: seg.end,
+                    follow_up: false,
+                    answer: false,
+                    context: None,
+                }));
+                return out;
+            }
+        }
         // Outside a capture, a cancel phrase said on its own ("Okay, stop it, Nova.") stops the running job.
         // It must end the utterance with at most two words before it, so ordinary talk ("we should stop Zora
         // from beeping") is not a stop.
@@ -369,6 +468,7 @@ impl CommandDetector {
     pub fn abort(&mut self, reason: DiscardReason) -> Vec<DetectorOutput> {
         let was = self.capturing;
         self.capturing = false;
+        self.capture_follow_up = None;
         self.units.clear();
         if was {
             vec![DetectorOutput::Discarded(reason)]
@@ -378,6 +478,14 @@ impl CommandDetector {
     }
 
     pub fn tick(&mut self, now: Ns) -> Vec<DetectorOutput> {
+        if self
+            .follow_up
+            .as_ref()
+            .is_some_and(|(_, until, _)| now > *until)
+            && self.capture_follow_up.is_none()
+        {
+            self.follow_up = None;
+        }
         if !self.capturing {
             if let Some(last) = self.units.last()
                 && now - last.time > self.config.idle_tail_ttl + secs(1.0)
@@ -399,7 +507,11 @@ impl CommandDetector {
         let mut out = Vec::new();
         loop {
             if !self.capturing {
-                let Some((first, last)) = self.first_match(&self.config.start) else {
+                let start = self.first_match(&self.config.start).or_else(|| {
+                    self.first_match(&self.config.follow_up_start)
+                        .filter(|&(first, _)| self.in_follow_up(self.units[first].time))
+                });
+                let Some((first, last)) = start else {
                     let keep = self.config.idle_tail_tokens;
                     if self.units.len() > keep {
                         self.units.drain(..self.units.len() - keep);
@@ -408,6 +520,7 @@ impl CommandDetector {
                 };
                 self.capturing = true;
                 self.capture_start = self.units[first].time;
+                self.capture_follow_up = self.follow_up_context(self.capture_start);
                 self.units.drain(..=last);
                 out.push(DetectorOutput::CaptureStarted {
                     at: self.capture_start,
@@ -415,7 +528,7 @@ impl CommandDetector {
                 continue;
             }
 
-            let end = self.first_match(&self.config.end);
+            let (end, answer) = self.end_match();
             let cancel = self.first_match(&self.config.cancel);
             // A new wake phrase before any end/cancel phrase restarts the capture: the latest "Hey Zora" wins,
             // so a missed end phrase does not swallow everything said afterwards. A wake phrase that overlaps
@@ -425,6 +538,7 @@ impl CommandDetector {
                 && cancel.is_none_or(|(c_first, _)| r_last < c_first)
             {
                 self.capture_start = self.units[r_first].time;
+                self.capture_follow_up = self.follow_up_context(self.capture_start);
                 self.units.drain(..=r_last);
                 out.push(DetectorOutput::CaptureStarted {
                     at: self.capture_start,
@@ -435,6 +549,7 @@ impl CommandDetector {
                 && end.is_none_or(|(e_first, _)| c_first < e_first)
             {
                 self.capturing = false;
+                self.capture_follow_up = None;
                 self.units.drain(..=c_last);
                 out.push(DetectorOutput::Discarded(DiscardReason::Cancelled));
                 continue;
@@ -446,6 +561,11 @@ impl CommandDetector {
                     .collect();
                 let text = clean(&raw);
                 let end_time = self.units[e_last].time;
+                let follow_up = std::mem::take(&mut self.capture_follow_up);
+                if follow_up.is_some() {
+                    // One turn per window: the next job's result opens it again.
+                    self.follow_up = None;
+                }
                 self.capturing = false;
                 self.units.drain(..=e_last);
                 // Limits apply even when both delimiters arrive in one segment.
@@ -462,6 +582,9 @@ impl CommandDetector {
                         text,
                         capture_start: self.capture_start,
                         capture_end: end_time,
+                        follow_up: follow_up.is_some(),
+                        answer,
+                        context: follow_up,
                     }));
                 }
                 continue;
@@ -476,6 +599,24 @@ impl CommandDetector {
             }
             return out;
         }
+    }
+
+    /// The earliest end phrase and whether it asks for an answer ("answer me") rather than an action. "do it"
+    /// counts only in a follow-up capture. On a tie the earlier list wins, so "do it zora" beats "do it".
+    fn end_match(&self) -> (Option<(usize, usize)>, bool) {
+        let mut lists = vec![(&self.config.end, false), (&self.config.answer_end, true)];
+        if self.capture_follow_up.is_some() {
+            lists.push((&self.config.follow_up_end, false));
+        }
+        let mut best: (Option<(usize, usize)>, bool) = (None, false);
+        for (list, answer) in lists {
+            if let Some(m) = self.first_match(list)
+                && best.0.is_none_or(|(b, _)| m.0 < b)
+            {
+                best = (Some(m), answer);
+            }
+        }
+        best
     }
 
     fn first_match(&self, phrases: &[Vec<String>]) -> Option<(usize, usize)> {

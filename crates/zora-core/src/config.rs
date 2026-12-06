@@ -1,4 +1,4 @@
-//! JSON config, compatible with v1 (`~/.config/zora/config.json`), plus a `plugins` section.
+//! The config: YAML (`~/.config/zora/config.yaml`), or JSON as in v1 (`config.json`), chosen by the file extension.
 
 use crate::detector::DetectorConfig;
 use serde::{Deserialize, Serialize};
@@ -11,6 +11,13 @@ pub struct Phrases {
     pub start: Vec<String>,
     pub end: Vec<String>,
     pub cancel: Vec<String>,
+    /// For `capture.followUpSeconds` after a job finishes, these also start and end the next turn.
+    pub follow_up_start: Vec<String>,
+    pub follow_up_end: Vec<String>,
+    /// End a turn that asks for an answer rather than an action ("…, answer me").
+    pub answer_end: Vec<String>,
+    /// Commands that need no end phrase when said on their own ("Zora, stop recording").
+    pub direct: Vec<String>,
 }
 
 impl Default for Phrases {
@@ -30,6 +37,10 @@ impl Default for Phrases {
             ]
             .map(String::from)
             .to_vec(),
+            follow_up_start: vec!["zora".into(), "hey".into()],
+            follow_up_end: vec!["do it".into()],
+            answer_end: vec!["answer me zora".into(), "answer me".into()],
+            direct: vec!["zora stop recording".into(), "stop recording zora".into()],
         }
     }
 }
@@ -41,6 +52,8 @@ pub struct Capture {
     pub max_gap_seconds: f64,
     pub max_chars: usize,
     pub hold_back_seconds: f64,
+    /// How long after a job finishes the shorter follow-up phrases work; 0 turns them off.
+    pub follow_up_seconds: f64,
 }
 
 impl Default for Capture {
@@ -50,6 +63,7 @@ impl Default for Capture {
             max_gap_seconds: 30.0,
             max_chars: 4000,
             hold_back_seconds: 1.5,
+            follow_up_seconds: 120.0,
         }
     }
 }
@@ -124,6 +138,25 @@ pub struct Harness {
     pub allowed_tools: Vec<String>,
     pub extra_args: Vec<String>,
     pub env: BTreeMap<String, String>,
+    /// Spoken names that send a command here: "ask Claude to …", "Claude, …". Empty: the type's own name
+    /// (`claude`, `codex`/`codecs`, `pi`/`pie`), or none for `argv`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<String>,
+}
+
+impl Harness {
+    /// The names `names` gives, or the defaults for the type.
+    pub fn spoken_names(&self) -> Vec<String> {
+        if !self.names.is_empty() {
+            return self.names.clone();
+        }
+        match self.kind.as_str() {
+            "claude" => vec!["claude".into()],
+            "codex" => vec!["codex".into(), "codecs".into()],
+            "pi" => vec!["pi".into(), "pie".into()],
+            _ => vec![],
+        }
+    }
 }
 
 impl Default for Harness {
@@ -137,6 +170,7 @@ impl Default for Harness {
             allowed_tools: vec![],
             extra_args: vec![],
             env: BTreeMap::new(),
+            names: vec![],
         }
     }
 }
@@ -223,6 +257,80 @@ impl Default for PluginSpec {
     }
 }
 
+/// Zora's eyes, lent to its jobs. Each is off until enabled here; `zorad screenshot` and `zorad record` refuse while
+/// it is off. Accounts and app tools (Slack, Notion, mail) belong to the agents, not to Zora.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Capabilities {
+    pub screenshot: Screenshot,
+    pub screen_recording: ScreenRecording,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Screenshot {
+    pub enabled: bool,
+    pub dir: String,
+}
+
+impl Default for Screenshot {
+    fn default() -> Self {
+        Screenshot {
+            enabled: false,
+            dir: "~/Pictures/Zora".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ScreenRecording {
+    pub enabled: bool,
+    pub dir: String,
+    /// A recording nobody stops ends on its own after this long.
+    pub max_minutes: f64,
+}
+
+impl Default for ScreenRecording {
+    fn default() -> Self {
+        ScreenRecording {
+            enabled: false,
+            dir: "~/Movies/Zora".into(),
+            max_minutes: 30.0,
+        }
+    }
+}
+
+impl Capabilities {
+    pub fn any(&self) -> bool {
+        self.screenshot.enabled || self.screen_recording.enabled
+    }
+
+    /// How a job uses the enabled tools, for the agent's system prompt. Empty when none is enabled.
+    pub fn instructions(&self, zorad: &str) -> String {
+        if !self.any() {
+            return String::new();
+        }
+        let mut s = format!(
+            "Zora gives you these tools. Run them with bash; `{zorad}` is the Zora command.\n"
+        );
+        if self.screenshot.enabled {
+            s += &format!(
+                "- Screenshot: `{zorad} screenshot` captures the whole screen and prints the PNG path. Read the file \
+                 to see the screen.\n"
+            );
+        }
+        if self.screen_recording.enabled {
+            s += &format!(
+                "- Screen recording: `{zorad} record start` starts one and returns at once; `{zorad} record stop` \
+                 ends it and prints the .mov path; `{zorad} record status` says whether one is running. \
+                 \"Stop recording\" means run `record stop`.\n"
+            );
+        }
+        s
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Config {
@@ -240,9 +348,12 @@ pub struct Config {
     pub voice: Voice,
     pub default_harness: String,
     pub harnesses: BTreeMap<String, Harness>,
+    /// macOS: speak each job's reply (and failures) with `say`, then open the follow-up window.
+    pub speak_replies: bool,
     pub jobs: Jobs,
     pub notifications: BTreeMap<String, Vec<String>>,
     pub plugins: BTreeMap<String, PluginSpec>,
+    pub capabilities: Capabilities,
 }
 
 impl Default for Config {
@@ -277,9 +388,11 @@ impl Default for Config {
             voice: Voice::default(),
             default_harness: "claude".into(),
             harnesses: BTreeMap::from([("claude".to_string(), Harness::default())]),
+            speak_replies: false,
             jobs: Jobs::default(),
             notifications,
             plugins: BTreeMap::new(),
+            capabilities: Capabilities::default(),
         }
     }
 }
@@ -354,32 +467,36 @@ pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 impl Config {
-    /// `~/.config/zora/config.json`; on Windows `%APPDATA%\Zora\config.json`.
+    /// `~/.config/zora/config.yaml` (on Windows `%APPDATA%\Zora\config.yaml`), or `config.json` beside it when
+    /// only that one exists.
     pub fn default_path() -> PathBuf {
         #[cfg(windows)]
-        return windows_dir("APPDATA", &["AppData", "Roaming"])
-            .join("Zora")
-            .join("config.json");
+        let dir = windows_dir("APPDATA", &["AppData", "Roaming"]).join("Zora");
         #[cfg(unix)]
-        home_dir()
+        let dir = home_dir()
             .unwrap_or_else(|| PathBuf::from("."))
-            .join(".config/zora/config.json")
+            .join(".config/zora");
+        let yaml = dir.join("config.yaml");
+        let json = dir.join("config.json");
+        if !yaml.exists() && json.exists() {
+            json
+        } else {
+            yaml
+        }
     }
 
     pub fn load(path: &Path) -> Result<Config, String> {
         let data =
             std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        serde_json::from_slice(&data).map_err(|e| format!("cannot parse {}: {e}", path.display()))
+        let doc = parse_doc(path, &data)?;
+        serde_json::from_value(doc).map_err(|e| format!("cannot parse {}: {e}", path.display()))
     }
 
     pub fn write(&self, path: &Path) -> Result<(), String> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
-        write_file(
-            path,
-            &serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?,
-        )
+        write_file(path, &render_doc(path, self)?)
     }
 
     /// Writes the default config unless a file is already there, under the same lock as `update`, so it never
@@ -393,7 +510,7 @@ impl Config {
         Ok(true)
     }
 
-    /// Changes the config file in place: `edit` patches the file's own JSON, so keys it doesn't touch (including
+    /// Changes the config file in place: `edit` patches the file's own document (as JSON values), so keys it doesn't touch (including
     /// ones this version doesn't know) are kept. `accept` sees the config before and after and may refuse. An
     /// exclusive lock on `<config>.lock` is held from the read to the rename, so concurrent writers serialize.
     pub fn update(
@@ -403,8 +520,7 @@ impl Config {
     ) -> Result<Config, UpdateError> {
         let lock = lock_config(path).map_err(UpdateError::Io)?;
         let mut doc = match std::fs::read(path) {
-            Ok(data) => serde_json::from_slice(&data)
-                .map_err(|e| UpdateError::Io(format!("cannot parse {}: {e}", path.display())))?,
+            Ok(data) => parse_doc(path, &data).map_err(UpdateError::Io)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 serde_json::to_value(Config::default())
                     .map_err(|e| UpdateError::Io(e.to_string()))?
@@ -418,7 +534,7 @@ impl Config {
         };
         if !doc.is_object() {
             return Err(UpdateError::Io(format!(
-                "{} is not a JSON object",
+                "{} is not a mapping of settings",
                 path.display()
             )));
         }
@@ -428,7 +544,7 @@ impl Config {
         let after: Config = serde_json::from_value(doc.clone())
             .map_err(|e| UpdateError::Invalid(vec![e.to_string()]))?;
         accept(&before, &after)?;
-        let data = serde_json::to_vec_pretty(&doc).map_err(|e| UpdateError::Io(e.to_string()))?;
+        let data = render_doc(path, &doc).map_err(UpdateError::Io)?;
         write_file(path, &data).map_err(UpdateError::Io)?;
         drop(lock);
         Ok(after)
@@ -445,6 +561,47 @@ pub enum UpdateError {
     Io(String),
 }
 
+fn is_yaml(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("yaml" | "yml")
+    )
+}
+
+/// The file's settings as JSON values; YAML comments are not kept. An empty YAML file is an empty mapping.
+fn parse_doc(path: &Path, data: &[u8]) -> Result<serde_json::Value, String> {
+    let err = |e: String| format!("cannot parse {}: {e}", path.display());
+    if is_yaml(path) {
+        let doc: serde_json::Value =
+            serde_yaml_ng::from_slice(data).map_err(|e| err(e.to_string()))?;
+        Ok(if doc.is_null() {
+            serde_json::json!({})
+        } else {
+            doc
+        })
+    } else {
+        serde_json::from_slice(data).map_err(|e| err(e.to_string()))
+    }
+}
+
+fn render_doc(path: &Path, doc: &impl Serialize) -> Result<Vec<u8>, String> {
+    if is_yaml(path) {
+        serde_yaml_ng::to_string(doc)
+            .map(String::into_bytes)
+            .map_err(|e| e.to_string())
+    } else {
+        serde_json::to_vec_pretty(doc).map_err(|e| e.to_string())
+    }
+}
+
+/// `config.yaml` → `config.yaml.<suffix>`.
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(".");
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
 /// Takes the exclusive lock on `<config>.lock`; it is released when the returned file is dropped.
 fn lock_config(path: &Path) -> Result<std::fs::File, String> {
     if let Some(dir) = path.parent() {
@@ -455,7 +612,7 @@ fn lock_config(path: &Path) -> Result<std::fs::File, String> {
         .write(true)
         .create(true)
         .truncate(false)
-        .open(path.with_extension("json.lock"))
+        .open(with_suffix(path, "lock"))
         .map_err(|e| e.to_string())?;
     lock.lock().map_err(|e| e.to_string())?;
     Ok(lock)
@@ -464,14 +621,17 @@ fn lock_config(path: &Path) -> Result<std::fs::File, String> {
 /// Writes through a private temp file and an atomic rename; a replaced file keeps its own mode.
 fn write_file(path: &Path, data: &[u8]) -> Result<(), String> {
     // Unique per writer, so concurrent saves never write into the same temp file.
-    let tmp = path.with_extension(format!(
-        "json.{}.{}.tmp",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
+    let tmp = with_suffix(
+        path,
+        &format!(
+            "{}.{}.tmp",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ),
+    );
     // Private from the first byte (it may hold harness env values); a replaced file keeps its own mode.
     {
         use std::io::Write;
@@ -501,6 +661,9 @@ impl Config {
             self.capture.max_chars,
         )
         .with_names(&self.wake_names)
+        .with_follow_up(&self.phrases.follow_up_start, &self.phrases.follow_up_end)
+        .with_answer_end(&self.phrases.answer_end)
+        .with_direct(&self.phrases.direct)
     }
 
     pub fn search_path(&self) -> Vec<String> {
@@ -534,6 +697,12 @@ impl Config {
                     "name '{n}' must be one word of at least 3 letters (wakeNames)"
                 ));
             }
+        }
+        if self.capabilities.screen_recording.max_minutes <= 0.0 {
+            problems.push("capabilities.screenRecording.maxMinutes must be > 0".into());
+        }
+        if self.capture.follow_up_seconds < 0.0 {
+            problems.push("capture.followUpSeconds must be >= 0".into());
         }
         if self.capture.hold_back_seconds < 0.0 {
             problems.push("capture.holdBackSeconds must be >= 0".into());

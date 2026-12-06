@@ -6,13 +6,27 @@ use std::path::Path;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HarnessSpec {
     pub id: String,
+    /// The harness type: claude, codex, pi or argv.
+    pub kind: String,
     pub workspace: String,
     pub executable: String,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
     pub answer: Answer,
     pub dry_run: bool,
+    /// The command line before Zora's per-turn flags (system prompt, session, answer mode).
+    pub base: Vec<String>,
+    /// System-prompt paragraphs every turn gets (the tools, the spoken-reply hint).
+    pub system: Vec<String>,
 }
+
+/// Appended for "…, answer me" turns.
+pub const ANSWER_PROMPT: &str = "The person asked this out loud and ended with \"answer me\": they want a reply, \
+     not an action. Don't change anything; only look things up.";
+
+/// Appended when Zora speaks the reply.
+pub const SPOKEN_PROMPT: &str = "Your final reply is read aloud to the person. Keep it to one to three short plain \
+     sentences: no markdown, no lists, no file paths unless they ask for one.";
 
 /// How the harness's output becomes the job summary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,15 +85,101 @@ impl HarnessSpec {
             "pi" => (with_prompt(&["-p"], &["{prompt}"]), Answer::Stdout),
             _ => (h.args.clone(), Answer::LastLine),
         };
-        HarnessSpec {
+        let mut env: Vec<(String, String)> =
+            h.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let mut system = Vec::new();
+        if config.capabilities.any() {
+            // The tools are subcommands of this binary; a custom harness reads ZORA_TOOLS itself.
+            let zorad = std::env::current_exe()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| "zorad".into());
+            let tools = config.capabilities.instructions(&zorad);
+            env.push(("ZORA_BIN".into(), zorad));
+            env.push(("ZORA_TOOLS".into(), tools.clone()));
+            system.push(tools);
+        }
+        if config.speak_replies {
+            env.push(("ZORA_SPEAKS".into(), "1".into()));
+            system.push(SPOKEN_PROMPT.into());
+        }
+        let mut spec = HarnessSpec {
             id: id.to_string(),
+            kind: h.kind.clone(),
             workspace: expand_tilde(&h.workspace),
             executable: h.program().to_string(),
-            args,
-            env: h.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            args: vec![],
+            env,
             answer,
             dry_run: config.dry_run,
+            base: args,
+            system,
+        };
+        spec.args = spec.turn_args(false, None, false);
+        spec
+    }
+
+    /// The spec for one turn: an "answer me" turn is read-only, and `session` names the conversation, `resume`
+    /// meaning it already has turns. The harness also gets them as ZORA_ANSWER, ZORA_SESSION and ZORA_FOLLOW_UP.
+    pub fn for_turn(&self, answer: bool, session: &str, resume: bool) -> HarnessSpec {
+        let mut s = self.clone();
+        s.args = self.turn_args(answer, Some(session), resume);
+        s.env.push(("ZORA_SESSION".into(), session.into()));
+        if resume {
+            s.env.push(("ZORA_FOLLOW_UP".into(), "1".into()));
         }
+        if answer {
+            s.env.push(("ZORA_ANSWER".into(), "1".into()));
+        }
+        s
+    }
+
+    fn turn_args(&self, answer: bool, session: Option<&str>, resume: bool) -> Vec<String> {
+        let mut base = self.base.clone();
+        let mut pre: Vec<String> = Vec::new();
+        let mut system = self.system.clone();
+        if answer {
+            system.push(ANSWER_PROMPT.into());
+        }
+        match self.kind.as_str() {
+            "claude" => {
+                if answer {
+                    // Plan mode reads but doesn't edit or run anything.
+                    if let Some(i) = base.iter().position(|a| a == "--permission-mode") {
+                        base.drain(i..(i + 2).min(base.len()));
+                    }
+                    pre.extend(["--permission-mode".into(), "plan".into()]);
+                }
+                if let Some(id) = session {
+                    let flag = if resume { "--resume" } else { "--session-id" };
+                    pre.extend([flag.to_string(), id.to_string()]);
+                }
+            }
+            "pi" => {
+                if answer {
+                    // `--tools` keeps MCP tools, which can write (send, edit): none in an answer turn.
+                    pre.extend(["--tools".into(), "read".into(), "--no-mcp".into()]);
+                }
+                if let Some(id) = session {
+                    // Creates the session the first time, continues it after.
+                    pre.extend(["--session-id".into(), id.to_string()]);
+                }
+            }
+            "codex" => {
+                if answer && let Some(a) = base.iter_mut().find(|a| *a == "workspace-write") {
+                    *a = "read-only".into();
+                }
+            }
+            _ => {}
+        }
+        // Before the rest: Pi takes the word after `-p` as the prompt.
+        if matches!(self.kind.as_str(), "claude" | "pi") && !system.is_empty() {
+            pre.splice(
+                0..0,
+                ["--append-system-prompt".to_string(), system.join("\n\n")],
+            );
+        }
+        pre.extend(base);
+        pre
     }
 
     pub fn argv(&self, prompt: &str) -> Vec<String> {
@@ -344,4 +444,67 @@ pub fn npm_shim_target(cmd_text: &str) -> Option<NpmShim> {
         }
         _ => None,
     }
+}
+
+/// What Zora says for a finished job: the reply as plain speech (no markdown, links, paths or code), cut at a sentence
+/// near 400 characters; or a short failure. None for nothing to say.
+pub fn spoken(summary: &str, success: bool) -> Option<String> {
+    if !success && summary == "cancelled" {
+        return Some("Stopped.".into());
+    }
+    let mut s = String::new();
+    let mut rest = summary;
+    // [text](url) → text
+    while let Some(open) = rest.find('[') {
+        let after = &rest[open + 1..];
+        match (after.find("]("), after.find(']')) {
+            (Some(close), Some(first)) if close == first => {
+                let tail = &after[close + 2..];
+                if let Some(end) = tail.find(')') {
+                    s.push_str(&rest[..open]);
+                    s.push_str(&after[..close]);
+                    rest = &tail[end + 1..];
+                    continue;
+                }
+                break;
+            }
+            _ => {
+                s.push_str(&rest[..open + 1]);
+                rest = after;
+            }
+        }
+    }
+    s.push_str(rest);
+    let words: Vec<&str> = s
+        .split_whitespace()
+        .filter(|w| {
+            let w = w.trim_start_matches(['(', '"', '\'']);
+            !(w.starts_with("http://")
+                || w.starts_with("https://")
+                || w.starts_with('/')
+                || w.starts_with("~/"))
+        })
+        .collect();
+    let mut text: String = words
+        .join(" ")
+        .chars()
+        .filter(|c| !matches!(c, '*' | '`' | '#' | '|' | '_' | '>'))
+        .collect();
+    text = text.trim().to_string();
+    if text.is_empty() {
+        return (!success).then(|| "That failed.".into());
+    }
+    let limit = if success { 400 } else { 200 };
+    if text.chars().count() > limit {
+        let cut: String = text.chars().take(limit).collect();
+        text = match cut.rfind(['.', '!', '?']) {
+            Some(i) if i > limit / 3 => cut[..=i].to_string(),
+            _ => format!("{}…", cut.trim_end()),
+        };
+    }
+    Some(if success {
+        text
+    } else {
+        format!("That failed: {text}")
+    })
 }

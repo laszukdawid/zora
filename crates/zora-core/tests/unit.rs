@@ -1162,3 +1162,506 @@ mod owner_voice {
         assert!(p.iter().any(|p| p.contains("voice.threshold")), "{p:?}");
     }
 }
+
+#[test]
+fn follow_up_window_takes_the_short_phrases_once_and_only_inside_it() {
+    use zora_core::detector::{CommandDetector, DetectorOutput};
+    use zora_core::model::Segment;
+    const S: i64 = 1_000_000_000;
+    let config = Config::default().detector_config();
+    let seg = |t: &str, at: i64| Segment {
+        generation: 0,
+        session: 1,
+        start: at,
+        end: at + S,
+        text: t.into(),
+        voice: None,
+        playback: false,
+    };
+    let cmds = |out: Vec<DetectorOutput>| -> Vec<(String, bool)> {
+        out.into_iter()
+            .filter_map(|o| match o {
+                DetectorOutput::Command(c) => Some((c.text, c.follow_up)),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // No window: "Zora ... do it" is ordinary talk.
+    let mut d = CommandDetector::new(config.clone());
+    assert!(cmds(d.feed(&seg("Zora, the Stribog one. Do it.", 10 * S))).is_empty());
+    assert!(!d.is_capturing());
+
+    // Window open: the short phrases capture an answer, marked as a follow-up, and close the window.
+    let mut d = CommandDetector::new(config.clone());
+    d.open_follow_up(10 * S, 130 * S, "job-1".into());
+    assert_eq!(
+        cmds(d.feed(&seg("Zora, the Stribog one. Do it.", 20 * S))),
+        [("the Stribog one".to_string(), true)]
+    );
+    assert!(!d.follow_up_open());
+    assert!(cmds(d.feed(&seg("Hey, the other one. Do it.", 30 * S))).is_empty());
+
+    // "Hey" starts an answer too, and the full end phrase still wins over "do it".
+    let mut d = CommandDetector::new(config.clone());
+    d.open_follow_up(10 * S, 130 * S, "job-1".into());
+    assert_eq!(
+        cmds(d.feed(&seg("Hey, Stribog please. Do it, Zora.", 20 * S))),
+        [("Stribog please".to_string(), true)]
+    );
+
+    // A normal command inside the window is a follow-up as well.
+    let mut d = CommandDetector::new(config.clone());
+    d.open_follow_up(10 * S, 130 * S, "job-1".into());
+    assert_eq!(
+        cmds(d.feed(&seg("Hey Zora, show me Firefox, do it.", 20 * S))),
+        [("show me Firefox".to_string(), true)]
+    );
+
+    // Speech from before the window (e.g. Zora's own spoken question arriving late) can't open an answer.
+    let mut d = CommandDetector::new(config.clone());
+    d.open_follow_up(10 * S, 130 * S, "job-1".into());
+    assert!(cmds(d.feed(&seg("Hey, which one? Do it.", 5 * S))).is_empty());
+    assert!(!d.is_capturing());
+
+    // After the window expires, the short phrases are ordinary talk again.
+    let mut d = CommandDetector::new(config);
+    d.open_follow_up(10 * S, 130 * S, "job-1".into());
+    d.tick(131 * S);
+    assert!(!d.follow_up_open());
+    assert!(cmds(d.feed(&seg("Zora, the Stribog one. Do it.", 140 * S))).is_empty());
+}
+
+/// Speech recorded on 2026-12-05 (a reply that started with "Zora," and ended with "Do it.").
+#[test]
+fn follow_up_with_recorded_speech() {
+    use zora_core::detector::{CommandDetector, DetectorOutput};
+    use zora_core::model::Segment;
+    const MS: i64 = 1_000_000;
+    let mut config = Config::default();
+    config.phrases.start = [
+        "hey zora",
+        "okay zora",
+        "ok zora",
+        "hey zara",
+        "okay zara",
+        "ok zara",
+        "hey sora",
+        "hey zorra",
+        "hazada",
+    ]
+    .map(String::from)
+    .to_vec();
+    config.phrases.end = [
+        "do it zora",
+        "zora do it",
+        "do it zara",
+        "do it sora",
+        "do resora",
+        "do it zorra",
+    ]
+    .map(String::from)
+    .to_vec();
+    config.wake_names = vec!["zora".into(), "nova".into()];
+    let mut d = CommandDetector::new(config.detector_config());
+    let seg = |t: &str, a: i64, b: i64| Segment {
+        generation: 0,
+        session: 1,
+        start: a * MS,
+        end: b * MS,
+        text: t.into(),
+        voice: None,
+        playback: false,
+    };
+    let mut all = vec![];
+    for (t, a, b) in [
+        ("What would you like a screenshot of?", 19977, 22317),
+        ("And who should I send it to on Slack?", 22317, 24297),
+    ] {
+        all.extend(d.feed(&seg(t, a, b)));
+    }
+    d.open_follow_up(24346 * MS, 144346 * MS, "job-1".into());
+    for (t, a, b) in [
+        (
+            "Take a screenshot of my current terminal, and send it to Arlo Gil Gilbert.",
+            24537,
+            32577,
+        ),
+        ("Do it, Zora.", 34377, 35877),
+        (
+            "Zora, send it of the current snapshot terminal of the current terminal snapshot, and send it to uh Alog Gilbert Gilbert on Slack.",
+            38217,
+            48237,
+        ),
+        ("Do it.", 48237, 48897),
+    ] {
+        all.extend(d.feed(&seg(t, a, b)));
+    }
+    assert!(all.iter().any(|o| matches!(o, DetectorOutput::Command(_))));
+}
+
+#[test]
+fn answer_me_asks_for_a_reply_in_and_out_of_the_follow_up_window() {
+    use zora_core::detector::{CommandDetector, DetectorOutput};
+    use zora_core::model::Segment;
+    const S: i64 = 1_000_000_000;
+    let config = Config::default().detector_config();
+    let seg = |t: &str, at: i64| Segment {
+        generation: 0,
+        session: 1,
+        start: at,
+        end: at + S,
+        text: t.into(),
+        voice: None,
+        playback: false,
+    };
+    let cmds = |out: Vec<DetectorOutput>| -> Vec<(String, bool, bool)> {
+        out.into_iter()
+            .filter_map(|o| match o {
+                DetectorOutput::Command(c) => Some((c.text, c.follow_up, c.answer)),
+                _ => None,
+            })
+            .collect()
+    };
+    // With the full start phrase, "answer me" ends a turn anytime.
+    let mut d = CommandDetector::new(config.clone());
+    assert_eq!(
+        cmds(d.feed(&seg("Hey Zora, what is a slack tool? Answer me.", 10 * S))),
+        [("what is a slack tool".to_string(), false, true)]
+    );
+    // In the window, "Zora, … answer me" is the next turn of the conversation.
+    let mut d = CommandDetector::new(config.clone());
+    d.open_follow_up(10 * S, 130 * S, "job-1".into());
+    assert_eq!(
+        cmds(d.feed(&seg(
+            "Zora, how would we get the tools? Answer me, Zora.",
+            20 * S
+        ))),
+        [("how would we get the tools".to_string(), true, true)]
+    );
+    // "Do it" stays an action.
+    let mut d = CommandDetector::new(config);
+    d.open_follow_up(10 * S, 130 * S, "job-1".into());
+    assert_eq!(
+        cmds(d.feed(&seg("Zora, install them. Do it.", 20 * S))),
+        [("install them".to_string(), true, false)]
+    );
+}
+
+/// Recorded on 2026-12-05: a lone "Do it." came through as "it.".
+#[test]
+fn a_clipped_do_it_ends_a_follow_up_turn() {
+    use zora_core::detector::{CommandDetector, DetectorOutput};
+    use zora_core::model::Segment;
+    const S: i64 = 1_000_000_000;
+    let seg = |t: &str, at: i64| Segment {
+        generation: 0,
+        session: 1,
+        start: at,
+        end: at + S,
+        text: t.into(),
+        voice: None,
+        playback: false,
+    };
+    let texts = |out: Vec<DetectorOutput>| -> Vec<String> {
+        out.into_iter()
+            .filter_map(|o| match o {
+                DetectorOutput::Command(c) => Some(c.text),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut d = CommandDetector::new(Config::default().detector_config());
+    d.open_follow_up(10 * S, 130 * S, "job-1".into());
+    assert!(texts(d.feed(&seg("Zora, that's not true.", 20 * S))).is_empty());
+    assert!(texts(d.feed(&seg("Go ahead and merge it.", 23 * S))).is_empty());
+    assert_eq!(
+        texts(d.feed(&seg("it.", 26 * S))),
+        ["that's not true. Go ahead and merge it"]
+    );
+    // Outside a follow-up turn a lone "it" is just a word.
+    let mut d = CommandDetector::new(Config::default().detector_config());
+    assert!(texts(d.feed(&seg("Hey Zora, merge it.", 20 * S))).is_empty());
+    assert!(texts(d.feed(&seg("it.", 23 * S))).is_empty());
+    assert!(d.is_capturing());
+}
+
+#[test]
+fn stop_recording_needs_no_end_phrase_when_said_on_its_own() {
+    use zora_core::detector::{CommandDetector, DetectorOutput};
+    use zora_core::model::Segment;
+    const S: i64 = 1_000_000_000;
+    let seg = |t: &str, at: i64| Segment {
+        generation: 0,
+        session: 1,
+        start: at,
+        end: at + S,
+        text: t.into(),
+        voice: None,
+        playback: false,
+    };
+    let texts = |out: Vec<DetectorOutput>| -> Vec<String> {
+        out.into_iter()
+            .filter_map(|o| match o {
+                DetectorOutput::Command(c) => Some(c.text),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut d = CommandDetector::new(Config::default().detector_config());
+    assert_eq!(
+        texts(d.feed(&seg("Zora, stop recording.", 10 * S))),
+        ["stop recording"]
+    );
+    assert_eq!(
+        texts(d.feed(&seg("Okay, stop recording, Zara.", 20 * S))),
+        ["stop recording"]
+    );
+    // Inside other talk it is not a command, and "Zora, stop" alone still cancels rather than records.
+    assert!(texts(d.feed(&seg("I told Zora stop recording the meeting.", 30 * S))).is_empty());
+    assert_eq!(
+        d.feed(&seg("Zora, stop.", 40 * S)),
+        [DetectorOutput::StopRunning]
+    );
+}
+
+#[test]
+fn yaml_config_loads_and_updates_in_yaml() {
+    let dir = std::env::temp_dir().join(format!("zora-yaml-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.yaml");
+    std::fs::write(
+        &path,
+        "wakeNames: [zora]\nfutureKey: {a: 1}\ncapabilities:\n  screenRecording:\n    enabled: true\n    maxMinutes: 5\n",
+    )
+    .unwrap();
+    let c = Config::load(&path).unwrap();
+    assert_eq!(c.wake_names, ["zora"]);
+    assert!(c.capabilities.screen_recording.enabled);
+    assert!(!c.capabilities.screenshot.enabled);
+    assert_eq!(c.capabilities.screen_recording.max_minutes, 5.0);
+    Config::update(
+        &path,
+        |doc, _| {
+            doc["wakeNames"] = serde_json::json!(["zora", "nova"]);
+            Ok(())
+        },
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.trim_start().starts_with('{'), "still YAML: {text}");
+    let doc: serde_json::Value = serde_yaml_ng::from_str(&text).unwrap();
+    assert_eq!(doc["futureKey"]["a"], 1);
+    assert_eq!(Config::load(&path).unwrap().wake_names, ["zora", "nova"]);
+    // An empty file is the defaults.
+    std::fs::write(&path, "").unwrap();
+    assert_eq!(Config::load(&path).unwrap(), Config::default());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn enabled_capabilities_reach_the_harness() {
+    let mut config = Config::default();
+    let pi = Harness {
+        kind: "pi".into(),
+        ..Harness::default()
+    };
+    let spec = HarnessSpec::from_config("pi", &pi, &config);
+    assert!(!spec.args.iter().any(|a| a == "--append-system-prompt"));
+    assert!(!spec.env.iter().any(|(k, _)| k == "ZORA_TOOLS"));
+
+    config.capabilities.screen_recording.enabled = true;
+    let spec = HarnessSpec::from_config("pi", &pi, &config);
+    // Before `-p`: Pi takes the word after it as the prompt.
+    assert_eq!(spec.args[0], "--append-system-prompt");
+    assert!(spec.args[1].contains("record start"));
+    assert!(!spec.args[1].contains("- Screenshot:"));
+    assert_eq!(&spec.args[spec.args.len() - 2..], ["-p", "{prompt}"]);
+    let tools = &spec.env.iter().find(|(k, _)| k == "ZORA_TOOLS").unwrap().1;
+    assert_eq!(tools, &spec.args[1]);
+    assert!(spec.env.iter().any(|(k, _)| k == "ZORA_BIN"));
+
+    // A custom harness gets only the environment.
+    let custom = Harness {
+        kind: "argv".into(),
+        executable: "/bin/echo".into(),
+        args: vec!["{prompt}".into()],
+        ..Harness::default()
+    };
+    let spec = HarnessSpec::from_config("custom", &custom, &config);
+    assert_eq!(spec.args, ["{prompt}"]);
+    assert!(spec.env.iter().any(|(k, _)| k == "ZORA_TOOLS"));
+}
+
+fn routed_config() -> Config {
+    let mut c = Config::default();
+    c.harnesses.insert(
+        "pi".into(),
+        Harness {
+            kind: "pi".into(),
+            ..Harness::default()
+        },
+    );
+    c.harnesses.insert(
+        "desk".into(),
+        Harness {
+            kind: "argv".into(),
+            executable: "/bin/echo".into(),
+            args: vec!["{prompt}".into()],
+            ..Harness::default()
+        },
+    );
+    c.default_harness = "desk".into();
+    c
+}
+
+fn command(id: &str, text: &str, context: Option<&str>, answer: bool) -> zora_core::model::Command {
+    zora_core::model::Command {
+        id: id.into(),
+        text: text.into(),
+        capture_start: 0,
+        capture_end: 0,
+        follow_up: context.is_some(),
+        answer,
+        context: context.map(String::from),
+    }
+}
+
+#[test]
+fn a_spoken_agent_name_routes_the_command() {
+    let r = zora_core::route::Router::new(&routed_config());
+    let named = |t: &str| r.named(t);
+    assert_eq!(
+        named("Ask Claude to tell Arlo I'm late."),
+        Some(("claude".into(), "tell Arlo I'm late.".into()))
+    );
+    assert_eq!(
+        named("uh, ask pie to open Firefox"),
+        Some(("pi".into(), "open Firefox".into()))
+    );
+    assert_eq!(
+        named("Claude, what's on my calendar?"),
+        Some(("claude".into(), "what's on my calendar?".into()))
+    );
+    assert_eq!(
+        named("use Pi to check the build"),
+        Some(("pi".into(), "check the build".into()))
+    );
+    // A mention is not a route, and an argv harness has no name unless given one.
+    assert_eq!(named("Open Claude"), None);
+    assert_eq!(named("Claude code is broken"), None);
+    assert_eq!(named("ask desk to do it"), None);
+    assert_eq!(named("ask Claude"), None);
+}
+
+#[test]
+fn follow_ups_return_to_the_agent_and_session_that_replied() {
+    let mut r = zora_core::route::Router::new(&routed_config());
+    let first = r.dispatch(&command("j1", "ask Claude to draft a note", None, false));
+    assert_eq!(
+        (first.harness.as_str(), first.text.as_str(), first.resume),
+        ("claude", "draft a note", false)
+    );
+    assert_eq!(
+        &first.spec.args[..2],
+        ["--session-id", first.session.as_str()]
+    );
+    // The reply to j1 carries on there, even without the name.
+    let second = r.dispatch(&command("j2", "make it shorter", Some("j1"), false));
+    assert_eq!((second.harness.as_str(), second.resume), ("claude", true));
+    assert_eq!(second.session, first.session);
+    assert_eq!(&second.spec.args[..2], ["--resume", first.session.as_str()]);
+    assert!(
+        second
+            .spec
+            .env
+            .contains(&("ZORA_FOLLOW_UP".into(), "1".into()))
+    );
+    // Naming another agent in the window starts a new conversation there.
+    let third = r.dispatch(&command("j3", "ask Pi to open it", Some("j2"), false));
+    assert_eq!((third.harness.as_str(), third.resume), ("pi", false));
+    assert_ne!(third.session, first.session);
+    // Not a follow-up: the default agent, a new session, no ZORA_FOLLOW_UP.
+    let fourth = r.dispatch(&command("j4", "show me Firefox", None, false));
+    assert_eq!((fourth.harness.as_str(), fourth.resume), ("desk", false));
+    assert!(
+        fourth
+            .spec
+            .env
+            .contains(&("ZORA_SESSION".into(), fourth.session.clone()))
+    );
+    assert!(!fourth.spec.env.iter().any(|(k, _)| k == "ZORA_FOLLOW_UP"));
+    assert_eq!(fourth.spec.args, ["{prompt}"]);
+    // A follow-up to a job it doesn't know (e.g. from before a restart) goes to the default agent, fresh.
+    let fifth = r.dispatch(&command("j5", "yes", Some("gone"), false));
+    assert_eq!((fifth.harness.as_str(), fifth.resume), ("desk", false));
+}
+
+#[test]
+fn answer_turns_are_read_only_for_every_agent_kind() {
+    let mut c = routed_config();
+    c.harnesses.get_mut("claude").unwrap().permission_mode = Some("acceptEdits".into());
+    c.harnesses.insert(
+        "codex".into(),
+        Harness {
+            kind: "codex".into(),
+            ..Harness::default()
+        },
+    );
+    let spec =
+        |id: &str| HarnessSpec::from_config(id, &c.harnesses[id], &c).for_turn(true, "s1", false);
+    let claude = spec("claude");
+    let modes: Vec<_> = claude
+        .args
+        .windows(2)
+        .filter(|w| w[0] == "--permission-mode")
+        .map(|w| w[1].clone())
+        .collect();
+    assert_eq!(modes, ["plan"]);
+    assert_eq!(claude.args[0], "--append-system-prompt");
+    assert!(claude.args[1].contains("answer me"));
+    let pi = spec("pi");
+    assert!(
+        pi.args
+            .windows(3)
+            .any(|w| w == ["--tools", "read", "--no-mcp"])
+    );
+    assert_eq!(&pi.args[pi.args.len() - 2..], ["-p", "{prompt}"]);
+    let codex = spec("codex");
+    assert!(
+        codex
+            .args
+            .windows(2)
+            .any(|w| w == ["--sandbox", "read-only"])
+    );
+    let desk = spec("desk");
+    assert_eq!(desk.args, ["{prompt}"]);
+    assert!(desk.env.contains(&("ZORA_ANSWER".into(), "1".into())));
+    // With spoken replies on, the agents are told to keep it short.
+    c.speak_replies = true;
+    let pi = HarnessSpec::from_config("pi", &c.harnesses["pi"], &c);
+    assert!(pi.args[1].contains("read aloud"));
+}
+
+#[test]
+fn spoken_replies_are_plain_and_short() {
+    use zora_core::harness::spoken;
+    assert_eq!(
+        spoken(
+            "Saved **[the recording](/Users/x/a.mov)** — see `zorad` at https://x.dev now.",
+            true
+        )
+        .as_deref(),
+        Some("Saved the recording — see zorad at now.")
+    );
+    assert_eq!(spoken("cancelled", false).as_deref(), Some("Stopped."));
+    assert_eq!(
+        spoken("no such app", false).as_deref(),
+        Some("That failed: no such app")
+    );
+    assert_eq!(spoken("  ", true), None);
+    let long = "One sentence here. ".repeat(40);
+    let s = spoken(&long, true).unwrap();
+    assert!(s.len() <= 400 && s.ends_with('.'), "{s}");
+}

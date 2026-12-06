@@ -13,8 +13,9 @@ use tokio::sync::mpsc;
 use zora_core::clock::{Ns, now_ns, wall_secs};
 use zora_core::config::Config;
 use zora_core::coordinator::{Coordinator, Effect, Input};
-use zora_core::harness::HarnessSpec;
+use zora_core::harness::spoken;
 use zora_core::model::{DiscardReason, EventKind, ZoraEvent};
+use zora_core::route::Router;
 use zora_core::suppression::DictationSignal;
 
 /// `%LOCALAPPDATA%\Zora\zora.sqlite`; the pause file sits beside it.
@@ -165,11 +166,17 @@ pub async fn run(config: Config, opts: Options) -> i32 {
         notifier.notify(&ZoraEvent::Degraded { reason }, &mut plugins);
     }
 
-    let mut harness = HarnessSpec::from_config(
-        &config.default_harness,
-        &config.harnesses[&config.default_harness],
-        &config,
-    );
+    let mut router = Router::new(&config);
+    // The tools a job runs (`zorad screenshot`) read the config this daemon runs on.
+    // Absolute: jobs run in their own workspace.
+    let config_abs =
+        std::path::absolute(&opts.config_path).unwrap_or_else(|_| opts.config_path.clone());
+    router.set_env("ZORA_CONFIG", &config_abs.to_string_lossy());
+    // When each running job started, for "was it quick" when it finishes.
+    let mut started: HashMap<String, Instant> = HashMap::new();
+    // Numbers finished jobs; the newest one's reply owns the follow-up window.
+    let mut replies: u64 = 0;
+    let mut speak = config.speak_replies && cfg!(target_os = "macos");
     let mut coordinator = Coordinator::new(&config, now_ns());
     let no_monitor = config.dictation.monitor == "none";
 
@@ -328,7 +335,7 @@ pub async fn run(config: Config, opts: Options) -> i32 {
                             no_monitor,
                             &store,
                             &jobs,
-                            &harness,
+                            &mut router,
                             &queue,
                             &mut notifier,
                             &mut plugins,
@@ -384,6 +391,13 @@ pub async fn run(config: Config, opts: Options) -> i32 {
                 vec![]
             }
             Item::Core(Input::Segment(s)) if s.start < listening_since => vec![],
+            Item::Core(Input::FollowUp { context }) => follow_up(&mut coordinator, context, now),
+            // Only the newest reply opens the window: an older one that finishes speaking later must not take the
+            // next turn back to its conversation.
+            Item::Spoken { context, reply } if reply == replies => {
+                follow_up(&mut coordinator, context, now)
+            }
+            Item::Spoken { .. } => vec![],
             Item::Core(input) => coordinator.handle(input, now),
             Item::Loss => coordinator.handle(Input::Gap, now),
             Item::PluginUp {
@@ -448,8 +462,45 @@ pub async fn run(config: Config, opts: Options) -> i32 {
                 vec![]
             }
             Item::Job(ev) => {
+                let reply = match &ev {
+                    JobEvent::Started { id, .. } => {
+                        started.insert(id.clone(), Instant::now());
+                        None
+                    }
+                    JobEvent::Finished { id, result, .. } => {
+                        // A quick success shows on screen (an app in front, a window moved): that is the reply.
+                        let quick = started
+                            .remove(id)
+                            .is_some_and(|t| t.elapsed() < Duration::from_secs(1));
+                        let say = speak && (!result.success || !quick);
+                        // Every finished job is the newest reply, spoken or not.
+                        replies += 1;
+                        Some((
+                            id.clone(),
+                            say.then(|| spoken(&result.summary, result.success))
+                                .flatten(),
+                        ))
+                    }
+                    _ => None,
+                };
                 job_event(ev, &store, &mut notifier, &mut plugins);
-                vec![]
+                match reply {
+                    // Say the reply, then listen for the next turn, so Zora's own voice can't start one.
+                    Some((context, Some(text))) => {
+                        let (q, reply) = (queue.clone(), replies);
+                        tokio::spawn(async move {
+                            let _ = tokio::process::Command::new("/usr/bin/say")
+                                .arg(text)
+                                .stdin(std::process::Stdio::null())
+                                .status()
+                                .await;
+                            q.force(Item::Spoken { context, reply });
+                        });
+                        vec![]
+                    }
+                    Some((context, None)) => follow_up(&mut coordinator, context, now),
+                    None => vec![],
+                }
             }
             stop @ (Item::Shutdown | Item::Restart) => {
                 if matches!(stop, Item::Restart) {
@@ -489,7 +540,7 @@ pub async fn run(config: Config, opts: Options) -> i32 {
                 no_monitor,
                 &store,
                 &jobs,
-                &harness,
+                &mut router,
                 &queue,
                 &mut notifier,
                 &mut plugins,
@@ -509,11 +560,8 @@ pub async fn run(config: Config, opts: Options) -> i32 {
                             coordinator.reload_detector(new.detector_config());
                             coordinator.reload_voice(new.voice.clone());
                             // Jobs already queued keep the harness they were submitted with.
-                            harness = HarnessSpec::from_config(
-                                &new.default_harness,
-                                &new.harnesses[&new.default_harness],
-                                &new,
-                            );
+                            router.reload(&new);
+                            speak = new.speak_replies && cfg!(target_os = "macos");
                             eprintln!("[zorad] config reloaded: wake names {:?}", new.wake_names);
                         } else {
                             notifier.notify(
@@ -603,7 +651,7 @@ fn execute(
     no_monitor: bool,
     store: &StoreHandle,
     jobs: &JobManager,
-    harness: &HarnessSpec,
+    router: &mut Router,
     queue: &Arc<InputQueue<Item>>,
     notifier: &mut Notifier,
     plugins: &mut HashMap<String, Plugin>,
@@ -677,11 +725,19 @@ fn execute(
                 }
                 other => other,
             };
+            let mut harness_id = router.default_spec().id.clone();
             let rejected = match admission {
                 Submit::Accepted => {
-                    let (id, text, h) = (cmd.id.clone(), cmd.text.clone(), harness.id.clone());
+                    // The agent is chosen before anything is recorded, so history and the workspace lock see it.
+                    let routed = router.dispatch(&cmd);
+                    harness_id = routed.harness.clone();
+                    eprintln!(
+                        "[zorad] route id={} harness={} resume={} answer={} followUp={}",
+                        cmd.id, routed.harness, routed.resume, cmd.answer, cmd.follow_up
+                    );
+                    let (id, text, h) = (cmd.id.clone(), cmd.text.clone(), routed.harness.clone());
                     store.send_critical(move |s| s.record_command(&id, &text, &h, "queued"));
-                    match jobs.submit(cmd.id.clone(), cmd.text.clone(), harness.clone()) {
+                    match jobs.submit(cmd.id.clone(), routed.text, routed.spec) {
                         Submit::Accepted => None,
                         other => {
                             let id = cmd.id.clone();
@@ -699,7 +755,7 @@ fn execute(
                     &ZoraEvent::CommandQueued {
                         id: cmd.id,
                         text: cmd.text,
-                        harness: harness.id.clone(),
+                        harness: harness_id,
                     },
                     plugins,
                 ),
@@ -781,4 +837,14 @@ fn job_event(
             notifier.notify(&ZoraEvent::Degraded { reason }, plugins)
         }
     }
+}
+
+/// Opens the follow-up window for the job `context`, whose reply was just given.
+fn follow_up(coordinator: &mut Coordinator, context: String, now: Ns) -> Vec<Effect> {
+    let fx = coordinator.handle(Input::FollowUp { context }, now);
+    eprintln!(
+        "[zorad] follow-up window open={}",
+        coordinator.follow_up_open()
+    );
+    fx
 }

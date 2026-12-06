@@ -27,6 +27,10 @@ pub enum Input {
     Partial {
         text: String,
     },
+    /// A job finished (and its reply was spoken): open the follow-up window from now. `context` is that job's id.
+    FollowUp {
+        context: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -57,6 +61,7 @@ pub struct Coordinator {
     detector: CommandDetector,
     suppression: Suppression,
     hold_back: Ns,
+    follow_up: Ns,
     sync_timeout: Ns,
     horizon: Ns,
     pending: Vec<(Command, Ns)>,
@@ -83,6 +88,7 @@ impl Coordinator {
             detector: CommandDetector::new(config.detector_config()),
             suppression: Suppression::new(pad, now),
             hold_back,
+            follow_up: secs(config.capture.follow_up_seconds),
             sync_timeout: SECOND,
             horizon,
             pending: Vec::new(),
@@ -101,6 +107,10 @@ impl Coordinator {
 
     pub fn is_capturing(&self) -> bool {
         self.detector.is_capturing()
+    }
+
+    pub fn follow_up_open(&self) -> bool {
+        self.detector.follow_up_open()
     }
 
     pub fn pending_count(&self) -> usize {
@@ -132,6 +142,12 @@ impl Coordinator {
                 capturing,
             } => self.synced(id, at, healthy, capturing, now, &mut fx),
             Input::Tick => self.tick(now, &mut fx),
+            Input::FollowUp { context } => {
+                if self.follow_up > 0 {
+                    self.detector
+                        .open_follow_up(now, now + self.follow_up, context);
+                }
+            }
             Input::Partial { text } => {
                 let quiet = self.early_listening.is_none_or(|t| now - t > 8 * SECOND);
                 if quiet

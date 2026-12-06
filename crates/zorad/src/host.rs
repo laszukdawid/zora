@@ -218,6 +218,12 @@ pub enum Item {
     },
     Notice(String),
     Job(crate::jobs::JobEvent),
+    /// Zora finished saying reply number `reply` (of job `context`): open the follow-up window, unless a newer job
+    /// has finished since.
+    Spoken {
+        context: String,
+        reply: u64,
+    },
     Shutdown,
     /// The attached plugin connection failed: stop and exit non-zero so the app restarts the core.
     Restart,

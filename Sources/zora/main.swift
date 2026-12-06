@@ -18,7 +18,7 @@ usage: zora <command> [options]
   status                     Show permissions, speech model, login item and the dictation monitor.
   voice <command>            Owner voice verification (experimental): enroll, record, score, status, forget.
 
-  --config <path>            Config file (default ~/.config/zora/config.json).
+  --config <path>            Config file (default ~/.config/zora/config.yaml).
 
   Transcript, jobs and simulation live in the core: `Zora.app/Contents/MacOS/zorad help`.
 """

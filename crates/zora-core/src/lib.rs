@@ -6,5 +6,6 @@ pub mod coordinator;
 pub mod detector;
 pub mod harness;
 pub mod model;
+pub mod route;
 pub mod store;
 pub mod suppression;

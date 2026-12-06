@@ -1693,3 +1693,93 @@ fn stop_it_during_ownership_registration_never_runs_the_job() {
     );
     assert!(!started.exists(), "the harness ran:\n{err}");
 }
+
+/// A finished job opens the follow-up window: "Zora, … Do it." carries on, and the harness learns it through
+/// `ZORA_FOLLOW_UP`; "…, answer me" also sets `ZORA_ANSWER`.
+#[cfg(unix)]
+#[test]
+fn the_next_turn_needs_only_the_short_phrases() {
+    let env = Env::new();
+    let cfg = env.config(
+        json!([
+            {"delayMs": 3500, "say": "Hey Zora, open the dashboard. Do it, Zora.", "durMs": 800},
+            {"delayMs": 5000, "say": "Zora, the first one.", "durMs": 800},
+            {"delayMs": 300, "say": "Do it.", "durMs": 400},
+            {"delayMs": 5000, "say": "Zora, why that one? Answer me.", "durMs": 800}
+        ]),
+        sh(
+            "if [ \"$ZORA_ANSWER\" = 1 ]; then echo \"answer: $1\"; elif [ \"$ZORA_FOLLOW_UP\" = 1 ]; then echo \"follow: $1\"; else echo 'Which one?'; fi",
+            &[],
+        ),
+    );
+    let child = env.start(&cfg);
+    let done = wait_for(Duration::from_secs(30), || {
+        env.commands()
+            .into_iter()
+            .find(|c| c.2 == "succeeded" && c.3.as_deref().is_some_and(|s| s.starts_with("answer")))
+    });
+    let (_, err) = term_and_collect(child);
+    let summaries: Vec<_> = env.commands().into_iter().filter_map(|c| c.3).collect();
+    assert!(
+        done.is_some(),
+        "no answer turn; commands: {:?}; stderr:\n{err}",
+        env.commands()
+    );
+    assert_eq!(
+        summaries,
+        [
+            "Which one?",
+            "follow: the first one",
+            "answer: why that one"
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ask_by_name_routes_and_the_follow_up_returns_to_that_agent() {
+    let env = Env::new();
+    let cfg = env.config(
+        json!([
+            {"delayMs": 3500, "say": "Hey Zora, ask helper to list the files. Do it, Zora.", "durMs": 800},
+            {"delayMs": 5000, "say": "Zora, and the hidden ones.", "durMs": 800},
+            {"delayMs": 300, "say": "Do it.", "durMs": 400},
+            {"delayMs": 9000, "say": "Hey Zora, open the dashboard. Do it, Zora.", "durMs": 800}
+        ]),
+        sh("echo \"default: $1\"", &[]),
+    );
+    // A second agent, called "helper", that reports its session and whether it continues one.
+    let mut doc: Value = serde_json::from_slice(&std::fs::read(&cfg).unwrap()).unwrap();
+    doc["harnesses"]["helper"] = json!({"type": "argv", "workspace": env.home.join("ws"), "executable": "/bin/sh",
+        "args": ["-c", "echo \"helper ${ZORA_FOLLOW_UP:-0} $ZORA_SESSION: $1\"", "zora", "{prompt}"],
+        "names": ["helper"]});
+    // A short window, so the last command comes after it and goes to the default agent again.
+    doc["capture"]["followUpSeconds"] = json!(6);
+    std::fs::write(&cfg, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+    let child = env.start(&cfg);
+    let done = wait_for(Duration::from_secs(40), || {
+        env.commands()
+            .into_iter()
+            .find(|c| c.3.as_deref().is_some_and(|s| s.starts_with("default")))
+    });
+    let (_, err) = term_and_collect(child);
+    assert!(
+        done.is_some(),
+        "commands: {:?}; stderr:\n{err}",
+        env.commands()
+    );
+    let summaries: Vec<String> = env.commands().into_iter().filter_map(|c| c.3).collect();
+    assert_eq!(summaries.len(), 3, "{summaries:?}");
+    let first: Vec<&str> = summaries[0].splitn(3, ' ').collect();
+    let second: Vec<&str> = summaries[1].splitn(3, ' ').collect();
+    assert_eq!((first[0], first[1], first[2]), ("helper", "0", first[2]));
+    assert!(first[2].ends_with(": list the files"), "{summaries:?}");
+    // Same agent, same session, now continued.
+    assert_eq!((second[0], second[1]), ("helper", "1"), "{summaries:?}");
+    assert_eq!(
+        first[2].split(':').next(),
+        second[2].split(':').next(),
+        "{summaries:?}"
+    );
+    assert_eq!(summaries[2], "default: open the dashboard");
+}

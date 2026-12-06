@@ -72,7 +72,7 @@ click **Allow** on both. Then run:
 ```
 
 Setup also downloads Apple's speech model for the configured language, which can take a few minutes. It exits 0
-when the config has no problems. It writes the config to `~/.config/zora/config.json`. Any `config:` lines it
+when the config has no problems. It writes the config to `~/.config/zora/config.yaml`. Any `config:` lines it
 prints are problems to fix in the steps below.
 
 ## 6. Choose the coding agent
@@ -101,12 +101,13 @@ Zora refuses to start with flags that skip an agent's permission checks (for exa
 
 ## 7. Edit the config file where needed
 
-These settings have no `zorad settings` command, so edit `~/.config/zora/config.json` with `jq`. Replace the file
+These settings have no `zorad settings` command, so edit `~/.config/zora/config.yaml` with `yq` (`brew install yq`;
+its expressions are jq's). Replace the file
 with `cat >` rather than `mv`, so it keeps its private permissions:
 
 ```bash
-cfg=~/.config/zora/config.json
-edit() { jq "$@" "$cfg" > "$cfg.new" && cat "$cfg.new" > "$cfg" && rm "$cfg.new"; }
+cfg=~/.config/zora/config.yaml
+edit() { yq "$@" "$cfg" > "$cfg.new" && cat "$cfg.new" > "$cfg" && rm "$cfg.new"; }
 ```
 
 **The agent's folder needs nothing.** Zora searches the `path` setting first, then every folder on the person's
@@ -125,7 +126,7 @@ ID:
 
 ```bash
 id=$(osascript -e 'id of app "Superwhisper"')
-edit --arg id "$id" '.dictation.bundleIDs += [$id]'
+id="$id" edit '.dictation.bundleIDs += [strenv(id)]'
 ```
 
 Afterwards, `"$Z/zorad" settings` must still show `"problems": []`.
@@ -231,8 +232,8 @@ sending tools (`slack_send_message`) off the list: drafts are safe to get wrong,
 not. Using `edit` from step 7, drop the lines for connectors the person doesn't have:
 
 ```bash
-edit --arg d "$D" '.harnesses.claude.allowedTools += [
-  "Bash(" + $d + "/bin/app *)",
+d="$D" edit '.harnesses.claude.allowedTools += [
+  "Bash(" + strenv(d) + "/bin/app *)",
   "mcp__claude_ai_Notion__notion-search",
   "mcp__claude_ai_Notion__notion-fetch",
   "mcp__claude_ai_Notion__notion-list-recent-pages",
@@ -243,7 +244,7 @@ edit --arg d "$D" '.harnesses.claude.allowedTools += [
 ] | .harnesses.claude.allowedTools |= unique'
 ```
 
-`$d` must be the full path (jq doesn't expand `~`), which `$D` already is.
+`d` must be the full path (yq doesn't expand `~`), which `$D` already is.
 
 **Make it Zora's folder**, unless the instructions went into the project's `AGENTS.md`. Use the workspace that
 `"$Z/zorad" settings` prints as `workspace`:
@@ -259,9 +260,9 @@ example.com, and Claude should print a one-line answer:
 
 ```bash
 cd "$D"
-tools=(); while IFS= read -r t; do tools+=("$t"); done < <(jq -r '.harnesses.claude.allowedTools[]' ~/.config/zora/config.json)
+tools=(); while IFS= read -r t; do tools+=("$t"); done < <(yq '.harnesses.claude.allowedTools[]' ~/.config/zora/config.yaml)
 claude -p "Open Firefox at example.com" --output-format text \
-  --permission-mode "$(jq -r '.harnesses.claude.permissionMode // "default"' ~/.config/zora/config.json)" \
+  --permission-mode "$(yq '.harnesses.claude.permissionMode // "default"' ~/.config/zora/config.yaml)" \
   --allowedTools "${tools[@]}" < /dev/null
 ```
 

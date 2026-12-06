@@ -282,8 +282,8 @@ problems, and the systemd unit sets `RestartPreventExitStatus=78`.
 The menu bar on every platform should go through `zorad` (`pause`, `resume`, `settings`) rather than edit files
 itself, so validation and the pause rules live in one place. The running core picks up changes within a second.
 
-`zorad settings set` and `zorad names add|remove` change only the keys they set, in the file's own JSON: other
-keys, including ones this version doesn't know, are kept. They hold an exclusive lock on `config.json.lock` (next
+`zorad settings set` and `zorad names add|remove` change only the keys they set, in the file's own format: other
+keys, including ones this version doesn't know, are kept. They hold an exclusive lock on `config.yaml.lock` (next
 to the config) from reading the file to replacing it, so two writers never lose each other's change. Writing the default config on first run takes the same lock. An editor
 that shows the settings before saving sends the values it loaded for the fields it changes under `expect`:
 
@@ -324,33 +324,86 @@ Phrases use the word "zora" as the name slot, so `"hey zora"` and `"do it zora"`
 also matches its sound-alikes (for "zora": "zara", "zura", "sora"), because speech engines rarely spell made-up names
 the same way twice. A name must be one word of at least 3 letters.
 
+**Carrying on the conversation.** When a job finishes, Zora listens for the next turn for `capture.followUpSeconds`
+(default 120). With `speakReplies` on, the window opens once Zora has finished saying the reply. In that window the
+shorter `phrases.followUpStart` ("Zora", "Hey") start a turn and `phrases.followUpEnd` ("Do it") ends it, as well as
+the usual phrases: "Zora, the Stribog one. Do it." A command captured in the window is a follow-up: it goes back to
+the agent that gave the reply, in the same session (see [Choosing the agent](#choosing-the-agent)). The job it
+answers is fixed when the capture starts, so another job finishing meanwhile can't take the reply. One turn closes
+the window; its job's result opens it again. Speech from before the job finished can't start a turn.
+`followUpSeconds: 0` turns the window off; like `holdBackSeconds`, it takes effect after a restart.
+
+**Asking instead of acting.** Ending with `phrases.answerEnd` ("answer me", "answer me Zora") instead of "do it"
+asks for a reply, not an action: "Hey Zora, what's on my calendar? Answer me." or, in the window, "Zora, why that
+one? Answer me." The turn is read-only: Claude runs in `plan` permission mode, Pi with only the `read` tool, Codex
+with the `read-only` sandbox. A custom harness gets `ZORA_ANSWER=1` and must keep to it itself.
+
+## Choosing the agent
+
+Zora is the interface; the agents do the work with their own tools and accounts. A command goes to
+`defaultHarness`, unless it names another harness: "Hey Zora, ask Claude to tell Arlo I'm late, do it Zora",
+"use Pi to …", or "Claude, …" (the name opens the command and has a comma after it). The name is taken off the
+command. Each harness answers to `names`; by default `claude` to "Claude", `codex` to "Codex" (and "codecs"), `pi`
+to "Pi" (and "pie"), and an `argv` harness to none.
+
+Every command runs in a session. A new command starts one; a follow-up continues the session of the job it
+answers, on that job's agent. Naming another agent in the window starts a new session there.
+
+| Harness | New session | Follow-up |
+|---|---|---|
+| `claude` | `--session-id <id>` | `--resume <id>` |
+| `pi` | `--session-id <id>` | `--session-id <id>` |
+| `codex` | a new `exec` | a new `exec` (no resume yet) |
+| `argv` | `ZORA_SESSION=<id>` | `ZORA_SESSION=<id>`, `ZORA_FOLLOW_UP=1` |
+
+**Speaking.** `speakReplies: true` (macOS) has Zora say the reply with `say` and tells Claude and Pi that it will be
+read aloud (`ZORA_SPEAKS=1` for a custom harness). Failures are always said. A success that took under a second
+isn't: it shows on screen (an app in front, a window moved), and that's the reply. Markdown, links and file paths
+are left out of what's said.
+
 ## Configuration
 
-Config lives at `~/.config/zora/config.json`. Missing keys fall back to defaults, and v1 config files still load.
-Names, phrases, capture limits, `voice` and the default harness apply live; everything else needs a restart.
+Config lives at `~/.config/zora/config.yaml`. A file ending in `.json` is read as JSON, and a v1 `config.json` is
+still found when there is no `config.yaml` beside it. Missing keys fall back to defaults. Names, phrases, capture
+limits, `voice` and the default harness apply live; everything else needs a restart. `zorad settings set` and
+`zorad names` rewrite the file, which drops YAML comments.
 
-```json
-{
-  "locale": "en-US",
-  "wakeNames": ["zora", "nova"],
-  "retentionHours": 4,
-  "phrases": { "start": ["hey zora"], "end": ["do it zora", "zora do it"], "cancel": ["zora cancel", "never mind zora"] },
-  "capture": { "holdBackSeconds": 1.5, "timeoutSeconds": 180, "maxGapSeconds": 30, "maxChars": 4000 },
-  "dictation": { "bundleIDs": ["com.typewhisper.mac"], "linuxApps": ["my-dictation-tool"], "windowsApps": ["MyDictation.exe"], "windowsExperimental": false, "padSeconds": 1, "monitor": "plugin" },
-  "voice": { "commands": "anyone", "threshold": 0.5, "blockWhilePlaying": true },
-  "defaultHarness": "claude",
-  "harnesses": {
-    "claude": { "type": "claude", "workspace": "~/projects/some-repo", "permissionMode": "acceptEdits" },
-    "codex":  { "type": "codex", "workspace": "~/projects/some-repo" },
-    "pi":     { "type": "pi", "workspace": "~/projects/some-repo", "extraArgs": ["--model", "sonnet"] },
-    "custom": { "type": "argv", "workspace": "~/projects/some-repo", "executable": "opencode", "args": ["run", "{prompt}"] }
-  },
-  "plugins": { "macos": { "config": { "sounds": true } } },
-  "notifications": {
-    "macos": ["captureStarted", "commandQueued", "jobStarted", "jobSucceeded", "jobFailed", "captureDiscarded", "degraded"],
-    "log": ["*"]
-  }
-}
+```yaml
+locale: en-US
+wakeNames: [zora, nova]
+retentionHours: 4
+phrases:
+  start: [hey zora]
+  end: [do it zora, zora do it]
+  cancel: [zora cancel, never mind zora]
+  followUpStart: [zora, hey]
+  followUpEnd: [do it]
+  answerEnd: [answer me zora, answer me]
+  direct: [zora stop recording, stop recording zora]
+capture: {holdBackSeconds: 1.5, followUpSeconds: 120, timeoutSeconds: 180, maxGapSeconds: 30, maxChars: 4000}
+dictation:
+  bundleIDs: [com.typewhisper.mac]
+  linuxApps: [my-dictation-tool]
+  windowsApps: [MyDictation.exe]
+  windowsExperimental: false
+  padSeconds: 1
+  monitor: plugin
+voice: {commands: anyone, threshold: 0.5, blockWhilePlaying: true}
+defaultHarness: claude
+speakReplies: true
+harnesses:
+  claude: {type: claude, workspace: ~/projects/some-repo, permissionMode: acceptEdits}
+  codex: {type: codex, workspace: ~/projects/some-repo}
+  pi: {type: pi, workspace: ~/projects/some-repo, extraArgs: [--model, sonnet], names: [pi, pie]}
+  custom: {type: argv, workspace: ~/projects/some-repo, executable: opencode, args: [run, "{prompt}"]}
+capabilities:
+  screenshot: {enabled: true, dir: ~/Pictures/Zora}
+  screenRecording: {enabled: true, dir: ~/Movies/Zora, maxMinutes: 30}
+plugins:
+  macos: {config: {sounds: true}}
+notifications:
+  macos: [captureStarted, commandQueued, jobStarted, jobSucceeded, jobFailed, captureDiscarded, degraded]
+  log: ["*"]
 ```
 
 - `type` is `claude`, `codex`, `pi` or `argv`. The first three build their own command line (`claude -p … --output-format
@@ -381,6 +434,32 @@ Names, phrases, capture limits, `voice` and the default harness apply live; ever
 - Jobs on the same workspace run one at a time.
 - `plugins.macos.config.sounds: false` turns the menu-bar sounds off.
 - `voice` is the experimental owner voice check; see [Owner voice](#owner-voice-experimental).
+- `capabilities` are tools Zora gives its jobs; see [Capabilities](#capabilities-macos).
+- `phrases.direct` are commands complete in themselves: said on their own ("Zora, stop recording."), they run at once
+  with no "do it". The command text is the phrase without the name. The same rule as for cancel applies: the phrase
+  ends what was said, with at most two words before it.
+
+## Capabilities (macOS)
+
+Zora lends its eyes to the jobs it starts. Each tool is off until its `capabilities` entry says `enabled: true`. Jobs
+call them back through `zorad`. Accounts and app tools (Slack, Notion, mail) belong to the agents: route those
+commands to an agent that has them (see [Choosing the agent](#choosing-the-agent)).
+
+| Capability | Command | Needs |
+|---|---|---|
+| `screenshot` | `zorad screenshot` prints the PNG it saved in `dir` | Screen Recording for Zora.app |
+| `screenRecording` | `zorad record start`, `record stop` (prints the `.mov`), `record status` | Screen Recording for Zora.app, `ffmpeg` on `path` |
+
+With any capability on, every job gets `ZORA_BIN` (this `zorad`) and `ZORA_TOOLS` (how to use the enabled tools).
+The `claude` and `pi` harnesses also get `ZORA_TOOLS` as `--append-system-prompt`; a custom harness passes it on
+itself.
+
+- **Screen Recording.** macOS asks once for Zora.app (System Settings → Privacy & Security → Screen & System Audio
+  Recording). macOS applies the switch only after Zora.app is quit and reopened; until then every capture asks again,
+  and ffmpeg waits at the check instead of failing, so `record start` stops it if no file appears within 6 s.
+- **Recording.** `record start` runs ffmpeg in its own process group, so it outlives the job that started it, and
+  stops by itself after `maxMinutes`. "Zora, stop recording." is a `phrases.direct` command. `screencapture -v`
+  can't be used: every signal that stops it throws the file away.
 
 ## Owner voice (experimental)
 

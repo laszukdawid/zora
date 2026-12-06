@@ -46,7 +46,7 @@ plugin(s) ──JSON lines──► PluginHost ──► InputQueue (ordered, bo
   - SQLite in WAL mode, with the same schema as v1 plus job-ownership columns. Writes are batched, retention covers both tables, and secure_delete is on.
   - A read-only mode for CLI queries.
   - Paths: `~/Library/Application Support/Zora/zora.sqlite` (macOS) or `$XDG_STATE_HOME/zora/zora.sqlite` (Linux), with `0700`/`0600` permissions. On Windows the store and the pause file live in `%LOCALAPPDATA%\Zora` and get no mode of their own: they inherit the user profile's ACL, which grants only the user, SYSTEM and Administrators.
-- **Config.** JSON, the same as v1 (`~/.config/zora/config.json` on macOS and Linux, `%APPDATA%\Zora\config.json` on Windows). The `path` setting is `;`-separated on Windows. It adds a `plugins` section. Validation rejects permission-bypass flags anywhere in a harness's argv, including `allowedTools`.
+- **Config.** YAML (`~/.config/zora/config.yaml` on macOS and Linux, `%APPDATA%\Zora\config.yaml` on Windows), or JSON as in v1 when the file ends in `.json`; a lone `config.json` from v1 is still found. The `path` setting is `;`-separated on Windows. It adds a `plugins` section. Validation rejects permission-bypass flags anywhere in a harness's argv, including `allowedTools`.
 - **Harness.** argv with `{prompt}` passed as a single argument and no shell. On Windows a batch file never receives the prompt, because cmd.exe would parse it again: an npm shim such as `claude.cmd` is replaced by the `node` script or `.exe` it starts, and any other `.cmd`/`.bat` is refused. Claude's JSON output is summarized; the permission-mode allowlist applies.
 
 ### Daemon (`crates/zorad`, Rust): tokio current-thread runtime, plugin host, jobs, CLI
