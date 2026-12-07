@@ -255,3 +255,9 @@ fn alive(pid: i32) -> bool {
 fn has_data(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.len() > 0)
 }
+
+/// The file a running screen recording writes to; None when none runs. Cheap: no process is started.
+pub fn recording_state() -> Option<String> {
+    let (pid, path) = read_state(&state_path())?;
+    (unsafe { libc::kill(pid, 0) } == 0).then_some(path)
+}

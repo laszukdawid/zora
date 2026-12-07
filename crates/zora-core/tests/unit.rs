@@ -115,6 +115,29 @@ fn builtin_agents_build_their_own_command_lines() {
         "/opt/pi"
     );
     assert!(Harness::preset("argv").is_none());
+    // The talk agent keeps the worker's model settings and none of its tools or extensions.
+    let worker = Harness {
+        extra_args: [
+            "--model",
+            "openai/x",
+            "--tools",
+            "read,bash",
+            "-e",
+            "ext.ts",
+            "--thinking=low",
+        ]
+        .map(String::from)
+        .to_vec(),
+        ..Harness::preset("pi").unwrap()
+    };
+    let talk = HarnessSpec::talk("talk", &worker, &config, "/tmp/talk").argv("hi");
+    assert!(talk.contains(&"--no-tools".to_string()));
+    assert!(talk.windows(2).any(|w| w == ["--model", "openai/x"]));
+    assert!(talk.windows(2).any(|w| w == ["--thinking", "low"]));
+    for gone in ["--tools", "read,bash", "-e", "ext.ts"] {
+        assert!(!talk.contains(&gone.to_string()), "{gone} in {talk:?}");
+    }
+    assert_eq!(talk.last().map(String::as_str), Some("hi"));
     // An old argv entry without an executable ran claude, and still does.
     let legacy: Harness =
         serde_json::from_value(serde_json::json!({"type": "argv", "args": ["-p", "{prompt}"]}))
@@ -1210,6 +1233,18 @@ fn follow_up_window_takes_the_short_phrases_once_and_only_inside_it() {
         [("Stribog please".to_string(), true)]
     );
 
+    // A bare "Zora, do it" in the window goes on with no text (the daemon decides); outside one it is empty.
+    let mut d = CommandDetector::new(config.clone());
+    d.open_follow_up(10 * S, 130 * S, "talk-1".into());
+    assert_eq!(
+        cmds(d.feed(&seg("Zora, do it.", 20 * S))),
+        [(String::new(), true)]
+    );
+    let mut d = CommandDetector::new(config.clone());
+    assert!(cmds(d.feed(&seg("Hey Zora, do it.", 20 * S))).is_empty());
+    d.open_follow_up(10 * S, 130 * S, "talk-1".into());
+    assert!(cmds(d.feed(&seg("Zora, answer me.", 30 * S))).is_empty());
+
     // A normal command inside the window is a follow-up as well.
     let mut d = CommandDetector::new(config.clone());
     d.open_follow_up(10 * S, 130 * S, "job-1".into());
@@ -1642,6 +1677,25 @@ fn answer_turns_are_read_only_for_every_agent_kind() {
     c.speak_replies = true;
     let pi = HarnessSpec::from_config("pi", &c.harnesses["pi"], &c);
     assert!(pi.args[1].contains("read aloud"));
+}
+
+#[test]
+fn context_goes_in_front_of_the_prompt_for_known_agents_and_in_env_for_all() {
+    let c = routed_config();
+    assert!(!c.context.enabled, "context is off until enabled");
+    let mut pi = HarnessSpec::from_config("pi", &c.harnesses["pi"], &c);
+    assert_eq!(pi.with_context("open it", None), "open it");
+    assert!(!pi.env.iter().any(|(k, _)| k == "ZORA_CONTEXT"));
+    let prompt = pi.with_context("open it", Some("- In front: Firefox\n"));
+    assert_eq!(prompt, "- In front: Firefox\n\nThe command:\nopen it");
+    assert!(
+        pi.env
+            .contains(&("ZORA_CONTEXT".into(), "- In front: Firefox\n".into()))
+    );
+    // A custom harness matches on the bare command (fast paths); it reads ZORA_CONTEXT itself.
+    let mut desk = HarnessSpec::from_config("desk", &c.harnesses["desk"], &c);
+    assert_eq!(desk.with_context("open it", Some("x")), "open it");
+    assert!(desk.env.contains(&("ZORA_CONTEXT".into(), "x".into())));
 }
 
 #[test]

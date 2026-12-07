@@ -266,6 +266,7 @@ its output file (nothing is linked).
 | `zorad transcript --since 30m [--last N] [--json]` | Print the stored transcript (the newest N lines with `--last`) |
 | `zorad commands [--since 4h] [--json]` | Voice commands and their jobs, never the transcript |
 | `zorad jobs [cancel\|clear <id>]` | List unfinished jobs; cancel a running one; clear one after checking it by hand |
+| `zorad screenshot`, `zorad record start\|stop\|status`, `zorad context` (macOS) | The tools jobs call back into, and the context a command would carry; see [Capabilities](#capabilities-macos) and [Context](#context) |
 | `zorad simulate script.txt` | Feed a scripted transcript through the command logic (dry run) |
 | `zora setup [--project <dir>]` (macOS) | Permissions, speech model, config and project folder |
 | `zora status` (macOS) | Permissions, speech model, login item, dictation monitor |
@@ -336,7 +337,8 @@ the window; its job's result opens it again. Speech from before the job finished
 **Asking instead of acting.** Ending with `phrases.answerEnd` ("answer me", "answer me Zora") instead of "do it"
 asks for a reply, not an action: "Hey Zora, what's on my calendar? Answer me." or, in the window, "Zora, why that
 one? Answer me." The turn is read-only: Claude runs in `plan` permission mode, Pi with only the `read` tool, Codex
-with the `read-only` sandbox. A custom harness gets `ZORA_ANSWER=1` and must keep to it itself.
+with the `read-only` sandbox. A custom harness gets `ZORA_ANSWER=1` and must keep to it itself. With `talk` on, an
+answer turn that doesn't name an agent goes to the talk agent instead (see [Active listening](#active-listening)).
 
 ## Choosing the agent
 
@@ -359,13 +361,14 @@ answers, on that job's agent. Naming another agent in the window starts a new se
 **Speaking.** `speakReplies: true` (macOS) has Zora say the reply with `say` and tells Claude and Pi that it will be
 read aloud (`ZORA_SPEAKS=1` for a custom harness). Failures are always said. A success that took under a second
 isn't: it shows on screen (an app in front, a window moved), and that's the reply. Markdown, links and file paths
-are left out of what's said.
+are left out of what's said. Everything Zora says goes through one queue; see [One voice](#one-voice).
 
 ## Configuration
 
 Config lives at `~/.config/zora/config.yaml`. A file ending in `.json` is read as JSON, and a v1 `config.json` is
 still found when there is no `config.yaml` beside it. Missing keys fall back to defaults. Names, phrases, capture
-limits, `voice` and the default harness apply live; everything else needs a restart. `zorad settings set` and
+limits, `voice`, the harnesses, `speakReplies`, `context`, `desktopLane` and `talk` apply live; everything else needs a
+restart. `zorad settings set` and
 `zorad names` rewrite the file, which drops YAML comments.
 
 ```yaml
@@ -379,7 +382,7 @@ phrases:
   followUpStart: [zora, hey]
   followUpEnd: [do it]
   answerEnd: [answer me zora, answer me]
-  direct: [zora stop recording, stop recording zora]
+  direct: [zora stop recording, stop recording zora, zora status, status zora]
 capture: {holdBackSeconds: 1.5, followUpSeconds: 120, timeoutSeconds: 180, maxGapSeconds: 30, maxChars: 4000}
 dictation:
   bundleIDs: [com.typewhisper.mac]
@@ -399,6 +402,9 @@ harnesses:
 capabilities:
   screenshot: {enabled: true, dir: ~/Pictures/Zora}
   screenRecording: {enabled: true, dir: ~/Movies/Zora, maxMinutes: 30}
+context: {enabled: true, transcriptSeconds: 90}
+desktopLane: {command: [~/zora-workspace/bin/zora-desk, --fast-only, "{prompt}"], timeoutSeconds: 20}
+talk: {enabled: true, harness: pi, idleSeconds: 300, timeoutSeconds: 60}
 plugins:
   macos: {config: {sounds: true}}
 notifications:
@@ -431,10 +437,13 @@ notifications:
   `--yolo`, `--ignore-rules`, `--trust`, and `--cd`/`-C`/`--add-dir`/`--worktree`, which move or widen where it may write; Pi's
   `--approve`/`-a`). The Codex and Pi flags are also checked when a custom command
   starts `codex` or `pi`; any other program gets only the generic checks.
-- Jobs on the same workspace run one at a time.
+- Jobs on the same workspace run one at a time. The desktop helper and the talk agent each have a slot of their own
+  beside them.
 - `plugins.macos.config.sounds: false` turns the menu-bar sounds off.
 - `voice` is the experimental owner voice check; see [Owner voice](#owner-voice-experimental).
 - `capabilities` are tools Zora gives its jobs; see [Capabilities](#capabilities-macos).
+- `context` puts what Zora sees in front of each command; see [Context](#context).
+- `desktopLane` and `talk` are the desktop lane and the talk agent; see [Active listening](#active-listening).
 - `phrases.direct` are commands complete in themselves: said on their own ("Zora, stop recording."), they run at once
   with no "do it". The command text is the phrase without the name. The same rule as for cancel applies: the phrase
   ends what was said, with at most two words before it.
@@ -460,6 +469,114 @@ itself.
 - **Recording.** `record start` runs ffmpeg in its own process group, so it outlives the job that started it, and
   stops by itself after `maxMinutes`. "Zora, stop recording." is a `phrases.direct` command. `screencapture -v`
   can't be used: every signal that stops it throws the file away.
+
+## Context
+
+With `context.enabled: true`, every command carries what Zora saw as it came in, so the agent starts from it instead
+of looking around (each look costs a model round trip, about 2 s):
+
+- the window in front and the others on screen, with their titles (macOS; titles need Screen Recording),
+- whether a screen recording runs, and the latest screenshot and recording in the capability folders,
+- the other jobs still queued or running, with what was asked,
+- what the owner said in the last `transcriptSeconds` (default 90): only speech that [voice ID](#owner-voice-experimental)
+  scores as the owner's. Other people's, mixed and unscored speech never goes to an agent, so without an enrolled
+  voice there is none. During a conversation with the talk agent, a worker command also gets what was said there;
+  see [Active listening](#active-listening).
+
+The `claude`, `pi` and `codex` harnesses get it in front of the command in the prompt. Every harness also gets it as
+`ZORA_CONTEXT`; a custom harness passes it on itself. Zora gathers it in the service loop in about 20 ms.
+`zorad context` prints the screen and capture part of it, which is all the CLI can see.
+
+## Active listening
+
+Zora keeps talking and navigating while workers run. Each piece is a switch; with all of them off Zora works as
+before.
+
+```mermaid
+flowchart TB
+  Det[command heard] --> Ctl{status or stop?}
+  Ctl -->|yes| Voice
+  Ctl -->|no| Ans{answer me?}
+  Ans -->|yes, talk on| Talk["talk agent<br/>no tools, own slot"]
+  Ans -->|no| Desk["desktop helper<br/>own slot"]
+  Desk -->|exit 3: not mine| Worker[worker queue]
+  Talk --> Voice[one voice]
+  Worker -->|result| Voice
+  Voice -. own voice dropped .-> Det
+```
+
+**Desktop lane** (`desktopLane.command`). Every action that doesn't name an agent goes first to a fast helper, in a slot
+of its own, so "show me Firefox" never waits behind a worker. `{prompt}` is the command. The helper exits 0 when
+it did it (Zora stays quiet: it shows on screen), 3 when the command isn't one of its own and it did nothing (Zora
+passes the command on to the agent, once), and anything else when it failed (Zora says why). It gets
+`timeoutSeconds` (default 20), and the same `ZORA_BIN`/`ZORA_TOOLS` as a job. A script with a few fixed phrasings
+("show me <app>" → `open -a`) that exits 3 for anything else is enough; it must never call a model, and it should
+claim only what it positively recognizes ("close Gmail" isn't "show me Gmail"). One action runs at a time and two
+can wait; a command past that is rejected, not handed to a worker. The lane doesn't stop a worker from using the
+screen too.
+
+**Status, no model.** "Zora, status." (a `phrases.direct` command) or "Hey Zora, how's it going? Answer me." tells
+who is on what and for how long (said, and shown as a notification; with speech off only shown): "Claude has been on "review PR 74" for 40 seconds; last step: requested details for
+PR 74." For a Pi job (including one a custom harness runs with `--session-id $ZORA_SESSION`) the last step comes from
+the tail of its session file in the job's workspace folder, `~/.pi/agent/sessions/--<workspace>--/<time>_<session>.jsonl`,
+as a fixed phrase per kind of tool call. Arguments and output are never read out; a step older than the job, an unknown tool or a half-written line
+gives state and time only. "Stop Claude" or "stop everything", ended with "do it", stops by name: the jobs
+running and the ones waiting, together. "Stop everything" also keeps a command still with the desktop helper from
+going on to a worker ("Nothing more goes on to an agent."); a desktop action already under way still finishes. Ended with "answer me" it stops nothing ("answer me" never changes
+anything). A bare "Stop it, Zora." ends a conversation that is mid-turn, otherwise stops the one running worker;
+with several running Zora names them and asks.
+
+**Talking it through** (`talk`, needs `speakReplies`). "Hey Zora, what should I tell Anna? Answer me." goes to the
+talk agent instead of a worker. A `pi` harness runs with no tools, MCP, session, extensions, skills or project files
+(`--no-tools --no-mcp --no-session …`), in an empty folder beside the store, and takes only `--model`, `--provider`
+and `--thinking` from its `extraArgs`; an `argv` harness runs as configured and
+gets `ZORA_TALK=1` and the instructions in `ZORA_TALK_PROMPT`. Each turn is given what Zora sees (as in
+[Context](#context), when that's on), the jobs running and their recent results, and the conversation so far.
+
+- One turn at a time. What the person says while a turn runs goes into the next one, in order, and the reply it
+  overtook is never said.
+- Replies enter the conversation once the person heard them (their playback finished). A turn that failed enters
+  as Zora's "Sorry, I couldn't answer that."; a reply that couldn't be played, or was cut off by dictation, enters
+  only as a note that Zora answered and the person didn't hear it, never with its text.
+- The person hands work over: a worker command given while the conversation is live ("Zora, ask Claude to draft
+  that in Slack. Do it.") carries the conversation in its context, with Zora's last answer pinned as what "that"
+  means, and the worker is told to ask instead of acting when "that" or a name is unclear. A bare "Zora, do it"
+  right after an answer hands over that answer itself ("Do what Zora proposed last."); with no answer heard since
+  the person last spoke, Zora asks what to do. While a reply hasn't been heard yet, Zora answers "Wait for my
+  answer, then say that again." and starts nothing. Once a worker has it, Zora says "Handed to Claude."
+- What a command carries is decided when it is heard: waiting behind the desktop helper doesn't change it. A
+  command in the window of a conversation that has ended since does nothing, not even a desktop action ("move
+  that left"): Zora answers "That conversation is over. Say the whole request." (a bare "Zora, do it" there is
+  just ignored). Status and stop still work there.
+- A follow-up in the window of a worker's reply, "Hey Zora" included, still goes to that worker's session, without
+  the conversation. To talk instead, let the window close first.
+- The conversation ends after `idleSeconds` (default 300) without a turn, or with "Stop it, Zora."
+- **A local model** answers in about 0.5 s once loaded (4 s the first time), against about 4 s for tool-free Pi
+  (measured on an M-series Mac with Qwen3.5-4B Q4_K_M through Ollama, `think: false`). Point `talk.harness` at an
+  `argv` harness whose script posts `ZORA_TALK_PROMPT` and the prompt to Ollama's `/api/chat` and prints the reply,
+  for example `local: {type: argv, workspace: ~/zora-workspace, executable: ~/zora-workspace/bin/zora-talk-local,
+  args: ["{prompt}"]}` with `talk: {enabled: true, harness: local}`. It is a trial: Pi stays the default.
+
+### One voice
+
+Everything Zora says goes through one queue, one utterance at a time. Answers to the person (talk replies, status,
+handoffs) go before worker results. Zora doesn't start while a command is being captured or held back, while
+dictation runs or the dictation monitor isn't healthy (it would type Zora's words; dictation starting cuts Zora
+off), or less than 0.8 s after the last
+speech it heard (at most 5 s, so other people talking can't hold it forever). At most 8 things wait (worker
+results are dropped first), nothing is longer than 600 characters, and nothing new starts once Zora shuts down.
+Turning `speakReplies` off forgets what is waiting and cuts off what is being said; turning `talk` off does that
+for talk replies only and ends the conversation. Losing the dictation monitor's health cuts Zora off too.
+
+The menu bar and notifications show the desktop helper, talk turns and Zora's own answers like jobs, under their
+own ids ([protocol.md](protocol.md#notify-core--plugin)); the ACDC board leaves them out. A talk answer is only
+said, never shown, so a notification can't offer one the person never heard. Speech from an agent or helper itself
+(the `zora-desk` worker path speaks when `speakReplies` is off) doesn't go through the one voice and isn't gated. During a conversation a worker's result says whose it is ("Claude
+finished: …") and doesn't move the follow-up window away from the conversation.
+
+Speech the microphone picks up while Zora speaks, from 0.25 s before until 1 s after, is Zora's own: it is neither
+stored nor matched, however late its segment arrives. Speaking over Zora therefore isn't heard; wait for it to
+finish.
 
 ## Owner voice (experimental)
 

@@ -569,7 +569,9 @@ impl CommandDetector {
                 self.capturing = false;
                 self.units.drain(..=e_last);
                 // Limits apply even when both delimiters arrive in one segment.
-                if text.is_empty() {
+                // A bare "Zora, do it" in a follow-up window goes on: after a conversation it hands over what Zora
+                // proposed, and the daemon discards it anywhere else.
+                if text.is_empty() && (follow_up.is_none() || answer) {
                     out.push(DetectorOutput::Discarded(DiscardReason::Empty));
                 } else if text.chars().count() > self.config.max_chars {
                     out.push(DetectorOutput::Discarded(DiscardReason::TooLong));

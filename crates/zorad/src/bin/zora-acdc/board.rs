@@ -83,6 +83,9 @@ pub struct Board<T: Transport> {
     next: u64,
 }
 
+/// Job ids of what Zora does itself (docs/protocol.md).
+const ZORAS_OWN: [&str; 3] = ["desk-", "turn-", "reply-"];
+
 impl<T: Transport> Board<T> {
     pub fn new(transport: T, settings: Settings) -> Self {
         Board {
@@ -95,6 +98,8 @@ impl<T: Transport> Board<T> {
 
     pub fn handle(&mut self, n: &Notice) -> Result<(), String> {
         let job = match (n.kind.as_str(), &n.job) {
+            // Zora's own work (the desktop helper, talk turns, answers without a job) isn't a task for the board.
+            (_, Some(job)) if ZORAS_OWN.iter().any(|p| job.starts_with(p)) => return Ok(()),
             ("commandQueued" | "jobStarted" | "jobSucceeded" | "jobFailed", Some(job)) => {
                 job.clone()
             }
@@ -352,6 +357,22 @@ mod tests {
                 .unwrap()
                 .ends_with("Added the test.")
         );
+        assert!(b.jobs.is_empty());
+    }
+
+    #[test]
+    fn zoras_own_work_never_becomes_a_task() {
+        let mut b = Board::new(Fake::default(), settings());
+        for job in ["desk-1", "turn-1", "reply-1"] {
+            for kind in ["jobStarted", "jobSucceeded", "jobFailed"] {
+                let n = Notice {
+                    job: Some(job.into()),
+                    ..notice(kind, "x")
+                };
+                b.handle(&n).unwrap();
+            }
+        }
+        assert!(paths(&b).is_empty());
         assert!(b.jobs.is_empty());
     }
 
