@@ -4,6 +4,7 @@ use crate::detector::DetectorConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -40,7 +41,14 @@ impl Default for Phrases {
             follow_up_start: vec!["zora".into(), "hey".into()],
             follow_up_end: vec!["do it".into()],
             answer_end: vec!["answer me zora".into(), "answer me".into()],
-            direct: vec!["zora stop recording".into(), "stop recording zora".into()],
+            direct: [
+                "zora stop recording",
+                "stop recording zora",
+                "zora status",
+                "status zora",
+            ]
+            .map(String::from)
+            .to_vec(),
         }
     }
 }
@@ -301,6 +309,73 @@ impl Default for ScreenRecording {
     }
 }
 
+/// What Zora tells the agent with each command: the windows on screen, the latest captures, other jobs, and the
+/// speech of the last `transcriptSeconds`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Context {
+    pub enabled: bool,
+    pub transcript_seconds: f64,
+}
+
+impl Default for Context {
+    fn default() -> Self {
+        Context {
+            enabled: false,
+            transcript_seconds: 90.0,
+        }
+    }
+}
+
+/// The desktop lane: a fast helper tried first for every action that doesn't name an agent. It runs in its own slot,
+/// so "show me Firefox" never waits behind a worker. It exits 0 when it did it (Zora stays quiet: it shows on
+/// screen), 3 when the command isn't one of its own and it did nothing (Zora passes it to the agent), and anything
+/// else when it failed (Zora says so).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DesktopLane {
+    /// The helper's command line; `{prompt}` is the command. Empty: no desktop lane.
+    pub command: Vec<String>,
+    pub timeout_seconds: f64,
+}
+
+impl Default for DesktopLane {
+    fn default() -> Self {
+        DesktopLane {
+            command: vec![],
+            timeout_seconds: 20.0,
+        }
+    }
+}
+
+/// The desktop helper's exit code for "not mine, nothing done".
+pub const DESKTOP_MISS: i32 = 3;
+
+/// Talking it through (needs `speakReplies`): "…, answer me" goes to an agent with no tools, which answers from the
+/// conversation, the screen and the jobs while workers keep running. The person hands work over with "do it".
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Talk {
+    pub enabled: bool,
+    /// The harness that answers. A `pi` one runs with no tools, MCP, session or project files; an `argv` one runs
+    /// as configured and must keep to that itself (`ZORA_TALK=1`).
+    pub harness: String,
+    /// The conversation is forgotten after this long without a turn.
+    pub idle_seconds: f64,
+    pub timeout_seconds: f64,
+}
+
+impl Default for Talk {
+    fn default() -> Self {
+        Talk {
+            enabled: false,
+            harness: "pi".into(),
+            idle_seconds: 300.0,
+            timeout_seconds: 60.0,
+        }
+    }
+}
+
 impl Capabilities {
     pub fn any(&self) -> bool {
         self.screenshot.enabled || self.screen_recording.enabled
@@ -354,6 +429,9 @@ pub struct Config {
     pub notifications: BTreeMap<String, Vec<String>>,
     pub plugins: BTreeMap<String, PluginSpec>,
     pub capabilities: Capabilities,
+    pub context: Context,
+    pub desktop_lane: DesktopLane,
+    pub talk: Talk,
 }
 
 impl Default for Config {
@@ -393,6 +471,9 @@ impl Default for Config {
             notifications,
             plugins: BTreeMap::new(),
             capabilities: Capabilities::default(),
+            context: Context::default(),
+            desktop_lane: DesktopLane::default(),
+            talk: Talk::default(),
         }
     }
 }
@@ -719,6 +800,47 @@ impl Config {
         if !(-1.0..=1.0).contains(&self.voice.threshold) {
             problems.push("voice.threshold must be between -1 and 1".into());
         }
+        for (name, v) in [
+            (
+                "desktopLane.timeoutSeconds",
+                self.desktop_lane.timeout_seconds,
+            ),
+            ("talk.idleSeconds", self.talk.idle_seconds),
+            ("talk.timeoutSeconds", self.talk.timeout_seconds),
+        ] {
+            if seconds(v).is_none() {
+                problems.push(format!(
+                    "{name} must be between 0 and {MAX_SECONDS} (exclusive of 0)"
+                ));
+            }
+        }
+        if !(0.0..=MAX_SECONDS).contains(&self.context.transcript_seconds) {
+            problems.push(format!(
+                "context.transcriptSeconds must be between 0 and {MAX_SECONDS}"
+            ));
+        }
+        if let Some(program) = self.desktop_lane.command.first() {
+            let helper = Harness {
+                kind: "argv".into(),
+                executable: program.clone(),
+                args: self.desktop_lane.command[1..].to_vec(),
+                ..Harness::default()
+            };
+            problems.extend(policy_problems("desktopLane", &helper));
+        }
+        if self.talk.enabled {
+            match self.harnesses.get(&self.talk.harness) {
+                Some(h) if matches!(h.kind.as_str(), "pi" | "argv") => {}
+                Some(_) => problems.push(format!(
+                    "talk.harness '{}' must be a pi or argv harness",
+                    self.talk.harness
+                )),
+                None => problems.push(format!(
+                    "talk.harness '{}' is not defined in harnesses",
+                    self.talk.harness
+                )),
+            }
+        }
         let Some(harness) = self.harnesses.get(&self.default_harness) else {
             problems.push(format!(
                 "defaultHarness '{}' is not defined in harnesses",
@@ -752,6 +874,14 @@ impl Config {
         }
         problems
     }
+}
+
+/// The longest a lane timeout, the talk idle time or the context window may be: a day.
+pub const MAX_SECONDS: f64 = 86_400.0;
+
+/// `v` seconds as a duration, when it is a usable setting: more than 0 and at most `MAX_SECONDS`.
+pub fn seconds(v: f64) -> Option<Duration> {
+    (v > 0.0 && v <= MAX_SECONDS).then(|| Duration::from_secs_f64(v))
 }
 
 pub fn policy_problems(name: &str, h: &Harness) -> Vec<String> {

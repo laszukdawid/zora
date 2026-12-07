@@ -1,7 +1,8 @@
 //! The always-on service: plugins → ordered queue → coordinator → effects (store, notify, sync, dispatch).
 
+use crate::front::Front;
 use crate::host::{Connection, Item, PluginSpec, ToPlugin, run_plugin};
-use crate::jobs::{JobEvent, JobManager, Submit};
+use crate::jobs::{JobEvent, JobManager};
 use crate::queue::InputQueue;
 use crate::store_thread::StoreHandle;
 use serde_json::json;
@@ -13,9 +14,7 @@ use tokio::sync::mpsc;
 use zora_core::clock::{Ns, now_ns, wall_secs};
 use zora_core::config::Config;
 use zora_core::coordinator::{Coordinator, Effect, Input};
-use zora_core::harness::spoken;
-use zora_core::model::{DiscardReason, EventKind, ZoraEvent};
-use zora_core::route::Router;
+use zora_core::model::{EventKind, SegmentKind, ZoraEvent};
 use zora_core::suppression::DictationSignal;
 
 /// `%LOCALAPPDATA%\Zora\zora.sqlite`; the pause file sits beside it.
@@ -166,17 +165,20 @@ pub async fn run(config: Config, opts: Options) -> i32 {
         notifier.notify(&ZoraEvent::Degraded { reason }, &mut plugins);
     }
 
-    let mut router = Router::new(&config);
+    // The talk agent runs in an empty folder of Zora's, so no project's files reach it.
+    let talk_dir = database_path().with_file_name("talk");
+    if let Err(e) = zora_core::config::create_private_dir(&talk_dir) {
+        eprintln!("[zorad] cannot create {}: {e}", talk_dir.display());
+    }
+    let mut front = Front::new(&config, &talk_dir.to_string_lossy());
     // The tools a job runs (`zorad screenshot`) read the config this daemon runs on.
     // Absolute: jobs run in their own workspace.
     let config_abs =
         std::path::absolute(&opts.config_path).unwrap_or_else(|_| opts.config_path.clone());
-    router.set_env("ZORA_CONFIG", &config_abs.to_string_lossy());
-    // When each running job started, for "was it quick" when it finishes.
-    let mut started: HashMap<String, Instant> = HashMap::new();
-    // Numbers finished jobs; the newest one's reply owns the follow-up window.
-    let mut replies: u64 = 0;
-    let mut speak = config.speak_replies && cfg!(target_os = "macos");
+    front
+        .router
+        .set_env("ZORA_CONFIG", &config_abs.to_string_lossy());
+    front.reload(&config, &jobs);
     let mut coordinator = Coordinator::new(&config, now_ns());
     let no_monitor = config.dictation.monitor == "none";
 
@@ -303,6 +305,8 @@ pub async fn run(config: Config, opts: Options) -> i32 {
     let mut notices: HashMap<String, Instant> = HashMap::new();
     let mut shutting_down: Option<(Instant, HashSet<String>)> = None;
     let mut exit_code = 0;
+    // What Zora is saying now, to cut it off.
+    let mut speech: Option<(u64, tokio::task::AbortHandle)> = None;
 
     loop {
         let item = if let Some((deadline, waiting)) = &shutting_down {
@@ -335,7 +339,7 @@ pub async fn run(config: Config, opts: Options) -> i32 {
                             no_monitor,
                             &store,
                             &jobs,
-                            &mut router,
+                            &mut front,
                             &queue,
                             &mut notifier,
                             &mut plugins,
@@ -373,8 +377,14 @@ pub async fn run(config: Config, opts: Options) -> i32 {
         let effects = match item {
             // While paused nothing heard is kept or matched, including results the plugin finalizes late.
             Item::Core(Input::Segment(_)) if !listen.listening => vec![],
+            // Zora's own voice, picked up by the microphone: neither stored nor matched, however late it arrives.
+            Item::Core(Input::Segment(s)) if front.voice.own(s.start, s.end) => {
+                eprintln!("[zorad] own voice dropped chars={}", s.text.chars().count());
+                vec![]
+            }
             Item::Partial { text, turn } => {
-                if listen.listening && turn == listen_state.turn {
+                if listen.listening && turn == listen_state.turn && !front.voice.echoing(now) {
+                    front.heard_now();
                     coordinator.handle(Input::Partial { text }, now)
                 } else {
                     vec![]
@@ -392,12 +402,19 @@ pub async fn run(config: Config, opts: Options) -> i32 {
             }
             Item::Core(Input::Segment(s)) if s.start < listening_since => vec![],
             Item::Core(Input::FollowUp { context }) => follow_up(&mut coordinator, context, now),
-            // Only the newest reply opens the window: an older one that finishes speaking later must not take the
-            // next turn back to its conversation.
-            Item::Spoken { context, reply } if reply == replies => {
-                follow_up(&mut coordinator, context, now)
+            Item::Spoken { id, ok } => {
+                if speech.as_ref().is_some_and(|(s, _)| *s == id) {
+                    speech = None;
+                }
+                match front.spoken(id, ok, now_ns()) {
+                    Some(context) => follow_up(&mut coordinator, context, now),
+                    None => vec![],
+                }
             }
-            Item::Spoken { .. } => vec![],
+            Item::Core(Input::Segment(s)) => {
+                front.heard_now();
+                coordinator.handle(Input::Segment(s), now)
+            }
             Item::Core(input) => coordinator.handle(input, now),
             Item::Loss => coordinator.handle(Input::Gap, now),
             Item::PluginUp {
@@ -462,43 +479,11 @@ pub async fn run(config: Config, opts: Options) -> i32 {
                 vec![]
             }
             Item::Job(ev) => {
-                let reply = match &ev {
-                    JobEvent::Started { id, .. } => {
-                        started.insert(id.clone(), Instant::now());
-                        None
-                    }
-                    JobEvent::Finished { id, result, .. } => {
-                        // A quick success shows on screen (an app in front, a window moved): that is the reply.
-                        let quick = started
-                            .remove(id)
-                            .is_some_and(|t| t.elapsed() < Duration::from_secs(1));
-                        let say = speak && (!result.success || !quick);
-                        // Every finished job is the newest reply, spoken or not.
-                        replies += 1;
-                        Some((
-                            id.clone(),
-                            say.then(|| spoken(&result.summary, result.success))
-                                .flatten(),
-                        ))
-                    }
-                    _ => None,
-                };
-                job_event(ev, &store, &mut notifier, &mut plugins);
-                match reply {
-                    // Say the reply, then listen for the next turn, so Zora's own voice can't start one.
-                    Some((context, Some(text))) => {
-                        let (q, reply) = (queue.clone(), replies);
-                        tokio::spawn(async move {
-                            let _ = tokio::process::Command::new("/usr/bin/say")
-                                .arg(text)
-                                .stdin(std::process::Stdio::null())
-                                .status()
-                                .await;
-                            q.force(Item::Spoken { context, reply });
-                        });
-                        vec![]
-                    }
-                    Some((context, None)) => follow_up(&mut coordinator, context, now),
+                let mut notify = |e: ZoraEvent| notifier.notify(&e, &mut plugins);
+                // While shutting down a job's end is recorded and reported, but nothing new starts or is said.
+                let live = shutting_down.is_none();
+                match front.job(ev, &store, &jobs, &mut notify, live) {
+                    Some(context) => follow_up(&mut coordinator, context, now),
                     None => vec![],
                 }
             }
@@ -540,7 +525,7 @@ pub async fn run(config: Config, opts: Options) -> i32 {
                 no_monitor,
                 &store,
                 &jobs,
-                &mut router,
+                &mut front,
                 &queue,
                 &mut notifier,
                 &mut plugins,
@@ -560,8 +545,7 @@ pub async fn run(config: Config, opts: Options) -> i32 {
                             coordinator.reload_detector(new.detector_config());
                             coordinator.reload_voice(new.voice.clone());
                             // Jobs already queued keep the harness they were submitted with.
-                            router.reload(&new);
-                            speak = new.speak_replies && cfg!(target_os = "macos");
+                            front.reload(&new, &jobs);
                             eprintln!("[zorad] config reloaded: wake names {:?}", new.wake_names);
                         } else {
                             notifier.notify(
@@ -580,6 +564,36 @@ pub async fn run(config: Config, opts: Options) -> i32 {
                     ),
                 }
             }
+        }
+        // One voice, after any config reload so new settings apply first: say the next thing once nobody is
+        // mid-command or dictating (dictation would type it), then listen for the next turn, so Zora's own voice
+        // can't start one. Dictation starting, speech or talk turned off, or shutdown cuts Zora off. Without a
+        // healthy dictation monitor it waits (with `dictation.monitor: none` the core reports one as healthy).
+        let dictating = coordinator.suppression().is_dictating();
+        let unobserved = !coordinator.suppression().healthy();
+        if (dictating || unobserved || shutting_down.is_some() || front.cut_off())
+            && let Some((id, task)) = speech.take_if(|(_, t)| !t.is_finished())
+        {
+            task.abort();
+            eprintln!("[zorad] stopped saying id={id}");
+            // Not heard: it opens no window and doesn't enter the conversation.
+            front.spoken(id, false, now_ns());
+        }
+        let busy = coordinator.is_capturing()
+            || coordinator.pending_count() > 0
+            || dictating
+            || unobserved;
+        if shutting_down.is_none()
+            && let Some(u) = front.next_utterance(busy)
+        {
+            let (q, id, text) = (queue.clone(), u.id, u.text);
+            let program = front.say_program().to_string();
+            eprintln!("[zorad] saying id={id} chars={}", text.chars().count());
+            let task = tokio::spawn(async move {
+                let ok = say(&program, &text).await;
+                q.force(Item::Spoken { id, ok });
+            });
+            speech = Some((id, task.abort_handle()));
         }
         if last_maintenance.elapsed() >= Duration::from_secs(60) {
             last_maintenance = Instant::now();
@@ -626,7 +640,8 @@ pub async fn run(config: Config, opts: Options) -> i32 {
     jobs.drain(Duration::from_secs(8)).await;
     while let Ok(item) = rx.try_recv() {
         if let Item::Job(ev) = item {
-            job_event(ev, &store, &mut notifier, &mut plugins);
+            let mut notify = |e: ZoraEvent| notifier.notify(&e, &mut plugins);
+            front.job(ev, &store, &jobs, &mut notify, false);
         }
     }
     // Bounded: a stalled disk must not hold the process hostage; it is reported as a failed exit.
@@ -651,7 +666,7 @@ fn execute(
     no_monitor: bool,
     store: &StoreHandle,
     jobs: &JobManager,
-    router: &mut Router,
+    front: &mut Front,
     queue: &Arc<InputQueue<Item>>,
     notifier: &mut Notifier,
     plugins: &mut HashMap<String, Plugin>,
@@ -662,6 +677,11 @@ fn execute(
             kind,
             speaker,
         } => {
+            if kind == SegmentKind::Speech {
+                front
+                    .context
+                    .heard(speaker, segment.start, segment.end, &segment.text);
+            }
             let (s, e) = (wall_secs(segment.start, now), wall_secs(segment.end, now));
             store.send(move |st| {
                 st.append(
@@ -675,6 +695,7 @@ fn execute(
             });
         }
         Effect::Retag { from, to } => {
+            front.context.retag(from, to);
             let (f, t) = (wall_secs(from, now), wall_secs(to, now));
             store.send(move |st| st.retag_dictation(f, t));
         }
@@ -708,135 +729,41 @@ fn execute(
                 );
             }
         }
-        Effect::StopRunning => {
-            // "Stop it, Zora" with nothing to forget: stop the latest running job. Its guard reaps the group and
-            // the finish notification reports "stopped". With nothing running it is ordinary speech.
-            if let Some(id) = jobs.cancel_latest() {
-                eprintln!("[zorad] stop requested by voice id={id}");
-            }
-        }
+        Effect::StopRunning => front.stop_running(jobs),
         Effect::Dispatch(cmd) => {
-            // Capacity first: only admitted commands are written to the store, so critical store traffic stays
-            // bounded by the job queue. Rejections are notifications only.
-            let admission = match jobs.admission() {
-                // Each admitted command holds a store reservation until its terminal write is stored.
-                Submit::Accepted if !store.try_reserve_record(jobs.max_queue() * 2) => {
-                    Submit::QueueFull
-                }
-                other => other,
-            };
-            let mut harness_id = router.default_spec().id.clone();
-            let rejected = match admission {
-                Submit::Accepted => {
-                    // The agent is chosen before anything is recorded, so history and the workspace lock see it.
-                    let routed = router.dispatch(&cmd);
-                    harness_id = routed.harness.clone();
-                    eprintln!(
-                        "[zorad] route id={} harness={} resume={} answer={} followUp={}",
-                        cmd.id, routed.harness, routed.resume, cmd.answer, cmd.follow_up
-                    );
-                    let (id, text, h) = (cmd.id.clone(), cmd.text.clone(), routed.harness.clone());
-                    store.send_critical(move |s| s.record_command(&id, &text, &h, "queued"));
-                    match jobs.submit(cmd.id.clone(), routed.text, routed.spec) {
-                        Submit::Accepted => None,
-                        other => {
-                            let id = cmd.id.clone();
-                            store.send_terminal(move |s| {
-                                s.finish_command(&id, "rejected", None, "not admitted")
-                            });
-                            Some(other)
-                        }
-                    }
-                }
-                other => Some(other),
-            };
-            match rejected {
-                None => notifier.notify(
-                    &ZoraEvent::CommandQueued {
-                        id: cmd.id,
-                        text: cmd.text,
-                        harness: harness_id,
-                    },
-                    plugins,
-                ),
-                Some(Submit::QueueFull) => notifier.notify(
-                    &ZoraEvent::CaptureDiscarded {
-                        reason: DiscardReason::QueueFull,
-                    },
-                    plugins,
-                ),
-                Some(_) => {
-                    let reason = jobs.blocked().unwrap_or_else(|| "shutting down".into());
-                    notifier.notify(
-                        &ZoraEvent::Degraded {
-                            reason: format!("command not run: {reason}"),
-                        },
-                        plugins,
-                    );
-                }
-            }
+            let mut notify = |e: ZoraEvent| notifier.notify(&e, plugins);
+            front.dispatch(cmd, store, jobs, &mut notify);
         }
     }
 }
 
-fn job_event(
-    ev: JobEvent,
-    store: &StoreHandle,
-    notifier: &mut Notifier,
-    plugins: &mut HashMap<String, Plugin>,
-) {
-    match ev {
-        JobEvent::Started { id, harness } => {
-            notifier.notify(&ZoraEvent::JobStarted { id, harness }, plugins)
-        }
-        JobEvent::Finished {
-            id, result, clean, ..
-        } => {
-            let (sid, summary, code, status) = (
-                id.clone(),
-                result.summary.clone(),
-                result.exit_code,
-                if result.success {
-                    "succeeded"
-                } else {
-                    "failed"
-                },
-            );
-            // An unverified cleanup is carried explicitly: the job stays non-final for recovery and the manual
-            // check, whether or not the earlier "ambiguous" write has landed yet.
-            if clean {
-                store.send_terminal(move |s| s.finish_command(&sid, status, code, &summary));
-            } else {
-                store.send_terminal(move |s| s.set_status(&sid, "ambiguous"));
-            }
-            let event = if result.success {
-                ZoraEvent::JobSucceeded {
-                    id,
-                    summary: result.summary,
-                }
-            } else {
-                ZoraEvent::JobFailed {
-                    id,
-                    reason: result.summary,
-                }
-            };
-            notifier.notify(&event, plugins);
-        }
-        JobEvent::Expired { id } => {
-            store.send_terminal(move |s| {
-                s.finish_command(&id, "expired", None, "waited too long in queue")
-            });
-            notifier.notify(
-                &ZoraEvent::CaptureDiscarded {
-                    reason: DiscardReason::Expired,
-                },
-                plugins,
-            );
-        }
-        JobEvent::AdmissionClosed { reason } => {
-            notifier.notify(&ZoraEvent::Degraded { reason }, plugins)
-        }
-    }
+/// Says `text` with `program` (`say`), the text on standard input so it can't be taken for an option. Whether all
+/// of it was said: the whole text written and `say` exiting 0, within one deadline (it is killed after that).
+async fn say(program: &str, text: &str) -> bool {
+    use tokio::io::AsyncWriteExt;
+    let child = tokio::process::Command::new(program)
+        .args(["-f", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn();
+    let Ok(mut child) = child else {
+        return false;
+    };
+    let stdin = child.stdin.take();
+    let run = async move {
+        let Some(mut stdin) = stdin else {
+            return false;
+        };
+        let written =
+            stdin.write_all(text.as_bytes()).await.is_ok() && stdin.shutdown().await.is_ok();
+        drop(stdin);
+        let exited = matches!(child.wait().await, Ok(status) if status.success());
+        written && exited
+    };
+    tokio::time::timeout(Duration::from_secs(120), run)
+        .await
+        .unwrap_or(false)
 }
 
 /// Opens the follow-up window for the job `context`, whose reply was just given.

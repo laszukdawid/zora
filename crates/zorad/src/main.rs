@@ -1,3 +1,5 @@
+mod context;
+mod front;
 mod guard;
 mod host;
 mod jobs;
@@ -7,9 +9,12 @@ mod pause;
 mod queue;
 mod service;
 mod shell_path;
+mod status;
 mod store_thread;
+mod talk;
 #[cfg(unix)]
 mod tools;
+mod voice;
 
 use std::path::PathBuf;
 use zora_core::clock::{now_ns, secs};
@@ -48,6 +53,7 @@ const USAGE: &str = "usage: zorad <command> [options]
 
   Tools for jobs (macOS; each needs its `capabilities` entry enabled in the config):
   screenshot                Capture the screen to capabilities.screenshot.dir; prints the file.
+  context                   Print what Zora tells an agent about the screen and captures (context.enabled).
   record start|stop|status  Screen recording with ffmpeg into capabilities.screenRecording.dir.
 
   --config <path>           Config file (default ~/.config/zora/config.yaml, or config.json there
@@ -84,7 +90,7 @@ fn main() {
         "settings" => cmd_settings(config_path, &rest),
         "simulate" => cmd_simulate(config_path, &rest),
         #[cfg(unix)]
-        "screenshot" | "record" => cmd_tool(config_path, &command, &rest),
+        "screenshot" | "record" | "context" => cmd_tool(config_path, &command, &rest),
         "-h" | "--help" | "help" => {
             println!("{USAGE}");
             0
@@ -168,6 +174,10 @@ fn cmd_tool(path: Option<PathBuf>, command: &str, rest: &[String]) -> i32 {
     };
     let result = match command {
         "screenshot" => tools::screenshot(&config),
+        // What a new command would carry now, minus the speech and jobs only the running daemon knows.
+        "context" => context::Context::new(&config)
+            .describe("")
+            .ok_or_else(|| "context is off (context.enabled in the config)".to_string()),
         _ => tools::record(&config, rest),
     };
     match result {

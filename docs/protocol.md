@@ -83,6 +83,8 @@ Rules:
 
 `job` (the job id) is set for `commandQueued`, `jobStarted`, `jobSucceeded` and `jobFailed`, so a notifier can follow one command through its life; `harness` for the first two. Plugins ignore fields they don't know.
 
+Work Zora does itself reports the same events under its own ids: `desk-…` for the desktop helper (`jobStarted`, then `jobSucceeded` or `jobFailed`; nothing more when it passes the command on to a worker), `turn-…` for a talk turn (harness `talk`; its `jobSucceeded` body doesn't carry the answer, which is only said), and `reply-…` for an answer with no job at all, such as status (`jobSucceeded` or `jobFailed` only, the body being what Zora said). A notifier that tracks agents' work, like `zora-acdc`, skips these ids.
+
 At most 16 notifications may be awaiting an ack. The core never waits for an ack while processing policy.
 
 ### Listening on/off (core → plugin)

@@ -28,6 +28,28 @@ pub const ANSWER_PROMPT: &str = "The person asked this out loud and ended with \
 pub const SPOKEN_PROMPT: &str = "Your final reply is read aloud to the person. Keep it to one to three short plain \
      sentences: no markdown, no lists, no file paths unless they ask for one.";
 
+/// The talk agent's instructions: it answers, proposes and never acts.
+pub const TALK_PROMPT: &str = "You are Zora, the voice of the person's Mac. You talk with them while other agents \
+     (Claude, Pi, Codex) work in the background. You have no tools: you can't look anything up, open anything, or \
+     start or stop work. Answer from what Zora gives you: what's on screen, the jobs, and the conversation so far. \
+     Your reply is read aloud: one to three short plain sentences, no markdown, no lists. If what you were given \
+     doesn't hold the answer, say what's missing and suggest asking an agent. When the person wants something done, \
+     say what you would hand over (for a message, its exact wording) and never say it's done: they hand it over \
+     themselves by saying \"do it\".";
+
+/// Pi with nothing but the model: no tools, MCP, session, extensions, skills or project files.
+const PI_TALK_FLAGS: [&str; 9] = [
+    "--no-tools",
+    "--no-mcp",
+    "--no-session",
+    "--no-extensions",
+    "--no-skills",
+    "--no-prompt-templates",
+    "--no-context-files",
+    "--offline",
+    "-p",
+];
+
 /// How the harness's output becomes the job summary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
@@ -44,6 +66,28 @@ pub struct HarnessResult {
     pub success: bool,
     pub exit_code: Option<i32>,
     pub summary: String,
+}
+
+/// Pi's model, provider and thinking level from a worker's `extraArgs`, and nothing else: an explicit `--tools` or
+/// extension there would give the talk agent tools again.
+fn model_settings(extra: &[String]) -> Vec<String> {
+    const TAKES_VALUE: [&str; 3] = ["--model", "--provider", "--thinking"];
+    let mut out = Vec::new();
+    let mut it = extra.iter();
+    while let Some(a) = it.next() {
+        if TAKES_VALUE.contains(&a.as_str()) {
+            if let Some(v) = it.next() {
+                out.extend([a.clone(), v.clone()]);
+            }
+        } else if let Some((flag, value)) = a.split_once('=')
+            && TAKES_VALUE.contains(&flag)
+            && !value.is_empty()
+        {
+            // Pi doesn't read `--model=x`: it gets two words.
+            out.extend([flag.to_string(), value.to_string()]);
+        }
+    }
+    out
 }
 
 impl HarnessSpec {
@@ -118,6 +162,61 @@ impl HarnessSpec {
         spec
     }
 
+    /// The talk agent: harness `h` with no tools, run in `workspace` (an empty folder of Zora's). A `pi` harness gets
+    /// its model settings and nothing else; an `argv` one runs as configured, with `ZORA_TALK=1`.
+    pub fn talk(id: &str, h: &Harness, config: &Config, workspace: &str) -> HarnessSpec {
+        let (args, env) = match h.kind.as_str() {
+            "pi" => {
+                let mut a: Vec<String> = vec!["--append-system-prompt".into(), TALK_PROMPT.into()];
+                a.extend(PI_TALK_FLAGS.map(String::from));
+                a.extend(model_settings(&h.extra_args));
+                a.push("{prompt}".into());
+                (a, vec![])
+            }
+            _ => (
+                h.args.clone(),
+                vec![
+                    ("ZORA_TALK".to_string(), "1".to_string()),
+                    ("ZORA_TALK_PROMPT".to_string(), TALK_PROMPT.to_string()),
+                ],
+            ),
+        };
+        let mut env: Vec<(String, String)> = h
+            .env
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .chain(env)
+            .collect();
+        env.push(("ZORA_SPEAKS".into(), "1".into()));
+        HarnessSpec {
+            id: id.to_string(),
+            kind: h.kind.clone(),
+            workspace: workspace.to_string(),
+            executable: h.program().to_string(),
+            args: args.clone(),
+            env,
+            answer: Answer::Stdout,
+            dry_run: config.dry_run,
+            base: args,
+            system: vec![],
+        }
+    }
+
+    /// The desktop helper of `desktopLane.command`, run in `workspace` with the tools' environment.
+    pub fn desktop(config: &Config, workspace: &str) -> Option<HarnessSpec> {
+        let (program, args) = config.desktop_lane.command.split_first()?;
+        let helper = Harness {
+            kind: "argv".into(),
+            workspace: workspace.into(),
+            executable: program.clone(),
+            args: args.to_vec(),
+            ..Harness::default()
+        };
+        let mut spec = HarnessSpec::from_config("desktop", &helper, config);
+        spec.workspace = workspace.to_string();
+        Some(spec)
+    }
+
     /// The spec for one turn: an "answer me" turn is read-only, and `session` names the conversation, `resume`
     /// meaning it already has turns. The harness also gets them as ZORA_ANSWER, ZORA_SESSION and ZORA_FOLLOW_UP.
     pub fn for_turn(&self, answer: bool, session: &str, resume: bool) -> HarnessSpec {
@@ -180,6 +279,20 @@ impl HarnessSpec {
         }
         pre.extend(base);
         pre
+    }
+
+    /// The prompt with Zora's context block in front, for the agents Zora knows; any harness also gets it as
+    /// ZORA_CONTEXT.
+    pub fn with_context(&mut self, prompt: &str, context: Option<&str>) -> String {
+        let Some(context) = context else {
+            return prompt.to_string();
+        };
+        self.env.push(("ZORA_CONTEXT".into(), context.into()));
+        if matches!(self.kind.as_str(), "claude" | "pi" | "codex") {
+            format!("{context}\nThe command:\n{prompt}")
+        } else {
+            prompt.to_string()
+        }
     }
 
     pub fn argv(&self, prompt: &str) -> Vec<String> {

@@ -1783,3 +1783,388 @@ fn ask_by_name_routes_and_the_follow_up_returns_to_that_agent() {
     );
     assert_eq!(summaries[2], "default: open the dashboard");
 }
+
+/// A stand-in for `say`: appends what it's given to `<script>.txt`, taking `seconds` to "speak".
+#[cfg(unix)]
+fn fake_say(env: &Env, seconds: f64) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let script = env.home.join("say.sh");
+    let said = env.home.join("say.sh.txt");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\ncat >> \"$0.txt\"\necho >> \"$0.txt\"\nsleep {seconds}\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (script, said)
+}
+
+#[cfg(unix)]
+fn edit_config(cfg: &Path, f: impl FnOnce(&mut Value)) {
+    let mut doc: Value = serde_json::from_slice(&std::fs::read(cfg).unwrap()).unwrap();
+    f(&mut doc);
+    std::fs::write(cfg, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+}
+
+/// "Show me Firefox" runs in the desktop lane while a worker holds the workspace; a command the helper doesn't
+/// know goes on to the worker.
+#[cfg(unix)]
+#[test]
+fn the_desktop_lane_answers_while_a_worker_runs() {
+    let env = Env::new();
+    let cfg = env.config(
+        json!([
+            {"delayMs": 3500, "say": "Hey Zora, clean up my inbox. Do it, Zora.", "durMs": 800},
+            {"delayMs": 2500, "say": "Hey Zora, show me Firefox. Do it, Zora.", "durMs": 800}
+        ]),
+        sh("sleep 8; echo \"worker: $1\"", &[]),
+    );
+    edit_config(&cfg, |doc| {
+        doc["desktopLane"] = json!({"command": ["/bin/sh", "-c",
+            "case \"$1\" in *[Ff]irefox*) echo 'Firefox in front';; *) exit 3;; esac", "zora", "{prompt}"]});
+    });
+    let child = env.start(&cfg);
+    let shown = wait_for(Duration::from_secs(30), || {
+        let rows = env.commands();
+        rows.iter()
+            .find(|c| c.3.as_deref() == Some("Firefox in front"))
+            .map(|_| rows.clone())
+    });
+    let (_, err) = term_and_collect(child);
+    let rows = shown.unwrap_or_else(|| panic!("commands: {:?}; stderr:\n{err}", env.commands()));
+    let worker = rows
+        .iter()
+        .find(|c| !c.0.is_empty() && !c.0.starts_with("desk-") && c.1 == "clean up my inbox")
+        .unwrap_or_else(|| panic!("no worker job: {rows:?}"));
+    assert!(
+        matches!(worker.2.as_str(), "queued" | "starting" | "running"),
+        "the worker should still be running when Firefox came up: {rows:?}"
+    );
+    let passed = rows
+        .iter()
+        .filter(|c| c.0.starts_with("desk-") && c.2 == "passed")
+        .count();
+    assert_eq!(
+        passed, 1,
+        "the inbox command went past the desktop helper once: {rows:?}"
+    );
+    assert!(err.contains("desktop passed id="), "{err}");
+}
+
+/// "Zora, status." is answered from the jobs, without a job of its own; what the microphone hears while Zora
+/// speaks is dropped.
+#[cfg(unix)]
+#[test]
+fn status_is_answered_without_a_model_and_zoras_own_voice_is_ignored() {
+    let env = Env::new();
+    let (say, said) = fake_say(&env, 2.5);
+    let cfg = env.config(
+        json!([
+            {"delayMs": 3500, "say": "Hey Zora, review the code. Do it, Zora.", "durMs": 800},
+            {"delayMs": 2000, "say": "Zora, status.", "durMs": 600},
+            // Heard while Zora answers: its own voice, not a command.
+            {"delayMs": 1500, "say": "Hey Zora, open the dashboard. Do it, Zora.", "durMs": 500}
+        ]),
+        sh("sleep 9; echo reviewed", &[]),
+    );
+    edit_config(&cfg, |doc| doc["speakReplies"] = json!(true));
+    let child = env.start_with(&cfg, &[("ZORA_SAY", say.to_str().unwrap())]);
+    let answered = wait_for(Duration::from_secs(30), || {
+        std::fs::read_to_string(&said)
+            .ok()
+            .filter(|s| s.contains("has been on"))
+    });
+    std::thread::sleep(Duration::from_secs(3));
+    let (_, err) = term_and_collect(child);
+    let text = answered.unwrap_or_else(|| panic!("nothing said; stderr:\n{err}"));
+    assert!(
+        text.contains("has been on \"review the code\" for"),
+        "{text}"
+    );
+    let rows = env.commands();
+    assert_eq!(rows.len(), 1, "status and the echo made no jobs: {rows:?}");
+    assert!(err.contains("own voice dropped"), "{err}");
+}
+
+/// The handoff from the design: a review runs on one agent, the person talks a message through with Zora, the
+/// review finishes meanwhile, and "ask helper to draft that, do it" starts exactly one new job, carrying the
+/// wording the person heard, instead of resuming the review.
+#[cfg(unix)]
+#[test]
+fn do_it_hands_over_what_was_heard_and_never_resumes_the_finished_review() {
+    let env = Env::new();
+    let (say, said) = fake_say(&env, 0.2);
+    let cfg = env.config(
+        json!([
+            {"delayMs": 3500, "say": "Hey Zora, ask helper to review PR 74. Do it, Zora.", "durMs": 800},
+            {"delayMs": 2000, "say": "Hey Zora, what should I tell Anna? Answer me.", "durMs": 800},
+            {"delayMs": 7000, "say": "Zora, ask helper to draft that in Slack.", "durMs": 800},
+            {"delayMs": 300, "say": "Do it.", "durMs": 400}
+        ]),
+        sh("echo \"default: $1\"", &[]),
+    );
+    edit_config(&cfg, |doc| {
+        doc["speakReplies"] = json!(true);
+        doc["talk"] = json!({"enabled": true, "harness": "talker"});
+        doc["harnesses"]["talker"] = json!({"type": "argv", "workspace": env.home.join("ws"), "executable": "/bin/sh",
+            "args": ["-c", "case \"$1\" in *'tell Anna'*) echo 'Tell Anna the fix is merged.';; *) echo 'What question?';; esac",
+                     "zora", "{prompt}"]});
+        // The review takes a while; each job writes down what it was told (a custom harness gets the context in
+        // ZORA_CONTEXT) and asked.
+        doc["harnesses"]["helper"] = json!({"type": "argv", "workspace": env.home.join("ws"), "executable": "/bin/sh",
+            "args": ["-c", "printf '%s\\n%s' \"$ZORA_CONTEXT\" \"$1\" > \"$HOME/prompt-$ZORA_SESSION.txt\"; case \"$1\" in *review*) sleep 3;; esac; \
+                      echo \"helper ${ZORA_FOLLOW_UP:-0} $ZORA_SESSION\"", "zora", "{prompt}"],
+            "names": ["helper"]});
+    });
+    let child = env.start_with(&cfg, &[("ZORA_SAY", say.to_str().unwrap())]);
+    let done = wait_for(Duration::from_secs(40), || {
+        let helpers: Vec<_> = env
+            .commands()
+            .into_iter()
+            .filter(|c| c.3.as_deref().is_some_and(|s| s.starts_with("helper")))
+            .collect();
+        let spoken = std::fs::read_to_string(&said).unwrap_or_default();
+        (helpers.len() == 2 && spoken.contains("Handed to")).then_some(helpers)
+    });
+    let (_, err) = term_and_collect(child);
+    let helpers = done.unwrap_or_else(|| panic!("commands: {:?}; stderr:\n{err}", env.commands()));
+    let spoken = std::fs::read_to_string(&said).unwrap_or_default();
+    assert!(spoken.contains("Tell Anna the fix is merged."), "{spoken}");
+    assert!(spoken.contains("Handed to Helper."), "{spoken}");
+    let parse = |s: &str| {
+        let p: Vec<String> = s.split(' ').map(String::from).collect();
+        (p[1].clone(), p[2].clone())
+    };
+    let (review_follow, review_session) = parse(helpers[0].3.as_deref().unwrap());
+    let (draft_follow, draft_session) = parse(helpers[1].3.as_deref().unwrap());
+    assert_eq!(review_follow, "0");
+    assert_eq!(
+        draft_follow, "0",
+        "the draft must not continue the review: {helpers:?}"
+    );
+    assert_ne!(review_session, draft_session, "{helpers:?}");
+    let brief =
+        std::fs::read_to_string(env.home.join(format!("prompt-{draft_session}.txt"))).unwrap();
+    assert!(
+        brief.contains("Person: what should I tell Anna\n"),
+        "{brief}"
+    );
+    assert!(
+        brief.contains("Zora: Tell Anna the fix is merged."),
+        "{brief}"
+    );
+    assert!(brief.ends_with("draft that in Slack"), "{brief}");
+    assert!(!err.contains("resume=true"), "{err}");
+}
+
+/// Talking a message through and handing it over without naming an agent: the command passes the desktop helper
+/// and carries the conversation with the proposal pinned; a bare "Zora, do it" afterwards hands over the proposal
+/// itself.
+#[cfg(unix)]
+#[test]
+fn an_unnamed_handoff_passes_the_desktop_helper_and_a_bare_do_it_commits_the_proposal() {
+    let env = Env::new();
+    let (say, said) = fake_say(&env, 0.2);
+    let cfg = env.config(
+        json!([
+            {"delayMs": 3500, "say": "Hey Zora, what should I tell Anna? Answer me.", "durMs": 800},
+            {"delayMs": 5000, "say": "Zora, draft that in Slack. Do it.", "durMs": 800},
+            {"delayMs": 5000, "say": "Zora, do it.", "durMs": 500}
+        ]),
+        sh(
+            "printf '%s\\n%s' \"$ZORA_CONTEXT\" \"$1\" > \"$HOME/prompt-$ZORA_SESSION.txt\"; echo \"default $ZORA_SESSION\"",
+            &[],
+        ),
+    );
+    edit_config(&cfg, |doc| {
+        doc["speakReplies"] = json!(true);
+        doc["talk"] = json!({"enabled": true, "harness": "talker"});
+        doc["harnesses"]["talker"] = json!({"type": "argv", "workspace": env.home.join("ws"), "executable": "/bin/sh",
+            "args": ["-c", "case \"$1\" in *'tell Anna'*) echo 'Tell Anna the fix is merged.';; *) echo 'What question?';; esac",
+                     "zora", "{prompt}"]});
+        doc["desktopLane"] = json!({"command": ["/bin/sh", "-c", "exit 3", "zora", "{prompt}"]});
+    });
+    let child = env.start_with(&cfg, &[("ZORA_SAY", say.to_str().unwrap())]);
+    let done = wait_for(Duration::from_secs(40), || {
+        let jobs: Vec<_> = env
+            .commands()
+            .into_iter()
+            .filter(|c| c.3.as_deref().is_some_and(|s| s.starts_with("default")))
+            .collect();
+        (jobs.len() == 2).then_some(jobs)
+    });
+    let (_, err) = term_and_collect(child);
+    let jobs = done.unwrap_or_else(|| panic!("commands: {:?}; stderr:\n{err}", env.commands()));
+    let spoken = std::fs::read_to_string(&said).unwrap_or_default();
+    assert!(spoken.contains("Tell Anna the fix is merged."), "{spoken}");
+    assert!(spoken.contains("Handed to"), "{spoken}");
+    let rows = env.commands();
+    let passed = rows
+        .iter()
+        .filter(|c| c.0.starts_with("desk-") && c.2 == "passed")
+        .count();
+    assert_eq!(
+        passed, 1,
+        "only the worded command tries the desktop helper: {rows:?}"
+    );
+    let brief = |job: &(String, String, String, Option<String>)| {
+        let session = job
+            .3
+            .as_deref()
+            .unwrap()
+            .split(' ')
+            .nth(1)
+            .unwrap()
+            .to_string();
+        std::fs::read_to_string(env.home.join(format!("prompt-{session}.txt"))).unwrap()
+    };
+    let pinned = "What Zora proposed last, as the person heard it (\"that\" or \"it\" in the command means this): \
+                  \"Tell Anna the fix is merged.\"";
+    let (first, second) = (brief(&jobs[0]), brief(&jobs[1]));
+    assert!(
+        first.contains("Zora: Tell Anna the fix is merged."),
+        "{first}"
+    );
+    assert!(first.contains(pinned), "{first}");
+    assert!(first.ends_with("draft that in Slack"), "{first}");
+    assert!(second.contains(pinned), "{second}");
+    assert!(second.ends_with("Do what Zora proposed last."), "{second}");
+}
+
+/// With speech off, "Zora, status." is still answered by Zora itself (shown, never run as a job), and a stop ending
+/// in "answer me" doesn't stop anything.
+#[cfg(unix)]
+#[test]
+fn status_without_speech_is_shown_and_answer_me_never_stops_a_job() {
+    let env = Env::new();
+    let cfg = env.config(
+        json!([
+            {"delayMs": 3500, "say": "Hey Zora, review the code. Do it, Zora.", "durMs": 800},
+            {"delayMs": 1500, "say": "Hey Zora, stop everything. Answer me.", "durMs": 800},
+            {"delayMs": 1500, "say": "Zora, status.", "durMs": 600}
+        ]),
+        sh(
+            "case \"$1\" in *review*) sleep 5;; esac; echo \"done: $1\"",
+            &[],
+        ),
+    );
+    let child = env.start(&cfg);
+    let done = wait_for(Duration::from_secs(40), || {
+        let rows = env.commands();
+        (rows.iter().filter(|c| c.3.is_some()).count() == 2).then_some(rows)
+    });
+    let (_, err) = term_and_collect(child);
+    let rows = done.unwrap_or_else(|| panic!("commands: {:?}; stderr:\n{err}", env.commands()));
+    assert_eq!(rows.len(), 2, "status made no job: {rows:?}");
+    let review = rows.iter().find(|c| c.1 == "review the code").unwrap();
+    assert_eq!(
+        (review.2.as_str(), review.3.as_deref()),
+        ("succeeded", Some("done: review the code")),
+        "{rows:?}"
+    );
+    assert!(err.contains("jobSucceeded id=reply-"), "{err}");
+}
+
+/// "Stop everything" stops the running job and the one waiting behind it; both end as cancelled, none stays queued.
+#[cfg(unix)]
+#[test]
+fn stop_everything_ends_running_and_waiting_jobs() {
+    let env = Env::new();
+    let cfg = env.config(
+        json!([
+            {"delayMs": 3500, "say": "Hey Zora, review A. Do it, Zora.", "durMs": 800},
+            {"delayMs": 1000, "say": "Hey Zora, review B. Do it, Zora.", "durMs": 800},
+            {"delayMs": 1500, "say": "Hey Zora, stop everything. Do it, Zora.", "durMs": 800}
+        ]),
+        sh("sleep 20; echo \"done: $1\"", &[]),
+    );
+    let child = env.start(&cfg);
+    let done = wait_for(Duration::from_secs(30), || {
+        let rows = env.commands();
+        (rows.len() == 2 && rows.iter().all(|c| c.2 == "failed")).then_some(rows)
+    });
+    let (_, err) = term_and_collect(child);
+    let rows = done.unwrap_or_else(|| panic!("commands: {:?}; stderr:\n{err}", env.commands()));
+    assert!(
+        rows.iter().all(|c| c.3.as_deref() == Some("cancelled")),
+        "{rows:?}"
+    );
+}
+
+/// A desktop lane that is full rejects the next command; it doesn't hand a desktop command to a worker.
+#[cfg(unix)]
+#[test]
+fn a_full_desktop_lane_rejects_instead_of_using_a_worker() {
+    let env = Env::new();
+    let cfg = env.config(
+        json!([
+            {"delayMs": 3500, "say": "Hey Zora, show me Firefox. Do it, Zora.", "durMs": 600},
+            {"delayMs": 700, "say": "Hey Zora, show me Safari. Do it, Zora.", "durMs": 600},
+            {"delayMs": 700, "say": "Hey Zora, show me Notes. Do it, Zora.", "durMs": 600},
+            {"delayMs": 700, "say": "Hey Zora, show me Mail. Do it, Zora.", "durMs": 600}
+        ]),
+        sh("echo \"worker: $1\"", &[]),
+    );
+    edit_config(&cfg, |doc| {
+        doc["desktopLane"] =
+            json!({"command": ["/bin/sh", "-c", "sleep 6; echo shown", "zora", "{prompt}"]});
+    });
+    let child = env.start(&cfg);
+    let full = wait_for(Duration::from_secs(30), || {
+        let rows = env.commands();
+        (rows
+            .iter()
+            .filter(|c| c.3.as_deref() == Some("shown"))
+            .count()
+            >= 1)
+            .then_some(rows)
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    let (_, err) = term_and_collect(child);
+    let rows = full.unwrap_or_else(|| panic!("commands: {:?}; stderr:\n{err}", env.commands()));
+    assert!(err.contains("desktop lane full or closed"), "{err}");
+    let workers: Vec<_> = rows.iter().filter(|c| !c.0.starts_with("desk-")).collect();
+    assert!(
+        workers.is_empty(),
+        "a desktop command reached a worker: {rows:?}"
+    );
+}
+
+/// "Stop everything" while a command is still with the desktop helper: when the helper passes on it, it doesn't go
+/// on to a worker.
+#[cfg(unix)]
+#[test]
+fn stop_everything_also_stops_a_command_still_with_the_desktop_helper() {
+    let env = Env::new();
+    let cfg = env.config(
+        json!([
+            {"delayMs": 3500, "say": "Hey Zora, write the notes. Do it, Zora.", "durMs": 800},
+            {"delayMs": 1000, "say": "Hey Zora, stop everything. Do it, Zora.", "durMs": 800}
+        ]),
+        sh("echo \"worker: $1\"", &[]),
+    );
+    edit_config(&cfg, |doc| {
+        doc["desktopLane"] =
+            json!({"command": ["/bin/sh", "-c", "sleep 4; exit 3", "zora", "{prompt}"]});
+    });
+    let child = env.start(&cfg);
+    let passed = wait_for(Duration::from_secs(30), || {
+        let rows = env.commands();
+        rows.iter()
+            .any(|c| c.0.starts_with("desk-") && c.2 == "passed")
+            .then_some(())
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    let (_, err) = term_and_collect(child);
+    let rows = env.commands();
+    assert!(passed.is_some(), "commands: {rows:?}; stderr:\n{err}");
+    assert!(
+        err.contains("a desktop try won't go on to a worker"),
+        "{err}"
+    );
+    let workers: Vec<_> = rows.iter().filter(|c| !c.0.starts_with("desk-")).collect();
+    assert!(
+        workers.is_empty(),
+        "the stopped command reached a worker: {rows:?}"
+    );
+}

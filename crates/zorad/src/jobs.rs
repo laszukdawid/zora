@@ -37,12 +37,54 @@ pub enum JobEvent {
     },
 }
 
+/// Where a job runs. Workers take turns per workspace; the desktop helper and the talk agent each have their own
+/// slot, so neither waits behind a worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Lane {
+    Worker,
+    Desktop,
+    Talk,
+}
+
+impl Lane {
+    /// How many jobs may wait in this lane; workers use `jobs.maxQueue`.
+    fn room(self) -> Option<usize> {
+        match self {
+            Lane::Worker => None,
+            Lane::Desktop => Some(2),
+            Lane::Talk => Some(1),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Job {
     pub id: String,
     pub prompt: String,
     pub spec: HarnessSpec,
+    pub lane: Lane,
+    /// None: `jobs.timeoutSeconds`.
+    pub timeout: Option<Duration>,
     queued_at: Instant,
+}
+
+impl Job {
+    /// What it holds while it runs: a worker its workspace, a lane its own slot.
+    fn slot(&self) -> String {
+        match self.lane {
+            Lane::Worker => self.spec.workspace.clone(),
+            Lane::Desktop => "\0desktop".into(),
+            Lane::Talk => "\0talk".into(),
+        }
+    }
+}
+
+/// A job that has started and not finished.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Running {
+    pub id: String,
+    pub lane: Lane,
+    pub since: Instant,
 }
 
 #[derive(Default)]
@@ -50,8 +92,8 @@ struct State {
     queue: VecDeque<Job>,
     busy: HashSet<String>,
     cancels: HashMap<String, mpsc::UnboundedSender<()>>,
-    /// Job ids in start order, for "stop the latest".
-    started: Vec<String>,
+    /// Running jobs in start order, for "stop the latest" and status.
+    started: Vec<Running>,
     closed: bool,
     blocked: Option<String>,
 }
@@ -133,13 +175,15 @@ impl JobManager {
         self.max_queue
     }
 
-    /// Whether a submission would be accepted right now, without enqueuing anything. The service loop is the
-    /// only submitter, so capacity can only grow between this check and `submit`.
-    pub fn admission(&self) -> Submit {
+    /// Whether a submission to `lane` would be accepted right now, without enqueuing anything. The service loop is
+    /// the only submitter, so capacity can only grow between this check and `submit`.
+    pub fn admission(&self, lane: Lane) -> Submit {
         let s = self.lock();
         if s.closed || s.blocked.is_some() {
             Submit::Closed
-        } else if s.queue.len() >= self.max_queue {
+        } else if s.queue.iter().filter(|j| j.lane == lane).count()
+            >= lane.room().unwrap_or(self.max_queue)
+        {
             Submit::QueueFull
         } else {
             Submit::Accepted
@@ -147,43 +191,85 @@ impl JobManager {
     }
 
     pub fn submit(&self, id: String, prompt: String, spec: HarnessSpec) -> Submit {
-        {
-            let mut s = self.lock();
-            if s.closed || s.blocked.is_some() {
-                return Submit::Closed;
-            }
-            if s.queue.len() >= self.max_queue {
-                return Submit::QueueFull;
-            }
-            s.queue.push_back(Job {
-                id,
-                prompt,
-                spec,
-                queued_at: Instant::now(),
-            });
+        self.submit_to(Lane::Worker, None, id, prompt, spec)
+    }
+
+    pub fn submit_to(
+        &self,
+        lane: Lane,
+        timeout: Option<Duration>,
+        id: String,
+        prompt: String,
+        spec: HarnessSpec,
+    ) -> Submit {
+        match self.admission(lane) {
+            Submit::Accepted => {}
+            other => return other,
         }
+        self.lock().queue.push_back(Job {
+            id,
+            prompt,
+            spec,
+            lane,
+            timeout,
+            queued_at: Instant::now(),
+        });
         self.pump();
         Submit::Accepted
     }
 
-    /// Cancels the most recently started running job; returns its id.
-    pub fn cancel_latest(&self) -> Option<String> {
-        let s = self.lock();
-        let id = s
-            .started
+    /// Cancels job `id` if it is running, or drops it from the queue; whether it was found. Either way it finishes
+    /// as "cancelled".
+    pub fn cancel(&self, id: &str) -> bool {
+        let mut s = self.lock();
+        if let Some(c) = s.cancels.get(id) {
+            let _ = c.send(());
+            return true;
+        }
+        let Some(i) = s.queue.iter().position(|j| j.id == id) else {
+            return false;
+        };
+        let job = s.queue.remove(i).unwrap();
+        self.dropped(job);
+        true
+    }
+
+    /// A queued job that will never run ends like a cancelled one, so its record and reservation are released.
+    fn dropped(&self, job: Job) {
+        let _ = self.events.send(JobEvent::Finished {
+            id: job.id,
+            harness: job.spec.id,
+            result: HarnessResult {
+                success: false,
+                exit_code: None,
+                summary: "cancelled".into(),
+            },
+            clean: true,
+        });
+    }
+
+    /// Running jobs, oldest first.
+    pub fn running_jobs(&self) -> Vec<Running> {
+        self.lock().started.clone()
+    }
+
+    /// Ids of jobs waiting to start in `lane`.
+    pub fn queued(&self, lane: Lane) -> Vec<String> {
+        self.lock()
+            .queue
             .iter()
-            .rev()
-            .find(|i| s.cancels.contains_key(*i))?
-            .clone();
-        let _ = s.cancels[&id].send(());
-        Some(id)
+            .filter(|j| j.lane == lane)
+            .map(|j| j.id.clone())
+            .collect()
     }
 
     /// Rejects new work and cancels everything in flight.
     pub fn close(&self) {
         let mut s = self.lock();
         s.closed = true;
-        s.queue.clear();
+        for job in std::mem::take(&mut s.queue) {
+            self.dropped(job);
+        }
         for c in s.cancels.values() {
             let _ = c.send(());
         }
@@ -216,15 +302,19 @@ impl JobManager {
                     let _ = self.events.send(JobEvent::Expired { id: job.id });
                     continue;
                 }
-                if s.busy.contains(&s.queue[i].spec.workspace) {
+                if s.busy.contains(&s.queue[i].slot()) {
                     i += 1;
                     continue;
                 }
                 let job = s.queue.remove(i).unwrap();
-                s.busy.insert(job.spec.workspace.clone());
+                s.busy.insert(job.slot());
                 let (tx, rx) = mpsc::unbounded_channel();
                 s.cancels.insert(job.id.clone(), tx);
-                s.started.push(job.id.clone());
+                s.started.push(Running {
+                    id: job.id.clone(),
+                    lane: job.lane,
+                    since: Instant::now(),
+                });
                 to_start.push((job, rx));
             }
         }
@@ -241,9 +331,9 @@ impl JobManager {
                 {
                     let mut s = me.lock();
                     s.cancels.remove(&job.id);
-                    s.started.retain(|i| i != &job.id);
+                    s.started.retain(|r| r.id != job.id);
                     if release {
-                        s.busy.remove(&job.spec.workspace);
+                        s.busy.remove(&job.slot());
                     }
                 }
                 me.pump();
@@ -322,7 +412,8 @@ impl JobManager {
         );
         send_guard(&mut stdin, CoreMsg::Spec(spec)).await;
 
-        let deadline = tokio::time::Instant::now() + self.timeout;
+        let timeout = job.timeout.unwrap_or(self.timeout);
+        let deadline = tokio::time::Instant::now() + timeout;
         let mut registration: Option<(i32, i64)> = None;
         let mut exited: Option<GuardMsg> = None;
         let mut cleaned: Option<bool> = None;
@@ -454,7 +545,7 @@ impl JobManager {
         }
         let result = match exited {
             _ if failed.is_some() => fail(failed.unwrap_or_default()),
-            _ if timed_out => fail(format!("timed out after {}s", self.timeout.as_secs())),
+            _ if timed_out => fail(format!("timed out after {}s", timeout.as_secs())),
             Some(GuardMsg::Exited {
                 cancelled: true, ..
             }) => fail("cancelled".into()),

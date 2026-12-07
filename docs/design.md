@@ -47,7 +47,7 @@ plugin(s) ──JSON lines──► PluginHost ──► InputQueue (ordered, bo
   - A read-only mode for CLI queries.
   - Paths: `~/Library/Application Support/Zora/zora.sqlite` (macOS) or `$XDG_STATE_HOME/zora/zora.sqlite` (Linux), with `0700`/`0600` permissions. On Windows the store and the pause file live in `%LOCALAPPDATA%\Zora` and get no mode of their own: they inherit the user profile's ACL, which grants only the user, SYSTEM and Administrators.
 - **Config.** YAML (`~/.config/zora/config.yaml` on macOS and Linux, `%APPDATA%\Zora\config.yaml` on Windows), or JSON as in v1 when the file ends in `.json`; a lone `config.json` from v1 is still found. The `path` setting is `;`-separated on Windows. It adds a `plugins` section. Validation rejects permission-bypass flags anywhere in a harness's argv, including `allowedTools`.
-- **Harness.** argv with `{prompt}` passed as a single argument and no shell. On Windows a batch file never receives the prompt, because cmd.exe would parse it again: an npm shim such as `claude.cmd` is replaced by the `node` script or `.exe` it starts, and any other `.cmd`/`.bat` is refused. Claude's JSON output is summarized; the permission-mode allowlist applies.
+- **Harness.** argv with `{prompt}` passed as a single argument and no shell. On Windows a batch file never receives the prompt, because cmd.exe would parse it again: an npm shim such as `claude.cmd` is replaced by the `node` script or `.exe` it starts, and any other `.cmd`/`.bat` is refused. Claude's JSON output is summarized; the permission-mode allowlist applies. With `context.enabled`, the core puts what it sees (windows on screen, latest captures, other jobs, recent speech) in front of the prompt for the agents it knows and in `ZORA_CONTEXT` for every harness, so an agent doesn't spend model turns looking around.
 
 ### Daemon (`crates/zorad`, Rust): tokio current-thread runtime, plugin host, jobs, CLI
 
@@ -75,6 +75,14 @@ plugin(s) ──JSON lines──► PluginHost ──► InputQueue (ordered, bo
     - Each plugin is created suspended inside its own unnamed job, then resumed. Stopping a plugin terminates its job (it already got `stop`; Ctrl+Break can't reach its console).
     - The core stops in order on Ctrl+C, Ctrl+Break and console close, as on SIGINT/SIGTERM. The guard ignores all three.
     - **Trust boundary.** Containment covers lifetime, not isolation: a Job Object is not a sandbox. Any process of the same user, including the harness itself, can open the named job (or the cancel event), and a harness that keeps a handle to its own job defeats kill-on-close if the guard and the core both die; recovery still terminates the job by name. Harnesses are trusted to the same degree as on Unix, where they could equally leave their process group.
+- **Front: lanes, talk and one voice** (`front.rs`, `voice.rs`, `talk.rs`, `status.rs`). A released command is
+  handled in this order: status and "stop <agent>" without a model; "answer me" to the tool-free talk agent; an
+  action to the desktop helper; then a worker. Workers hold a slot per workspace; the desktop helper and the talk
+  agent each hold a lane slot of their own (`jobs.rs` `Lane`), still under the guard and gate, so neither waits
+  behind a worker. Only the person hands work over: a worker command during a conversation carries the replies the
+  person heard, and is refused while a reply is still unheard. One queue owns `say`; segments overlapping Zora's
+  speech plus a 1 s tail are dropped before storage and detection. See [development.md → Active
+  listening](development.md#active-listening).
 - **CLI:** `zora run | status | transcript --since | simulate <script> | jobs [clear <id>]`. On macOS, `setup` and `install` belong to the app (permissions, speech model, `SMAppService`).
 
 ### Plugins

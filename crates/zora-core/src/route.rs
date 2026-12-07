@@ -90,6 +90,51 @@ impl Router {
         &self.specs[&self.default]
     }
 
+    /// What every job gets in its environment besides its harness's own (ZORA_CONFIG).
+    pub fn env(&self) -> &[(String, String)] {
+        &self.env
+    }
+
+    /// Whether job `id` is a turn this router sent to an agent (a follow-up to it goes back there).
+    pub fn knows(&self, id: &str) -> bool {
+        self.turns.iter().any(|(j, _)| j == id)
+    }
+
+    /// The agent session job `id` ran in.
+    pub fn session_of(&self, id: &str) -> Option<&str> {
+        self.turns
+            .iter()
+            .rev()
+            .find(|(j, _)| j == id)
+            .map(|(_, t)| t.session.as_str())
+    }
+
+    /// The harness a spoken word names: "claude" → "claude".
+    pub fn harness_for(&self, word: &str) -> Option<&str> {
+        let w = fold(word);
+        self.names
+            .iter()
+            .find(|(n, _)| *n == w)
+            .map(|(_, id)| id.as_str())
+    }
+
+    /// How Zora says a harness: its first spoken name ("Claude"), or "the agent" for one without a name.
+    pub fn display(&self, harness: &str) -> String {
+        match self.names.iter().find(|(_, id)| id == harness) {
+            Some((n, _)) => {
+                let mut c = n.chars();
+                c.next()
+                    .map(|f| f.to_uppercase().chain(c).collect())
+                    .unwrap_or_default()
+            }
+            None => "the agent".into(),
+        }
+    }
+
+    pub fn default_id(&self) -> &str {
+        &self.default
+    }
+
     /// "Ask Claude to fix it" → ("claude", "fix it"). The name must follow "ask"/"use", or open the command with a
     /// comma after it ("Claude, fix it"), so a sentence that merely mentions an agent stays where it was going.
     pub fn named(&self, text: &str) -> Option<(String, String)> {
