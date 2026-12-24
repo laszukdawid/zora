@@ -529,7 +529,7 @@ impl JobManager {
         };
         if !cleanup_ok {
             let reason = format!(
-                "job process group {} may still be running; check it, then run `zora jobs clear {}`",
+                "job process group {} may still be running; check it, then run `zorad jobs clear {}`",
                 registration.map(|r| r.0).unwrap_or(0),
                 job.id
             );
@@ -634,14 +634,14 @@ pub async fn recover(store: &StoreHandle) -> Result<usize, String> {
             // Not visible from here, so not provably gone: admission stays closed.
             os::Owner::Elsewhere(why) => {
                 return Err(format!(
-                    "job {id} {why}; check it, then run `zora jobs clear {id}`"
+                    "job {id} {why}; check it, then run `zorad jobs clear {id}`"
                 ));
             }
             os::Owner::Here => {}
         }
         if job.status == "ambiguous" {
             return Err(format!(
-                "job {} needs a manual check (process group {:?}); then run `zora jobs clear {}`",
+                "job {} needs a manual check (process group {:?}); then run `zorad jobs clear {}`",
                 id, job.job_pgid, id
             ));
         }
@@ -670,7 +670,7 @@ pub async fn recover(store: &StoreHandle) -> Result<usize, String> {
         } else {
             mark("ambiguous");
             return Err(format!(
-                "job {} left process group {:?} that cannot be verified as Zora's; check it, then run `zora jobs clear {}`",
+                "job {} left process group {:?} that cannot be verified as Zora's; check it, then run `zorad jobs clear {}`",
                 id, job.job_pgid, id
             ));
         }
