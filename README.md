@@ -111,7 +111,7 @@ These are off until you turn them on in the config file, and newer than v0.2.0: 
 - **[Spoken replies](docs/development.md#choosing-the-agent).** Zora says the agent's answer out loud.
 - **[Talking it through and the desktop helper](docs/development.md#active-listening).** Ask Zora a question with
   "answer me", or have it open apps while an agent works.
-- **[Screenshots and recordings](docs/development.md#capabilities-macos).** Your agent can capture the screen.
+- **[Screenshots and recordings](docs/development.md#capabilities).** Your agent can capture the screen.
 - **[Context](docs/development.md#context).** Each task carries what's on screen and what you just said.
 - **[Owner voice](docs/development.md#owner-voice-experimental)** (experimental). Zora acts only on your voice.
 

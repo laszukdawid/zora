@@ -5,7 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
 use zora_core::clock::Ns;
-use zora_core::config::{Config, expand_tilde};
+use zora_core::config::{Config, RECORDING_EXT, expand_tilde};
 use zora_core::model::Speaker;
 
 pub struct Context {
@@ -91,7 +91,7 @@ impl Context {
         };
         for (what, dir, ext) in [
             ("screenshot", &self.screenshots, "png"),
-            ("recording", &self.recordings, "mov"),
+            ("recording", &self.recordings, RECORDING_EXT),
         ] {
             if let Some((path, age)) = newest(&expand_tilde(dir), ext) {
                 s += &format!("- Latest {what}: {} ({} ago)\n", path, ago(age));
@@ -156,9 +156,13 @@ fn newest(dir: &str, ext: &str) -> Option<(String, Duration)> {
 }
 
 /// The windows on screen, front to back.
-#[cfg(target_os = "macos")]
 fn screen() -> String {
+    #[cfg(target_os = "macos")]
     let windows = mac::windows();
+    #[cfg(target_os = "linux")]
+    let windows = crate::hypr::windows();
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let windows: Vec<(String, String)> = vec![];
     let Some(((app, title), rest)) = windows.split_first() else {
         return String::new();
     };
@@ -175,11 +179,6 @@ fn screen() -> String {
         s += &format!("- Also on screen: {}\n", others.join("; "));
     }
     s
-}
-
-#[cfg(not(target_os = "macos"))]
-fn screen() -> String {
-    String::new()
 }
 
 #[cfg(target_os = "macos")]

@@ -2,6 +2,8 @@ mod context;
 mod front;
 mod guard;
 mod host;
+#[cfg(any(target_os = "linux", test))]
+mod hypr;
 mod jobs;
 #[cfg_attr(windows, path = "os_windows.rs")]
 mod os;

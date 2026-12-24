@@ -290,6 +290,16 @@ impl Default for Screenshot {
     }
 }
 
+/// What the platform's recorder writes, and the folder videos usually live in.
+#[cfg(target_os = "linux")]
+pub const RECORDING_EXT: &str = "mp4";
+#[cfg(not(target_os = "linux"))]
+pub const RECORDING_EXT: &str = "mov";
+#[cfg(target_os = "linux")]
+const VIDEOS: &str = "Videos";
+#[cfg(not(target_os = "linux"))]
+const VIDEOS: &str = "Movies";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ScreenRecording {
@@ -303,7 +313,7 @@ impl Default for ScreenRecording {
     fn default() -> Self {
         ScreenRecording {
             enabled: false,
-            dir: "~/Movies/Zora".into(),
+            dir: format!("~/{VIDEOS}/Zora"),
             max_minutes: 30.0,
         }
     }
@@ -398,7 +408,7 @@ impl Capabilities {
         if self.screen_recording.enabled {
             s += &format!(
                 "- Screen recording: `{zorad} record start` starts one and returns at once; `{zorad} record stop` \
-                 ends it and prints the .mov path; `{zorad} record status` says whether one is running. \
+                 ends it and prints the .{RECORDING_EXT} path; `{zorad} record status` says whether one is running. \
                  \"Stop recording\" means run `record stop`.\n"
             );
         }
