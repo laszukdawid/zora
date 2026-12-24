@@ -13,11 +13,12 @@ the menu-bar icon. [design.md](design.md) explains the architecture and the deci
 | `crates/zora-core` | Platform-neutral logic: detector, dictation suppression, coordinator, store, config, harness argv |
 | `crates/zorad` | Daemon and CLI: plugin host, job guard/gate, recovery, pause state. `zora-script-plugin` is a reference plugin; `zora-acdc` puts voice commands on the ACDC task board. |
 | `crates/zora-plugin` | The plugin side of the protocol, shared by native plugins: framing, the microphone gate, the listening engine, dictation health rules, the tray model. No OS APIs. |
-| `crates/zora-listen` | The speech plugin `zora-listen` (Linux; its file mode builds everywhere). A crate of its own so only it links the ONNX runtime. |
+| `crates/zora-listen` | The speech plugin `zora-listen` (Linux and Windows; its file mode builds everywhere). A crate of its own so only it links the ONNX runtime. |
 | `crates/zora-linux` | The other Linux plugins: `zora-dictation` (PipeWire) and `zora-desktop` (notifications and tray) |
+| `crates/zora-windows` | The Windows plugins: `zora-win-dictation` (WASAPI) and `zora-tray` (notifications and tray) |
 | `Sources/ZoraMac`, `Sources/zora` | macOS plugin (Swift): SpeechAnalyzer, CoreAudio dictation monitor, notifications, menu bar and Settings window. This is `Zora.app`'s main executable. |
 | `fixtures/behavior` | Golden behaviour fixtures: transcript and dictation events in, expected commands out |
-| `packaging/macos`, `packaging/linux` | App bundle and signing; systemd user unit, installer and example config |
+| `packaging/macos`, `packaging/linux`, `packaging/windows` | App bundle and signing; systemd user unit, installer and example config; Windows installer |
 
 ## Build and test
 
@@ -262,7 +263,7 @@ its output file (nothing is linked).
 | `zorad status` | Config problems, listening state, store location, jobs that need attention |
 | `zorad pause [30m]` / `zorad resume` | Turn listening off (until resumed, or for 1 minute to a week) and on again |
 | `zorad names [add\|remove <name>]` | List or change the names Zora answers to |
-| `zorad settings [set '<json>']` | Read or change the settings the menu bar edits (`wakeNames`, `phrases`, `workspace`) |
+| `zorad settings [set '<json>']` | Read or change the settings the menu bar edits (`wakeNames`, `phrases`, `voice`, `harness`, `customCommand`, `workspace`) |
 | `zorad transcript --since 30m [--last N] [--json]` | Print the stored transcript (the newest N lines with `--last`) |
 | `zorad commands [--since 4h] [--json]` | Voice commands and their jobs, never the transcript |
 | `zorad jobs [cancel\|clear <id>]` | List unfinished jobs; cancel a running one; clear one after checking it by hand |
