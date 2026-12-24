@@ -4,6 +4,10 @@ This guide is for a coding agent installing Zora on someone's Mac. Follow the st
 before moving on. A few steps need the person at the keyboard (permission dialogs, speaking a test phrase): stop and
 ask them when you get there. Don't skip a check because the previous step printed no error.
 
+This page describes the code on `main`, which can be ahead of the latest release. If the release you install is
+v0.2.0, follow [its own copy of this guide](https://github.com/laszukdawid/zora/blob/v0.2.0/docs/agentic-installation.md)
+instead: its config file and `path` handling differ.
+
 Throughout, `Z` is the folder with Zora's command-line tools:
 
 ```bash

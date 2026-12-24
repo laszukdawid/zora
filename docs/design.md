@@ -64,7 +64,7 @@ plugin(s) ──JSON lines──► PluginHost ──► InputQueue (ordered, bo
     - the guard is alive with a matching start time → wait up to 15 s
     - the group is empty → mark it interrupted
     - the leader's pid equals the pgid and its start time matches the gate's → clean the group
-    - otherwise → **don't signal anything**; admission stays closed and a degraded notification names the pgid (`zora jobs clear <id>` after a manual check)
+    - otherwise → **don't signal anything**; admission stays closed and a degraded notification names the pgid (`zorad jobs clear <id>` after a manual check)
   - Linux also runs under a systemd user unit with `KillMode=control-group`.
   - `zorad jobs cancel` only makes a request; the guard is the one that signals its job. On Unix the request is a marker file `cancel/<id>` beside the store, created exclusively without following links in a 0700 folder (an existing one means already requested); on Windows a named event. The guard polls for it every 100 ms and when Go arrives: while the job is still held it is never released (killed at the gate, recorded cancelled); once released, the guard TERMs its group, waits the grace period, KILLs, and records cancelled,. The core also checks for the request every 500 ms (and hears `cancelling` from the guard), and then arms the same bounded cleanup deadline as for its own cancel; a guard that stops reacting is killed when it expires, the job group is cleaned only with verified identity, and the job is recorded as cancelled once that cleanup is verified. Only when the guard is proven gone (no such pid, or that pid now has another start time; a recorded start time of 0 proves nothing) does the CLI TERM a verified group itself, as before; if the guard can't be identified, nothing is signalled. The CLI prints "cancellation requested". Markers are removed when the core finalizes a job, when recovery does, and on `jobs clear`; recovery also removes markers of jobs that are not live, but only regular files named as canonical UUIDv4 job ids, in a folder Zora made: it holds an ownership file written when `jobs cancel` created it, is owned by the user with mode 0700, and is opened with `O_DIRECTORY|O_NOFOLLOW`; files are removed relative to that descriptor.
   - **Windows** has no process groups and no exec, so a Job Object takes the group's place:
@@ -83,7 +83,7 @@ plugin(s) ──JSON lines──► PluginHost ──► InputQueue (ordered, bo
   person heard, and is refused while a reply is still unheard. One queue owns `say`; segments overlapping Zora's
   speech plus a 1 s tail are dropped before storage and detection. See [development.md → Active
   listening](development.md#active-listening).
-- **CLI:** `zora run | status | transcript --since | simulate <script> | jobs [clear <id>]`. On macOS, `setup` and `install` belong to the app (permissions, speech model, `SMAppService`).
+- **CLI:** `zorad`; the commands are in [development.md → Command line](development.md#command-line). On macOS, `setup` and `install` belong to the app (permissions, speech model, `SMAppService`).
 
 ### Plugins
 
@@ -109,4 +109,4 @@ The Swift v1 core was removed once the Rust core passed the shared golden-fixtur
 | Linux, on the user's machine | Live mic coexistence with the dictation tool; observing that tool's PipeWire stream behaviour (idle, push-to-talk, release, persistent streams); notifications and the tray icon/menu/Settings dialogs on the real desktop (GNOME with AppIndicator, KDE); the systemd user unit across login, including the tray appearing when the service starts before the desktop; suspend/resume; a USB microphone unplugged and replugged. |
 | Linux STT targets | Idle CPU < 3% of one core, RSS < 150 MB, end phrase to dispatch < 4 s, plus missed/false command rates on a fixture set. |
 | Jobs | SIGKILL the core mid-job (and after the leader has exited, with a TERM-ignoring descendant still alive): the descendant must be dead before the next dispatch. |
-| Windows | Ctrl+Break reaching a real `claude.exe`, and Claude Code installed with npm (through its `claude.cmd` shim); console close and logoff while a job runs; the tray app as the attached plugin. CI covers job containment, recovery and plugin cleanup. |
+| Windows | Ctrl+Break reaching a real `claude.exe`, and Claude Code installed with npm (through its `claude.cmd` shim); console close and logoff while a job runs; the tray app as the attached plugin. CI only lints and builds, on Linux and macOS: run the test suite on Windows for job containment, recovery and plugin cleanup. |

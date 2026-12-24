@@ -10,8 +10,8 @@ coding agent (Claude Code, Codex, Pi, or one you set up), and a notification tel
 
 You're on a call, at a whiteboard, or thinking out loud, and you hit something you want done: a test, a fix, a quick
 investigation. Switching to the keyboard breaks the flow, and by the time you've typed it out the thought has moved
-on. With Zora you say the task out loud, keep talking, and the agent works in the background. Zora never talks back,
-so it doesn't interrupt anyone.
+on. With Zora you say the task out loud, keep talking, and the agent works in the background. Zora stays silent
+unless you turn spoken replies on, so it doesn't interrupt anyone.
 
 Zora also keeps a short running transcript of what it hears, so you can look back at what was just said.
 
@@ -32,7 +32,8 @@ sequenceDiagram
 ```
 
 Zora listens all the time, but only acts on what you say between "Hey Zora" and "Do it, Zora". Everything else goes
-into the transcript and nowhere else.
+into the transcript and nowhere else, unless you turn on a feature that shares it (see
+[Privacy and safety](#privacy-and-safety)).
 
 ## Install
 
@@ -102,6 +103,18 @@ If you use the [ACDC](https://github.com/osano/acdc) task board, Zora can put ea
 review or blocked when the agent finishes. See [docs/development.md](docs/development.md#acdc-task-board) to turn it
 on.
 
+### Optional features
+
+These are off until you turn them on in the config file, and newer than v0.2.0: until the next release they need a
+[build from source](docs/development.md#build-and-test).
+
+- **[Spoken replies](docs/development.md#choosing-the-agent).** Zora says the agent's answer out loud.
+- **[Talking it through and the desktop helper](docs/development.md#active-listening).** Ask Zora a question with
+  "answer me", or have it open apps while an agent works.
+- **[Screenshots and recordings](docs/development.md#capabilities-macos).** Your agent can capture the screen.
+- **[Context](docs/development.md#context).** Each task carries what's on screen and what you just said.
+- **[Owner voice](docs/development.md#owner-voice-experimental)** (experimental). Zora acts only on your voice.
+
 ## The menu-bar icon
 
 | Icon | Meaning |
@@ -124,6 +137,8 @@ play too: a tick when Zora hears its name, a pop when the task starts, a chime w
 - The transcript is a private file on your Mac. Zora removes entries older than 4 hours.
 - Zora itself sends nothing over the network. It hands your task to your coding agent, which works as it does when
   you use it yourself: it sends the task, and whatever project files it reads, to its model provider.
+- Two optional features share more. `context` adds your window titles, other tasks and, with owner voice set up, your
+  own recent speech to each task. The ACDC board's Zora plugin copies recent transcript lines to the board on your Mac.
 - Pausing turns Zora's microphone off. Anything that still reaches Zora while paused is thrown away.
 - Your dictation app wins. If you use a push-to-talk dictation app (TypeWhisper by default), nothing you dictate can
   trigger a task, and when Zora can't tell whether you're dictating, it runs nothing.
