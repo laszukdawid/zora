@@ -80,7 +80,7 @@ plugin(s) ──JSON lines──► PluginHost ──► InputQueue (ordered, bo
   action to the desktop helper; then a worker. Workers hold a slot per workspace; the desktop helper and the talk
   agent each hold a lane slot of their own (`jobs.rs` `Lane`), still under the guard and gate, so neither waits
   behind a worker. Only the person hands work over: a worker command during a conversation carries the replies the
-  person heard, and is refused while a reply is still unheard. One queue owns `say`; segments overlapping Zora's
+  person heard, and is refused while a reply is still unheard. One queue owns speaking; segments overlapping Zora's
   speech plus a 1 s tail are dropped before storage and detection. See [development.md → Active
   listening](development.md#active-listening).
 - **CLI:** `zorad`; the commands are in [development.md → Command line](development.md#command-line). On macOS, `setup` and `install` belong to the app (permissions, speech model, `SMAppService`).
@@ -96,6 +96,8 @@ plugin(s) ──JSON lines──► PluginHost ──► InputQueue (ordered, bo
 | `zora-tray` | Windows | Rust (Win32) | notify | Notification-area icon, the same menu as macOS and Linux, notifications as balloons (toasts on Windows 10/11). Changes only through `zorad pause/resume/settings`. |
 | `zora-desktop` (was `freedesktop-notify`) | Linux | Rust (`zbus` + `ksni` on tokio), `crates/zora-linux` | notify | `org.freedesktop.Notifications`, plus the StatusNotifierItem tray with the macOS menu. Spawned by `zorad` like any plugin, so it gets `start`/`listening` and every event over the protocol; changes go through `zorad pause/resume/settings`. |
 | `zora-listen` (was `local-stt`) | Linux, Windows (file mode everywhere) | Rust, `crates/zora-listen` on `crates/zora-plugin` | transcript | cpal with its PipeWire backend (WASAPI on Windows; cpal ≥ 0.18), plus **sherpa-onnx streaming Zipformer `sherpa-onnx-streaming-zipformer-en-20M-2023-02-17` int8**, 1 thread, native endpointing. Times are anchored to captured samples. Silero gating and whisper.cpp are only added if measurements justify them. |
+
+**`zora-platform`** is the other OS-specific part: one program per OS (Swift in `Zora.app`, Rust in `crates/zora-linux`) that lists windows, captures the screen and speaks. The core runs it per request instead of linking OS code, so `zorad` has no idea which desktop it is on; [protocol.md](protocol.md#zora-platform) has its commands. It is a program and not a plugin capability because `zorad screenshot` and `zorad record` run outside the daemon, from a job.
 
 ### Migration from v1
 

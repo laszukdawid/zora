@@ -1,63 +1,39 @@
 //! Hyprland's request socket: the windows on screen and the focused monitor.
 
-use serde_json::Value;
-#[cfg(target_os = "linux")]
-use std::{
-    io::{Read, Write},
-    os::unix::net::UnixStream,
-    path::PathBuf,
-    sync::atomic::{AtomicBool, Ordering},
-    sync::mpsc,
-    time::Duration,
-};
+use serde_json::{Value, json};
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::time::Duration;
 
 /// The answer to one JSON request (`clients`, `monitors`); None outside a Hyprland session.
-#[cfg(target_os = "linux")]
 fn ask(what: &str) -> Option<Value> {
     let path = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?)
         .join("hypr")
         .join(std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?)
         .join(".socket.sock");
-    let request = format!("j/{what}");
-    // Asked from the service loop: a stuck compositor must not hold it up. The thread bounds the whole exchange,
-    // since connecting has no timeout and the socket's own apply to each read.
-    let limit = Duration::from_millis(300);
-    // One at a time, so threads don't pile up behind a stuck compositor.
-    static BUSY: AtomicBool = AtomicBool::new(false);
-    if BUSY.swap(true, Ordering::AcqRel) {
-        return None;
-    }
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let answer = exchange(path, &request, limit);
-        BUSY.store(false, Ordering::Release);
-        let _ = tx.send(answer);
-    });
-    rx.recv_timeout(limit).ok()?
-}
-
-#[cfg(target_os = "linux")]
-fn exchange(path: PathBuf, request: &str, limit: Duration) -> Option<Value> {
     let mut s = UnixStream::connect(path).ok()?;
-    s.set_read_timeout(Some(limit)).ok()?;
-    s.set_write_timeout(Some(limit)).ok()?;
-    s.write_all(request.as_bytes()).ok()?;
+    let limit = Some(Duration::from_millis(500));
+    s.set_read_timeout(limit).ok()?;
+    s.set_write_timeout(limit).ok()?;
+    s.write_all(format!("j/{what}").as_bytes()).ok()?;
     let mut out = Vec::new();
     s.take(4 << 20).read_to_end(&mut out).ok()?;
     serde_json::from_slice(&out).ok()
 }
 
-/// (app, title) of each window on a visible workspace, most recently focused first.
-#[cfg(target_os = "linux")]
-pub fn windows() -> Vec<(String, String)> {
-    match (ask("clients"), ask("monitors")) {
-        (Some(clients), Some(monitors)) => visible(&clients, &monitors),
-        _ => vec![],
-    }
+/// The windows on visible workspaces, most recently focused first, as the core wants them.
+pub fn windows() -> Option<Value> {
+    let windows = visible(&ask("clients")?, &ask("monitors")?);
+    Some(
+        windows
+            .into_iter()
+            .map(|(app, title)| json!({"app": app, "title": title}))
+            .collect(),
+    )
 }
 
 /// The connector name of the focused monitor ("DP-1").
-#[cfg(target_os = "linux")]
 pub fn focused_monitor() -> Option<String> {
     let monitors = ask("monitors")?;
     let m = monitors.as_array()?.iter().find(|m| m["focused"] == true)?;
@@ -103,7 +79,6 @@ fn visible(clients: &Value, monitors: &Value) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn lists_windows_on_visible_workspaces_latest_focus_first() {

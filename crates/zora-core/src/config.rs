@@ -290,20 +290,11 @@ impl Default for Screenshot {
     }
 }
 
-/// What the platform's recorder writes, and the folder videos usually live in.
-#[cfg(target_os = "linux")]
-pub const RECORDING_EXT: &str = "mp4";
-#[cfg(not(target_os = "linux"))]
-pub const RECORDING_EXT: &str = "mov";
-#[cfg(target_os = "linux")]
-const VIDEOS: &str = "Videos";
-#[cfg(not(target_os = "linux"))]
-const VIDEOS: &str = "Movies";
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ScreenRecording {
     pub enabled: bool,
+    /// Empty: the usual folder for videos on this OS (`zora-platform info`).
     pub dir: String,
     /// A recording nobody stops ends on its own after this long.
     pub max_minutes: f64,
@@ -313,7 +304,7 @@ impl Default for ScreenRecording {
     fn default() -> Self {
         ScreenRecording {
             enabled: false,
-            dir: format!("~/{VIDEOS}/Zora"),
+            dir: String::new(),
             max_minutes: 30.0,
         }
     }
@@ -408,7 +399,7 @@ impl Capabilities {
         if self.screen_recording.enabled {
             s += &format!(
                 "- Screen recording: `{zorad} record start` starts one and returns at once; `{zorad} record stop` \
-                 ends it and prints the .{RECORDING_EXT} path; `{zorad} record status` says whether one is running. \
+                 ends it and prints the video's path; `{zorad} record status` says whether one is running. \
                  \"Stop recording\" means run `record stop`.\n"
             );
         }
@@ -433,7 +424,8 @@ pub struct Config {
     pub voice: Voice,
     pub default_harness: String,
     pub harnesses: BTreeMap<String, Harness>,
-    /// macOS: speak each job's reply (and failures) with `say`, then open the follow-up window.
+    /// Speak each job's reply (and failures), then open the follow-up window; only where the OS's `zora-platform`
+    /// can `say`.
     pub speak_replies: bool,
     pub jobs: Jobs,
     pub notifications: BTreeMap<String, Vec<String>>,

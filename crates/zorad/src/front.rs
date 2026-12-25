@@ -6,6 +6,7 @@
 
 use crate::context::Context;
 use crate::jobs::{JobEvent, JobManager, Lane, Submit};
+use crate::platform::{self, Platform};
 use crate::status::{self, Control};
 use crate::store_thread::StoreHandle;
 use crate::talk::{self, Outcome, Talk};
@@ -72,7 +73,7 @@ pub struct Front {
     meta: HashMap<String, Meta>,
     recent: VecDeque<Done>,
     speak: bool,
-    say_program: String,
+    platform: Option<Platform>,
     talk_on: bool,
     talk_spec: Option<HarnessSpec>,
     talk_timeout: Duration,
@@ -83,17 +84,17 @@ pub struct Front {
 }
 
 impl Front {
-    /// `talk_dir`: the empty folder the talk agent runs in.
+    /// `talk_dir`: the empty folder the talk agent runs in. Zora can't see the screen or speak before `reload`.
     pub fn new(config: &Config, talk_dir: &str) -> Front {
         let mut f = Front {
             router: Router::new(config),
-            context: Context::new(config),
+            context: Context::new(config, None),
             talk: Talk::new(Duration::from_secs(300)),
             voice: Voice::default(),
             meta: HashMap::new(),
             recent: VecDeque::new(),
             speak: false,
-            say_program: std::env::var("ZORA_SAY").unwrap_or_else(|_| "/usr/bin/say".into()),
+            platform: None,
             talk_on: false,
             talk_spec: None,
             talk_timeout: Duration::ZERO,
@@ -102,14 +103,19 @@ impl Front {
             desk_timeout: Duration::ZERO,
             heard_at: None,
         };
-        f.apply(config);
+        f.apply(&platform::supported(config, None));
         f
     }
 
     /// New settings; jobs already queued keep theirs, and the conversation carries on unless talk was turned off.
     pub fn reload(&mut self, config: &Config, jobs: &JobManager) {
+        self.platform = Platform::load(config)
+            .inspect_err(|e| eprintln!("[zorad] no screen or speech: {e}"))
+            .ok();
+        // Agents are only told about what works here.
+        let config = &platform::supported(config, self.platform.as_ref());
         self.router.reload(config);
-        self.context.reload(config);
+        self.context.reload(config, self.platform.as_ref());
         if let Some(job) = self.apply(config) {
             jobs.cancel(&job);
         }
@@ -117,9 +123,7 @@ impl Front {
 
     /// Returns a talk turn to cancel: talk (or speech) was turned off mid-turn.
     fn apply(&mut self, config: &Config) -> Option<String> {
-        // Speech is macOS's `say`; ZORA_SAY stands in for it (tests).
-        self.speak = config.speak_replies
-            && (cfg!(target_os = "macos") || std::env::var_os("ZORA_SAY").is_some());
+        self.speak = config.speak_replies;
         self.talk_spec = config
             .harnesses
             .get(&config.talk.harness)
@@ -156,9 +160,9 @@ impl Front {
         !self.speak || (!self.talk_on && matches!(self.voice.speaking(), Some(Kind::Talk(_))))
     }
 
-    /// The program that speaks (`say`).
-    pub fn say_program(&self) -> &str {
-        &self.say_program
+    /// The command that speaks the text on its standard input.
+    pub fn say_command(&self) -> Option<std::process::Command> {
+        self.platform.as_ref()?.command("say").ok()
     }
 
     /// The person (or someone) is talking: Zora waits a moment before speaking.

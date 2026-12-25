@@ -1,21 +1,21 @@
-//! Tools a job calls back into (macOS, and Linux on Hyprland): `zorad screenshot` and `zorad record`. Each one
-//! refuses until its capability is enabled in the config.
+//! Tools a job calls back into: `zorad screenshot` and `zorad record`. Each one refuses until its capability is enabled
+//! in the config. The capturing itself is the OS's `zora-platform`; the rules here are the same everywhere.
 
+use crate::platform::{self, Platform};
+use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-use zora_core::config::{
-    Config, RECORDING_EXT, create_private_dir, create_private_file, expand_tilde,
-};
+use zora_core::config::{Config, create_private_dir, create_private_file, expand_tilde};
 
 pub fn screenshot(config: &Config) -> Result<String, String> {
     let cap = &config.capabilities.screenshot;
     if !cap.enabled {
         return Err(off("screenshot"));
     }
-    let mut capture = platform::screenshot(config)?;
+    let mut capture = Platform::load(config)?.command("screenshot")?;
     let path = new_file(&cap.dir, "screenshot", "png")?;
-    let out = match capture.arg(&path).stdin(Stdio::null()).output() {
+    let out = match platform::run(capture.arg(&path), Duration::from_secs(15)) {
         Ok(out) => out,
         Err(e) => {
             let _ = std::fs::remove_file(&path);
@@ -35,9 +35,8 @@ pub fn screenshot(config: &Config) -> Result<String, String> {
     if !out.status.success() || !has_data(&path) {
         let _ = std::fs::remove_file(&path);
         return Err(format!(
-            "the screenshot failed ({}). {} {}",
+            "the screenshot failed ({}). {}",
             out.status,
-            platform::NEEDS,
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
@@ -65,10 +64,15 @@ pub fn record(config: &Config, rest: &[String]) -> Result<String, String> {
             if let Some((_, path)) = running {
                 return Err(format!("already recording to {path}"));
             }
-            // `timeout 0` would mean no limit, and one shorter than START_WAIT would look like a failed start.
+            // Long enough to have started before it ends.
             let secs = ((cap.max_minutes * 60.0).round() as u64).max(5);
-            let mut recorder = platform::recorder(config, secs)?;
-            let path = new_file(&cap.dir, "recording", RECORDING_EXT)?;
+            let platform = Platform::load(config)?;
+            let mut recorder = platform.command("record")?;
+            let path = new_file(
+                &platform.recording_dir(config),
+                "recording",
+                platform.recording_ext(),
+            )?;
             let log = state.with_extension("log");
             let started = std::fs::File::create(&log)
                 .map_err(|e| e.to_string())
@@ -77,8 +81,8 @@ pub fn record(config: &Config, rest: &[String]) -> Result<String, String> {
                     // Its own process group, so it outlives the job (the job guard reaps only the job's group).
                     recorder
                         .arg(&path)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
+                        .arg(secs.to_string())
+                        .stdout(Stdio::piped())
                         .stderr(log_file)
                         .process_group(0)
                         .spawn()
@@ -91,26 +95,11 @@ pub fn record(config: &Config, rest: &[String]) -> Result<String, String> {
                     return Err(e);
                 }
             };
-            // A bad device fails within a second.
-            let end = Instant::now() + platform::START_WAIT;
-            while !has_data(&path) && Instant::now() < end {
-                if let Ok(Some(_)) = child.try_wait() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            if (platform::START_NEEDS_DATA && !has_data(&path))
-                || !matches!(child.try_wait(), Ok(None))
-            {
+            if !has_started(&mut child) {
                 kill_recorder(child.id() as i32);
                 let _ = child.wait();
                 let _ = std::fs::remove_file(&path);
-                let why = std::fs::read_to_string(&log).unwrap_or_default();
-                return Err(format!(
-                    "recording didn't start. {} {}",
-                    platform::NEEDS,
-                    why.lines().rfind(|l| !l.contains("NSKVO")).unwrap_or("")
-                ));
+                return Err(format!("recording didn't start. {}", last_line(&log)));
             }
             let doc = serde_json::json!({"pid": child.id(), "path": path.display().to_string()});
             if let Err(e) = std::fs::write(&state, doc.to_string()) {
@@ -145,10 +134,9 @@ pub fn record(config: &Config, rest: &[String]) -> Result<String, String> {
             let _ = std::fs::remove_file(&state);
             if !has_data(Path::new(&path)) {
                 let _ = std::fs::remove_file(&path);
-                let why = std::fs::read_to_string(state.with_extension("log")).unwrap_or_default();
                 return Err(format!(
                     "nothing was recorded. {}",
-                    why.lines().last().unwrap_or("")
+                    last_line(&state.with_extension("log"))
                 ));
             }
             Ok(path)
@@ -163,90 +151,30 @@ pub fn record(config: &Config, rest: &[String]) -> Result<String, String> {
     }
 }
 
-/// `name` on the config's `path`.
-fn find(config: &Config, name: &str, install: &str) -> Result<PathBuf, String> {
-    config
-        .search_path()
-        .into_iter()
-        .map(|d| Path::new(&d).join(name))
-        .find(|p| p.is_file())
-        .ok_or_else(|| format!("this needs {name} ({install}) on the config's `path`"))
+/// The recorder prints `started` once it is capturing; one that ends or stays silent hasn't.
+fn has_started(child: &mut std::process::Child) -> bool {
+    let Some(out) = child.stdout.take() else {
+        return false;
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = std::io::BufReader::new(out.take(64)).read_line(&mut line);
+        let _ = tx.send(line);
+    });
+    // A program that can't record gives up by itself; one that asks the person first needs the time.
+    rx.recv_timeout(Duration::from_secs(60))
+        .is_ok_and(|line| line.trim() == "started")
 }
 
-/// The recorder's whole group: on Linux the pid is `timeout`, and killing only that leaves its child recording.
+fn last_line(log: &Path) -> String {
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    text.lines().last().unwrap_or("").to_string()
+}
+
+/// The recorder's whole group: `zora-platform` and what it runs.
 fn kill_recorder(pid: i32) {
     unsafe { libc::kill(-pid, libc::SIGKILL) };
-}
-
-/// The capture commands; the caller adds the output path as the last argument.
-#[cfg(target_os = "macos")]
-mod platform {
-    use super::*;
-
-    pub const NEEDS: &str = "Zora.app needs Screen Recording (System Settings → Privacy & Security), and macOS \
-                             applies it only after Zora is quit and reopened.";
-    pub const RECORDER: &str = "ffmpeg";
-    pub const START_WAIT: Duration = Duration::from_secs(6);
-    /// Without Screen Recording, macOS holds ffmpeg at the permission check (and asks again) without failing it, so
-    /// no file appears: it is stopped rather than left waiting.
-    pub const START_NEEDS_DATA: bool = true;
-
-    /// The shutter sound is the feedback: Zora doesn't speak a quick success.
-    pub fn screenshot(_: &Config) -> Result<Command, String> {
-        Ok(Command::new("/usr/sbin/screencapture"))
-    }
-
-    pub fn recorder(config: &Config, secs: u64) -> Result<Command, String> {
-        let mut c = Command::new(find(config, RECORDER, "brew install ffmpeg")?);
-        c.args(["-hide_banner", "-loglevel", "error", "-nostdin"])
-            .args(["-f", "avfoundation", "-pixel_format", "nv12"])
-            .args(["-capture_cursor", "1", "-framerate", "30"])
-            .args(["-i", "Capture screen 0:none", "-t", &secs.to_string()])
-            // Half the Retina size keeps the hardware encoder happy and the file small.
-            .args(["-vf", "scale=trunc(iw/4)*2:-2"])
-            .args(["-c:v", "h264_videotoolbox", "-allow_sw", "1"])
-            .args(["-b:v", "6M", "-y"]);
-        Ok(c)
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-mod platform {
-    use super::*;
-
-    pub const NEEDS: &str = "Zora must run inside a Hyprland session.";
-    pub const RECORDER: &str = "gpu-screen-recorder";
-    pub const START_WAIT: Duration = Duration::from_secs(2);
-    /// gpu-screen-recorder buffers its first frames, so an empty file says nothing.
-    pub const START_NEEDS_DATA: bool = false;
-
-    /// grim waits forever on a stuck compositor.
-    pub fn screenshot(config: &Config) -> Result<Command, String> {
-        let grim = find(config, "grim", "the `grim` package")?;
-        let mut c = timeout(config)?;
-        c.args(["--foreground", "-k", "1", "10"]).arg(grim);
-        Ok(c)
-    }
-
-    fn timeout(config: &Config) -> Result<Command, String> {
-        find(config, "timeout", "the `coreutils` package").map(Command::new)
-    }
-
-    /// Records the focused monitor. `timeout` ends a recording nobody stops, and passes SIGINT on to the recorder.
-    pub fn recorder(config: &Config, secs: u64) -> Result<Command, String> {
-        let recorder = find(config, RECORDER, "the `gpu-screen-recorder` package")?;
-        #[cfg(target_os = "linux")]
-        let monitor = crate::hypr::focused_monitor();
-        #[cfg(not(target_os = "linux"))]
-        let monitor: Option<String> = None;
-        let mut c = timeout(config)?;
-        // `-k` is longer than `record stop` waits, so that one reports a stuck recorder itself.
-        c.args(["-k", "20", "-s", "INT", &secs.to_string()])
-            .arg(recorder)
-            .args(["-w", &monitor.ok_or(NEEDS)?])
-            .args(["-f", "30", "-fallback-cpu-encoding", "yes", "-o"]);
-        Ok(c)
-    }
 }
 
 fn off(name: &str) -> String {
@@ -325,7 +253,7 @@ fn alive(pid: i32, path: &str) -> bool {
         .output()
         .map(|o| {
             let args = String::from_utf8_lossy(&o.stdout);
-            args.contains(platform::RECORDER) && args.contains(&*name.to_string_lossy())
+            args.contains(" record ") && args.contains(&*name.to_string_lossy())
         })
         .unwrap_or(false)
 }

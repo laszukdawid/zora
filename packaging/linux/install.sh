@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 cargo build --release -p zorad -p zora-listen -p zora-linux
-for bin in zorad zora-acdc zora-listen zora-dictation zora-desktop; do
+for bin in zorad zora-acdc zora-listen zora-dictation zora-desktop zora-platform; do
     install -Dm755 "target/release/$bin" "$HOME/.local/bin/$bin"
 done
 install -Dm644 packaging/linux/zora.service "$HOME/.config/systemd/user/zora.service"
