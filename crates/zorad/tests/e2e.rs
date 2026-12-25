@@ -1784,7 +1784,7 @@ fn ask_by_name_routes_and_the_follow_up_returns_to_that_agent() {
     assert_eq!(summaries[2], "default: open the dashboard");
 }
 
-/// A stand-in for `say`: appends what it's given to `<script>.txt`, taking `seconds` to "speak".
+/// A stand-in for `zora-platform` that can only speak: appends what it's given to `<script>.txt`, taking `seconds`.
 #[cfg(unix)]
 fn fake_say(env: &Env, seconds: f64) -> (PathBuf, PathBuf) {
     use std::os::unix::fs::PermissionsExt;
@@ -1792,11 +1792,90 @@ fn fake_say(env: &Env, seconds: f64) -> (PathBuf, PathBuf) {
     let said = env.home.join("say.sh.txt");
     std::fs::write(
         &script,
-        format!("#!/bin/sh\ncat >> \"$0.txt\"\necho >> \"$0.txt\"\nsleep {seconds}\n"),
+        format!(
+            "#!/bin/sh\n[ \"$1\" = info ] && exec echo '{{\"commands\": [\"say\"]}}'\n[ \"$1\" = say ] || exit 1\n\
+             cat >> \"$0.txt\"\necho >> \"$0.txt\"\nexec sleep {seconds}\n"
+        ),
     )
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     (script, said)
+}
+
+/// Screenshots, recordings and the window list work with any `zora-platform` that keeps to docs/protocol.md.
+#[cfg(unix)]
+#[test]
+fn capture_and_windows_come_from_the_platform_program() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new();
+    let program = env.home.join("platform.sh");
+    let videos = env.home.join("videos");
+    let write = |body: &str| {
+        let info = json!({"commands": ["windows", "screenshot", "record"], "recordingExt": "vid", "recordingDir": videos});
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\ncase \"$1\" in\ninfo) echo '{info}';;\n{body}\n*) exit 1;;\nesac\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let cfg = env.config(json!([]), sh("true", &[]));
+    edit_config(&cfg, |doc| {
+        doc["context"] = json!({"enabled": true});
+        doc["capabilities"] = json!({
+            "screenshot": {"enabled": true, "dir": env.home.join("shots")},
+            "screenRecording": {"enabled": true},
+        });
+    });
+    let run = |args: &[&str]| {
+        let out = env
+            .cmd()
+            .env("ZORA_PLATFORM", &program)
+            .env("ZORA_CONFIG", &cfg)
+            .args(args)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (out.status.success(), text)
+    };
+
+    write(
+        "windows) echo '[{\"app\": \"foot\", \"title\": \"vim\"}, {\"app\": \"firefox\"}]';;\n\
+         screenshot) echo png > \"$2\";;\n\
+         record) trap 'echo \"$3 s\" > \"$2\"; exit 0' INT; echo started; while :; do sleep 0.1; done;;",
+    );
+    let (ok, shot) = run(&["screenshot"]);
+    assert!(ok, "{shot}");
+    assert!(shot.ends_with(".png"), "{shot}");
+    let mode = std::fs::metadata(&shot).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let (ok, started) = run(&["record", "start"]);
+    assert!(ok, "{started}");
+    assert!(!run(&["record", "start"]).0, "one recording at a time");
+    let (_, context) = run(&["context"]);
+    assert!(context.contains("In front: foot — \"vim\""), "{context}");
+    assert!(context.contains("Also on screen: firefox"), "{context}");
+    assert!(
+        context.contains("A screen recording is running"),
+        "{context}"
+    );
+    let (ok, video) = run(&["record", "stop"]);
+    assert!(ok, "{video}");
+    assert!(
+        video.starts_with(videos.to_str().unwrap()) && video.ends_with(".vid"),
+        "{video}"
+    );
+    assert_eq!(std::fs::read_to_string(&video).unwrap(), "1800 s\n");
+    assert_eq!(run(&["record", "status"]).1, "not recording");
+
+    // A recorder that ends without `started` gives its reason and leaves no file.
+    std::fs::remove_file(&video).unwrap();
+    write("record) echo 'no camera' >&2; exit 1;;");
+    let (ok, why) = run(&["record", "start"]);
+    assert!(!ok && why.contains("no camera"), "{why}");
+    assert_eq!(std::fs::read_dir(&videos).unwrap().count(), 0);
 }
 
 #[cfg(unix)]
@@ -1868,7 +1947,7 @@ fn status_is_answered_without_a_model_and_zoras_own_voice_is_ignored() {
         sh("sleep 9; echo reviewed", &[]),
     );
     edit_config(&cfg, |doc| doc["speakReplies"] = json!(true));
-    let child = env.start_with(&cfg, &[("ZORA_SAY", say.to_str().unwrap())]);
+    let child = env.start_with(&cfg, &[("ZORA_PLATFORM", say.to_str().unwrap())]);
     let answered = wait_for(Duration::from_secs(30), || {
         std::fs::read_to_string(&said)
             .ok()
@@ -1916,7 +1995,7 @@ fn do_it_hands_over_what_was_heard_and_never_resumes_the_finished_review() {
                       echo \"helper ${ZORA_FOLLOW_UP:-0} $ZORA_SESSION\"", "zora", "{prompt}"],
             "names": ["helper"]});
     });
-    let child = env.start_with(&cfg, &[("ZORA_SAY", say.to_str().unwrap())]);
+    let child = env.start_with(&cfg, &[("ZORA_PLATFORM", say.to_str().unwrap())]);
     let done = wait_for(Duration::from_secs(40), || {
         let helpers: Vec<_> = env
             .commands()
@@ -1984,7 +2063,7 @@ fn an_unnamed_handoff_passes_the_desktop_helper_and_a_bare_do_it_commits_the_pro
                      "zora", "{prompt}"]});
         doc["desktopLane"] = json!({"command": ["/bin/sh", "-c", "exit 3", "zora", "{prompt}"]});
     });
-    let child = env.start_with(&cfg, &[("ZORA_SAY", say.to_str().unwrap())]);
+    let child = env.start_with(&cfg, &[("ZORA_PLATFORM", say.to_str().unwrap())]);
     let done = wait_for(Duration::from_secs(40), || {
         let jobs: Vec<_> = env
             .commands()
@@ -2029,6 +2108,31 @@ fn an_unnamed_handoff_passes_the_desktop_helper_and_a_bare_do_it_commits_the_pro
     assert!(first.ends_with("draft that in Slack"), "{first}");
     assert!(second.contains(pinned), "{second}");
     assert!(second.ends_with("Do what Zora proposed last."), "{second}");
+}
+
+/// `speakReplies` where nothing can speak: the agent isn't told that its reply will be read aloud.
+#[cfg(unix)]
+#[test]
+fn without_a_platform_program_agents_are_not_told_that_zora_speaks() {
+    let env = Env::new();
+    let cfg = env.config(
+        json!([{"delayMs": 3500, "say": "Hey Zora, review the code. Do it, Zora.", "durMs": 800}]),
+        sh(
+            "echo \"speaks=${ZORA_SPEAKS:-no} tools=${ZORA_TOOLS:-no}\"",
+            &[],
+        ),
+    );
+    edit_config(&cfg, |doc| {
+        doc["speakReplies"] = json!(true);
+        doc["capabilities"] = json!({"screenshot": {"enabled": true}});
+    });
+    let child = env.start_with(&cfg, &[("ZORA_PLATFORM", "/nonexistent/zora-platform")]);
+    let said = wait_for(Duration::from_secs(30), || {
+        env.commands().into_iter().find_map(|c| c.3)
+    });
+    let (_, err) = term_and_collect(child);
+    assert_eq!(said.as_deref(), Some("speaks=no tools=no"), "{err}");
+    assert!(err.contains("no screen or speech"), "{err}");
 }
 
 /// With speech off, "Zora, status." is still answered by Zora itself (shown, never run as a job), and a stop ending

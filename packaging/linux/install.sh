@@ -4,11 +4,15 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 cargo build --release -p zorad -p zora-listen -p zora-linux
-for bin in zorad zora-acdc zora-listen zora-dictation zora-desktop; do
+for bin in zorad zora-acdc zora-listen zora-dictation zora-desktop zora-platform; do
     install -Dm755 "target/release/$bin" "$HOME/.local/bin/$bin"
 done
 install -Dm644 packaging/linux/zora.service "$HOME/.config/systemd/user/zora.service"
 systemctl --user daemon-reload
+# An enabled unit keeps its old links when the file changes (it used to start from default.target).
+if systemctl --user is-enabled --quiet zora 2>/dev/null; then
+    systemctl --user reenable zora
+fi
 
 "$HOME/.local/bin/zora-listen" setup
 
@@ -31,4 +35,4 @@ else
     echo "cannot write $config" >&2
     exit 1
 fi
-echo "then: zorad status && systemctl --user enable --now zora"
+echo "then: zorad status && systemctl --user enable zora && systemctl --user restart zora"

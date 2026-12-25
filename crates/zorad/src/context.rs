@@ -1,6 +1,7 @@
 //! What Zora knows when a command arrives, handed to the agent so it starts without looking around: the windows on
 //! screen, the latest captures, whether a recording runs, other jobs, and what was just said.
 
+use crate::platform::Platform;
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
@@ -10,6 +11,7 @@ use zora_core::model::Speaker;
 
 pub struct Context {
     enabled: bool,
+    platform: Option<Platform>,
     keep: Duration,
     screenshots: String,
     recordings: String,
@@ -20,25 +22,30 @@ pub struct Context {
 }
 
 impl Context {
-    pub fn new(config: &Config) -> Context {
+    pub fn new(config: &Config, platform: Option<&Platform>) -> Context {
         let mut c = Context {
             enabled: false,
+            platform: None,
             keep: Duration::ZERO,
             screenshots: String::new(),
             recordings: String::new(),
             heard: VecDeque::new(),
             jobs: HashMap::new(),
         };
-        c.reload(config);
+        c.reload(config, platform);
         c
     }
 
-    pub fn reload(&mut self, config: &Config) {
+    pub fn reload(&mut self, config: &Config, platform: Option<&Platform>) {
+        self.platform = platform.cloned();
         self.enabled = config.context.enabled;
         self.keep =
             Duration::try_from_secs_f64(config.context.transcript_seconds).unwrap_or_default();
         self.screenshots = config.capabilities.screenshot.dir.clone();
-        self.recordings = config.capabilities.screen_recording.dir.clone();
+        self.recordings = platform.map_or_else(
+            || config.capabilities.screen_recording.dir.clone(),
+            |p| p.recording_dir(config),
+        );
     }
 
     /// Only what voice ID scores as the owner's is kept: other people's, mixed and unscored speech never reaches an
@@ -80,7 +87,9 @@ impl Context {
         let mut s = String::from(
             "What Zora sees as this command arrives (gathered by Zora; use it before looking things up):\n",
         );
-        s += &screen();
+        if let Some(p) = &self.platform {
+            s += &screen(&p.windows());
+        }
         #[cfg(unix)]
         let rec = crate::tools::recording_state();
         #[cfg(not(unix))]
@@ -89,11 +98,12 @@ impl Context {
             Some(path) => format!("- A screen recording is running, into {path}\n"),
             None => "- No screen recording is running\n".into(),
         };
+        let video = self.platform.as_ref().map_or("", Platform::recording_ext);
         for (what, dir, ext) in [
             ("screenshot", &self.screenshots, "png"),
-            ("recording", &self.recordings, "mov"),
+            ("recording", &self.recordings, video),
         ] {
-            if let Some((path, age)) = newest(&expand_tilde(dir), ext) {
+            if let Some((path, age)) = newest(&expand_tilde(dir), what, ext) {
                 s += &format!("- Latest {what}: {} ({} ago)\n", path, ago(age));
             }
         }
@@ -140,12 +150,22 @@ fn ago(d: Duration) -> String {
     }
 }
 
-fn newest(dir: &str, ext: &str) -> Option<(String, Duration)> {
+/// The latest file `zorad` named `<what>-….<ext>`.
+fn newest(dir: &str, what: &str, ext: &str) -> Option<(String, Duration)> {
     std::fs::read_dir(Path::new(dir))
         .ok()?
         .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == ext))
-        .filter_map(|e| Some((e.path(), e.metadata().ok()?.modified().ok()?)))
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .strip_suffix(&format!(".{ext}"))
+                .and_then(|n| n.strip_prefix(what))
+                .is_some_and(|r| r.starts_with('-'))
+        })
+        .filter_map(|e| Some((e.path(), e.metadata().ok()?)))
+        // An empty one was only reserved.
+        .filter(|(_, m)| m.is_file() && m.len() > 0)
+        .filter_map(|(p, m)| Some((p, m.modified().ok()?)))
         .max_by_key(|(_, m)| *m)
         .map(|(p, m)| {
             (
@@ -156,9 +176,7 @@ fn newest(dir: &str, ext: &str) -> Option<(String, Duration)> {
 }
 
 /// The windows on screen, front to back.
-#[cfg(target_os = "macos")]
-fn screen() -> String {
-    let windows = mac::windows();
+fn screen(windows: &[(String, String)]) -> String {
     let Some(((app, title), rest)) = windows.split_first() else {
         return String::new();
     };
@@ -175,104 +193,4 @@ fn screen() -> String {
         s += &format!("- Also on screen: {}\n", others.join("; "));
     }
     s
-}
-
-#[cfg(not(target_os = "macos"))]
-fn screen() -> String {
-    String::new()
-}
-
-#[cfg(target_os = "macos")]
-mod mac {
-    use std::ffi::{CString, c_char, c_void};
-
-    type Ref = *const c_void;
-    const UTF8: u32 = 0x0800_0100;
-    const ON_SCREEN_ONLY: u32 = 1;
-    const EXCLUDE_DESKTOP: u32 = 16;
-    const SINT32: isize = 3;
-
-    #[link(name = "CoreGraphics", kind = "framework")]
-    unsafe extern "C" {
-        fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> Ref;
-    }
-
-    #[link(name = "CoreFoundation", kind = "framework")]
-    unsafe extern "C" {
-        fn CFArrayGetCount(a: Ref) -> isize;
-        fn CFArrayGetValueAtIndex(a: Ref, i: isize) -> Ref;
-        fn CFDictionaryGetValue(d: Ref, key: Ref) -> Ref;
-        fn CFStringCreateWithCString(alloc: Ref, s: *const c_char, enc: u32) -> Ref;
-        fn CFStringGetCString(s: Ref, buf: *mut c_char, size: isize, enc: u32) -> bool;
-        fn CFNumberGetValue(n: Ref, kind: isize, out: *mut c_void) -> bool;
-        fn CFRelease(r: Ref);
-    }
-
-    struct Key(Ref);
-
-    impl Key {
-        fn new(s: &str) -> Key {
-            let c = CString::new(s).unwrap();
-            Key(unsafe { CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), UTF8) })
-        }
-    }
-
-    impl Drop for Key {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe { CFRelease(self.0) }
-            }
-        }
-    }
-
-    fn string(r: Ref) -> String {
-        if r.is_null() {
-            return String::new();
-        }
-        let mut buf = vec![0 as c_char; 1024];
-        if unsafe { CFStringGetCString(r, buf.as_mut_ptr(), buf.len() as isize, UTF8) } {
-            unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }
-                .to_string_lossy()
-                .into_owned()
-        } else {
-            String::new()
-        }
-    }
-
-    /// (app, window title) of the ordinary windows on screen, front to back. Titles need Screen Recording, which
-    /// Zora.app holds; without it they are empty.
-    pub fn windows() -> Vec<(String, String)> {
-        let (owner, name, layer) = (
-            Key::new("kCGWindowOwnerName"),
-            Key::new("kCGWindowName"),
-            Key::new("kCGWindowLayer"),
-        );
-        let list = unsafe { CGWindowListCopyWindowInfo(ON_SCREEN_ONLY | EXCLUDE_DESKTOP, 0) };
-        if list.is_null() {
-            return vec![];
-        }
-        let mut out: Vec<(String, String)> = Vec::new();
-        for i in 0..unsafe { CFArrayGetCount(list) } {
-            let w = unsafe { CFArrayGetValueAtIndex(list, i) };
-            let mut lvl: i32 = -1;
-            let l = unsafe { CFDictionaryGetValue(w, layer.0) };
-            if l.is_null()
-                || !unsafe { CFNumberGetValue(l, SINT32, &mut lvl as *mut i32 as *mut c_void) }
-                || lvl != 0
-            {
-                continue;
-            }
-            let app = string(unsafe { CFDictionaryGetValue(w, owner.0) });
-            let title = string(unsafe { CFDictionaryGetValue(w, name.0) });
-            // Untitled helper windows add nothing once the app is listed.
-            if app.is_empty() || (title.is_empty() && out.iter().any(|(a, _)| *a == app)) {
-                continue;
-            }
-            if !out.contains(&(app.clone(), title.clone())) {
-                out.push((app, title));
-            }
-        }
-        unsafe { CFRelease(list) };
-        out
-    }
 }

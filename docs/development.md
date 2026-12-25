@@ -4,7 +4,8 @@ Zora is two programs. `zorad` is the core, written in Rust: it holds all the log
 suppression, the transcript store, running jobs). Plugins are native programs that do what only the operating
 system can: listen to the microphone, transcribe, watch for dictation apps, and show notifications. They talk to
 the core over a small [JSON-lines protocol](protocol.md). On macOS the plugin is `Zora.app` itself, which also owns
-the menu-bar icon. [design.md](design.md) explains the architecture and the decisions behind it.
+the menu-bar icon. For the rest (the windows on screen, screenshots, recordings, speaking) the core runs
+`zora-platform`, a program each OS has its own version of; see [Adding an operating system](#adding-an-operating-system). [design.md](design.md) explains the architecture and the decisions behind it.
 
 ## Layout
 
@@ -14,9 +15,10 @@ the menu-bar icon. [design.md](design.md) explains the architecture and the deci
 | `crates/zorad` | Daemon and CLI: plugin host, job guard/gate, recovery, pause state. `zora-script-plugin` is a reference plugin; `zora-acdc` puts voice commands on the ACDC task board. |
 | `crates/zora-plugin` | The plugin side of the protocol, shared by native plugins: framing, the microphone gate, the listening engine, dictation health rules, the tray model. No OS APIs. |
 | `crates/zora-listen` | The speech plugin `zora-listen` (Linux and Windows; its file mode builds everywhere). A crate of its own so only it links the ONNX runtime. |
-| `crates/zora-linux` | The other Linux plugins: `zora-dictation` (PipeWire) and `zora-desktop` (notifications and tray) |
+| `crates/zora-linux` | The other Linux plugins: `zora-dictation` (PipeWire) and `zora-desktop` (notifications and tray), and `zora-platform` |
 | `crates/zora-windows` | The Windows plugins: `zora-win-dictation` (WASAPI) and `zora-tray` (notifications and tray) |
 | `Sources/ZoraMac`, `Sources/zora` | macOS plugin (Swift): SpeechAnalyzer, CoreAudio dictation monitor, notifications, menu bar and Settings window. This is `Zora.app`'s main executable. |
+| `Sources/zora-platform` | `zora-platform` for macOS |
 | `fixtures/behavior` | Golden behaviour fixtures: transcript and dictation events in, expected commands out |
 | `packaging/macos`, `packaging/linux`, `packaging/windows` | App bundle and signing; systemd user unit, installer and example config; Windows installer |
 
@@ -25,7 +27,7 @@ the menu-bar icon. [design.md](design.md) explains the architecture and the deci
 ```bash
 cargo test --workspace     # golden fixtures, core units, end-to-end tests with the reference plugin
 swift build                # the macOS app (Swift); its logic lives in the Rust core and is tested there
-docker run --rm --platform linux/arm64 -v "$PWD":/src:ro -w /src rust:1.98 bash -c \
+docker run --rm --init --platform linux/arm64 -v "$PWD":/src:ro -w /src rust:1.98 bash -c \
   'apt-get update && apt-get install -y pkg-config clang libclang-dev libasound2-dev libpipewire-0.3-dev \
    && cp -r /src /w && cd /w && cargo test --workspace'        # the Rust suite on Linux, with the Linux plugins
 packaging/macos/bundle.sh --install                            # build, sign and install Zora.app
@@ -38,6 +40,24 @@ one for free with any Apple ID under Xcode → Settings → Accounts). `bundle.s
 `Zora.app` starts the core itself (`Contents/MacOS/zorad`), so microphone and notification permissions stay with
 the app's identity. `ZORA_SIGN_IDENTITY` picks the signing identity; the default is the first "Apple Development"
 one. An ad-hoc signature would lose the microphone permission on every rebuild.
+
+## Adding an operating system
+
+The core stays as it is, apart from what has to work before any plugin runs: starting and stopping processes, the
+monotonic clock and the default folders (`crates/zorad/src/os*.rs`, `clock.rs`, `config.rs`, `service.rs`). A new OS,
+or a new desktop on Linux, brings:
+
+1. **Plugins** for `transcript`, `dictation` and `notify`. `crates/zora-plugin` has the shared half, and `zora-listen`
+   may already work.
+2. **`zora-platform`** beside `zorad`, with the commands in [protocol.md](protocol.md#zora-platform). It can start
+   small: Zora does without what `info` doesn't list. Another Linux desktop goes into the existing
+   `crates/zora-linux` one.
+   On Windows, `zorad record` and `zorad screenshot` first need the Windows half of `crates/zorad/src/tools.rs`,
+   which uses Unix signals and file modes; macOS and Linux share it.
+3. **Packaging** that puts them next to `zorad`.
+
+`ZORA_PLATFORM=<program>` replaces `zora-platform`, for tests and for a `zorad` run from the build folder:
+`ZORA_PLATFORM=.build/debug/zora-platform target/debug/zorad context`.
 
 ## Releases
 
@@ -103,7 +123,8 @@ To build a release locally instead, store the notarization credentials once with
 
 ## Linux
 
-Targets are Ubuntu 24.04 or newer and Arch, with PipeWire as the sound server (the default on both). Three plugins
+Targets are Ubuntu 24.04 or newer, Fedora and Arch (Omarchy included), with PipeWire as the sound server (the default
+on all of them). Three plugins
 do the OS work; `zorad` starts them from the config's `"plugins"` map:
 
 | Plugin | Capability | How |
@@ -117,8 +138,11 @@ do the OS work; `zorad` starts them from the config's `"plugins"` map:
 ```bash
 # Ubuntu 24.04+
 sudo apt install build-essential curl pkg-config clang libclang-dev libasound2-dev libpipewire-0.3-dev bzip2
+# Fedora
+sudo dnf install gcc gcc-c++ make curl pkgconf-pkg-config clang clang-devel alsa-lib-devel pipewire-devel bzip2
 # Arch
 sudo pacman -S --needed base-devel curl pkgconf clang alsa-lib pipewire bzip2
+# Everywhere: Rust 1.89 or later (https://rustup.rs)
 packaging/linux/install.sh          # builds, installs into ~/.local/bin, downloads the speech model, installs the unit
 systemctl --user enable --now zora
 ```
@@ -128,8 +152,37 @@ this), so it needs network access. Ubuntu 22.04 is too old: its PipeWire headers
 
 At run time the plugins need PipeWire with its session manager (WirePlumber), `curl` and `bzip2` for
 `zora-listen setup`, and for the tray a desktop that shows StatusNotifierItem icons: KDE Plasma and most panels do;
-on GNOME it needs the AppIndicator extension (preinstalled on Ubuntu; `gnome-shell-extension-appindicator` on Arch).
+on GNOME it needs the AppIndicator extension (preinstalled on Ubuntu; `gnome-shell-extension-appindicator` on Fedora and Arch, then log in again and turn it on).
 The tray's Settings dialogs use `zenity` or `kdialog`; without either, the tray says which command to run instead.
+
+The unit belongs to `graphical-session.target`, so Zora starts with the desktop session and stops at logout. The
+desktop has to start that target, and export its variables to systemd first: GNOME, KDE Plasma and Omarchy do. Start
+Zora from inside that session. After an update, `install.sh` moves an enabled unit to the current target;
+`systemctl --user restart zora` then runs the new version.
+
+### Ubuntu, Fedora and other portal desktops
+
+GNOME and KDE Plasma let programs capture the screen only through the desktop portal, so there:
+
+- **Screenshots and recordings** go through the portal. The desktop asks for permission, once or each time as it
+  sees fit; for recordings it asks which monitor to share. You have 45 s to answer.
+- **Recordings** are made by GStreamer, as `.webm` without sound. On Ubuntu:
+  `sudo apt install gstreamer1.0-tools gstreamer1.0-plugins-good gstreamer1.0-pipewire`. On Fedora:
+  `sudo dnf install gstreamer1 gstreamer1-plugins-good pipewire-gstreamer`.
+- **Windows on screen** aren't in the [context](#context): the portal has no list of them.
+- **Spoken replies** aren't available on Linux yet.
+
+### Omarchy
+
+Checked against Omarchy 4.6's scripts, not yet run on it.
+
+- **Dictation.** `omarchy default dictation` names the backend (Superwhisper, Voxtype or Hex). Run `zora-dictation
+  watch`, dictate, and put the name it shows into `dictation.linuxApps`. If that stream also runs while you aren't
+  dictating, the tool keeps the microphone open and Zora will never run a command; for Superwhisper, turn that off
+  with `superwhisper audio set keepMicrophoneReady false`.
+- **Screen.** Screenshots, recordings and the windows in the [context](#context) work through Hyprland; Omarchy
+  already ships the programs they need.
+- **Spoken replies** aren't available on Linux yet, so neither is the talk agent ("…, answer me").
 
 ### Config
 
@@ -267,7 +320,7 @@ its output file (nothing is linked).
 | `zorad transcript --since 30m [--last N] [--json]` | Print the stored transcript (the newest N lines with `--last`) |
 | `zorad commands [--since 4h] [--json]` | Voice commands and their jobs, never the transcript |
 | `zorad jobs [cancel\|clear <id>]` | List unfinished jobs; cancel a running one; clear one after checking it by hand |
-| `zorad screenshot`, `zorad record start\|stop\|status`, `zorad context` (macOS) | The tools jobs call back into, and the context a command would carry; see [Capabilities](#capabilities-macos) and [Context](#context) |
+| `zorad screenshot`, `zorad record start\|stop\|status`, `zorad context` (macOS, Linux) | The tools jobs call back into, and the context a command would carry; see [Capabilities](#capabilities) and [Context](#context) |
 | `zorad simulate script.txt` | Feed a scripted transcript through the command logic (dry run) |
 | `zora setup [--project <dir>]` (macOS) | Permissions, speech model, config and project folder |
 | `zora status` (macOS) | Permissions, speech model, login item, dictation monitor |
@@ -359,7 +412,7 @@ answers, on that job's agent. Naming another agent in the window starts a new se
 | `codex` | a new `exec` | a new `exec` (no resume yet) |
 | `argv` | `ZORA_SESSION=<id>` | `ZORA_SESSION=<id>`, `ZORA_FOLLOW_UP=1` |
 
-**Speaking.** `speakReplies: true` (macOS) has Zora say the reply with `say` and tells Claude and Pi that it will be
+**Speaking.** `speakReplies: true` (only macOS can speak so far) has Zora say the reply and tells Claude and Pi that it will be
 read aloud (`ZORA_SPEAKS=1` for a custom harness). Failures are always said. A success that took under a second
 isn't: it shows on screen (an app in front, a window moved), and that's the reply. Markdown, links and file paths
 are left out of what's said. Everything Zora says goes through one queue; see [One voice](#one-voice).
@@ -442,23 +495,24 @@ notifications:
   beside them.
 - `plugins.macos.config.sounds: false` turns the menu-bar sounds off.
 - `voice` is the experimental owner voice check; see [Owner voice](#owner-voice-experimental).
-- `capabilities` are tools Zora gives its jobs; see [Capabilities](#capabilities-macos).
+- `capabilities` are tools Zora gives its jobs; see [Capabilities](#capabilities).
 - `context` puts what Zora sees in front of each command; see [Context](#context).
 - `desktopLane` and `talk` are the desktop lane and the talk agent; see [Active listening](#active-listening).
 - `phrases.direct` are commands complete in themselves: said on their own ("Zora, stop recording."), they run at once
   with no "do it". The command text is the phrase without the name. The same rule as for cancel applies: the phrase
   ends what was said, with at most two words before it.
 
-## Capabilities (macOS)
+## Capabilities
 
-Zora lends its eyes to the jobs it starts. Each tool is off until its `capabilities` entry says `enabled: true`. Jobs
-call them back through `zorad`. Accounts and app tools (Slack, Notion, mail) belong to the agents: route those
-commands to an agent that has them (see [Choosing the agent](#choosing-the-agent)).
+Zora lends its eyes to the jobs it starts, on macOS and Linux. Each tool is off until its
+`capabilities` entry says `enabled: true`. Jobs call them back through `zorad`. Accounts and app tools (Slack, Notion,
+mail) belong to the agents: route those commands to an agent that has them (see
+[Choosing the agent](#choosing-the-agent)).
 
-| Capability | Command | Needs |
-|---|---|---|
-| `screenshot` | `zorad screenshot` prints the PNG it saved in `dir` | Screen Recording for Zora.app |
-| `screenRecording` | `zorad record start`, `record stop` (prints the `.mov`), `record status` | Screen Recording for Zora.app, `ffmpeg` on `path` |
+| Capability | Command | Needs on macOS | Needs on Linux |
+|---|---|---|---|
+| `screenshot` | `zorad screenshot` prints the PNG it saved in `dir` | Screen Recording for Zora.app | Hyprland: `grim` on `path`. Elsewhere: a desktop portal |
+| `screenRecording` | `zorad record start`, `record stop` (prints the video), `record status` | Screen Recording for Zora.app, `ffmpeg` on `path` | Hyprland: `gpu-screen-recorder` on `path`. Elsewhere: a desktop portal, `gst-launch-1.0` on `path` |
 
 With any capability on, every job gets `ZORA_BIN` (this `zorad`) and `ZORA_TOOLS` (how to use the enabled tools).
 The `claude` and `pi` harnesses also get `ZORA_TOOLS` as `--append-system-prompt`; a custom harness passes it on
@@ -467,16 +521,19 @@ itself.
 - **Screen Recording.** macOS asks once for Zora.app (System Settings → Privacy & Security → Screen & System Audio
   Recording). macOS applies the switch only after Zora.app is quit and reopened; until then every capture asks again,
   and ffmpeg waits at the check instead of failing, so `record start` stops it if no file appears within 6 s.
-- **Recording.** `record start` runs ffmpeg in its own process group, so it outlives the job that started it, and
-  stops by itself after `maxMinutes`. "Zora, stop recording." is a `phrases.direct` command. `screencapture -v`
-  can't be used: every signal that stops it throws the file away.
+- **Recording.** `record start` runs the recorder in its own process group, so it outlives the job that started it,
+  and stops by itself after `maxMinutes`. Without a `dir`, recordings go to `~/Movies/Zora` as `.mov` on macOS and to
+  `~/Videos/Zora` on Linux, without sound: the focused monitor as `.mp4` on Hyprland, the one you picked as `.webm`
+  elsewhere. "Zora, stop recording." is
+  a `phrases.direct` command.
 
 ## Context
 
 With `context.enabled: true`, every command carries what Zora saw as it came in, so the agent starts from it instead
 of looking around (each look costs a model round trip, about 2 s):
 
-- the window in front and the others on screen, with their titles (macOS; titles need Screen Recording),
+- the window in front and the others on screen, with their titles (macOS, where titles need Screen Recording, and Linux
+  under Hyprland),
 - whether a screen recording runs, and the latest screenshot and recording in the capability folders,
 - the other jobs still queued or running, with what was asked,
 - what the owner said in the last `transcriptSeconds` (default 90): only speech that [voice ID](#owner-voice-experimental)
@@ -485,7 +542,7 @@ of looking around (each look costs a model round trip, about 2 s):
   see [Active listening](#active-listening).
 
 The `claude`, `pi` and `codex` harnesses get it in front of the command in the prompt. Every harness also gets it as
-`ZORA_CONTEXT`; a custom harness passes it on itself. Zora gathers it in the service loop in about 20 ms.
+`ZORA_CONTEXT`; a custom harness passes it on itself. Zora gathers it in the service loop, in well under 0.1 s on macOS.
 `zorad context` prints the screen and capture part of it, which is all the CLI can see.
 
 ## Active listening

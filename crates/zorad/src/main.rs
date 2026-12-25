@@ -6,6 +6,7 @@ mod jobs;
 #[cfg_attr(windows, path = "os_windows.rs")]
 mod os;
 mod pause;
+mod platform;
 mod queue;
 mod service;
 mod shell_path;
@@ -51,10 +52,10 @@ const USAGE: &str = "usage: zorad <command> [options]
                             --dry-run lists problems as `run --dry-run` sees them.
   simulate <script>         Feed a scripted transcript through the command logic (dry run).
 
-  Tools for jobs (macOS; each needs its `capabilities` entry enabled in the config):
+  Tools for jobs (where zora-platform has them; each needs its `capabilities` entry enabled in the config):
   screenshot                Capture the screen to capabilities.screenshot.dir; prints the file.
   context                   Print what Zora tells an agent about the screen and captures (context.enabled).
-  record start|stop|status  Screen recording with ffmpeg into capabilities.screenRecording.dir.
+  record start|stop|status  Screen recording into capabilities.screenRecording.dir.
 
   --config <path>           Config file (default ~/.config/zora/config.yaml, or config.json there
                             when only that exists; Windows: %APPDATA%\\Zora\\config.yaml).";
@@ -175,9 +176,11 @@ fn cmd_tool(path: Option<PathBuf>, command: &str, rest: &[String]) -> i32 {
     let result = match command {
         "screenshot" => tools::screenshot(&config),
         // What a new command would carry now, minus the speech and jobs only the running daemon knows.
-        "context" => context::Context::new(&config)
-            .describe("")
-            .ok_or_else(|| "context is off (context.enabled in the config)".to_string()),
+        "context" => {
+            context::Context::new(&config, platform::Platform::load(&config).ok().as_ref())
+                .describe("")
+                .ok_or_else(|| "context is off (context.enabled in the config)".to_string())
+        }
         _ => tools::record(&config, rest),
     };
     match result {

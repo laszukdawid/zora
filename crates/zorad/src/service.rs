@@ -587,10 +587,13 @@ pub async fn run(config: Config, opts: Options) -> i32 {
             && let Some(u) = front.next_utterance(busy)
         {
             let (q, id, text) = (queue.clone(), u.id, u.text);
-            let program = front.say_program().to_string();
+            let command = front.say_command();
             eprintln!("[zorad] saying id={id} chars={}", text.chars().count());
             let task = tokio::spawn(async move {
-                let ok = say(&program, &text).await;
+                let ok = match command {
+                    Some(c) => say(c, &text).await,
+                    None => false,
+                };
                 q.force(Item::Spoken { id, ok });
             });
             speech = Some((id, task.abort_handle()));
@@ -737,12 +740,11 @@ fn execute(
     }
 }
 
-/// Says `text` with `program` (`say`), the text on standard input so it can't be taken for an option. Whether all
-/// of it was said: the whole text written and `say` exiting 0, within one deadline (it is killed after that).
-async fn say(program: &str, text: &str) -> bool {
+/// Says `text` with `command` (`zora-platform say`), the text on standard input so it can't be taken for an option. Whether all
+/// of it was said: the whole text written and the command exiting 0, within one deadline (it is killed after that).
+async fn say(command: std::process::Command, text: &str) -> bool {
     use tokio::io::AsyncWriteExt;
-    let child = tokio::process::Command::new(program)
-        .args(["-f", "-"])
+    let child = tokio::process::Command::from(command)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .kill_on_drop(true)

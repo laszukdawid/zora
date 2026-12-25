@@ -2,7 +2,7 @@
 name = "zora-linux"
 version.workspace = true
 edition.workspace = true
-description = "Linux plugins for zorad: dictation monitor (zora-dictation), notifications and tray (zora-desktop)"
+description = "Linux plugins for zorad: dictation monitor (zora-dictation), notifications and tray (zora-desktop), screen capture (zora-platform)"
 
 # Watches PipeWire for capture streams of the configured dictation apps.
 [[bin]]
@@ -14,11 +14,18 @@ path = "src/bin/zora-dictation.rs"
 name = "zora-desktop"
 path = "src/bin/zora-desktop.rs"
 
+# Windows on screen, screenshots and recordings, for the core.
+[[bin]]
+name = "zora-platform"
+path = "src/bin/zora-platform.rs"
+
 [dependencies]
 zora-plugin = { path = "../zora-plugin" }
 serde_json.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+futures-util.workspace = true
+libc.workspace = true
 pipewire = "0.10"
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 ksni = { version = "0.3", default-features = false, features = ["tokio"] }

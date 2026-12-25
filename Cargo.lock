@@ -2804,7 +2804,9 @@ dependencies = [
 name = "zora-linux"
 version = "0.2.0"
 dependencies = [
+ "futures-util",
  "ksni",
+ "libc",
  "pipewire",
  "serde",
  "serde_json",

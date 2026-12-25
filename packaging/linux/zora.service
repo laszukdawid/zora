@@ -1,9 +1,11 @@
 # systemd user unit: install with packaging/linux/install.sh, then `systemctl --user enable --now zora`.
 # zorad starts the plugins from the config: speech (zora-listen), dictation (zora-dictation), and the tray with
-# notifications (zora-desktop, on the session D-Bus).
+# notifications (zora-desktop, on the session D-Bus). It belongs to the graphical session, so jobs and screen captures
+# get the variables the compositor exports (WAYLAND_DISPLAY, HYPRLAND_INSTANCE_SIGNATURE).
 [Unit]
 Description=Zora voice command service
-After=pipewire.service pipewire-pulse.service
+After=graphical-session.target pipewire.service pipewire-pulse.service
+PartOf=graphical-session.target
 
 [Service]
 ExecStart=%h/.local/bin/zorad run
@@ -16,4 +18,4 @@ KillMode=control-group
 TimeoutStopSec=20
 
 [Install]
-WantedBy=default.target
+WantedBy=graphical-session.target

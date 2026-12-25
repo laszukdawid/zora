@@ -147,6 +147,22 @@ invalidates everything before it, so a plugin still listening under an older epo
 
 `clock{id}` (core → plugin), answered by `clock{seq, generation, id, now_ns}`.
 
+## `zora-platform`
+
+Not a plugin: a program the core runs once per request, for what it needs from the desktop. Each OS ships its own, always named `zora-platform` and always beside `zorad` (`ZORA_PLATFORM` overrides it). `PATH` is the config's `path`. It exits 0 on success; otherwise the last line on stderr says why, and is shown to the person.
+
+| Command | What it does |
+|---|---|
+| `info` | Prints `{"commands":[…], "recordingExt":"mov", "recordingDir":"~/Movies/Zora"}`: which of the commands below it has, the file type of its recordings, and the usual folder for them. The core never calls a command that isn't listed, and turns off the settings that need it, so list only what the current session should be able to do. |
+| `windows` | Prints `[{"app":"…","title":"…"}]`, the windows on screen, the one in front first. Stopped after 0.7 s; when it fails, the context just leaves the windows out. |
+| `screenshot <path>` | Writes a PNG of the screen to `path`. Stopped after 60 s, enough to ask the person. |
+| `record <path> <seconds>` | Records the screen into `path`. Prints `started` once it is capturing, as far as it can tell, or exits with the reason; it has 60 s, enough to ask the person. If `started` can't be written, whoever asked has gone: it must stop. Ends on SIGINT, or by itself after `seconds`, and exits once the file is finished. The core runs it in its own process group and kills the group 15 s after an unanswered SIGINT, so whatever it starts must stay in that group. |
+| `say` | Speaks the text on standard input and exits when it has been said. Killed when Zora has to be quiet, so it must be the process that speaks, not its parent. |
+
+`record` still needs a Unix: the core uses signals, process groups and file modes for it, and `zorad` leaves out `screenshot`, `record` and `context` on Windows (`crates/zorad/src/tools.rs`). `windows` and `say` have no such limit.
+
+The core keeps the rules: what is enabled, file names, private files and folders, one recording at a time.
+
 ## Privacy
 
 Plugins write logs to stderr. Those logs must contain metadata only, never transcript or prompt text. The core forwards plugin stderr at no more than 4 KiB/s, and never logs raw protocol frames.
