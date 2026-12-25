@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Signs a built Zora.app inside out (zorad, zora-acdc, zora-platform, then the app) with the hardened runtime.
+# Signs a built Zora.app inside out (zorad, zora-platform, then the app) with the hardened runtime.
 # Usage: packaging/macos/sign.sh <Zora.app> [--release]
 #   --release: a "Developer ID Application" identity and a secure timestamp, as notarization requires.
 # ZORA_SIGN_IDENTITY picks the identity (name or SHA-1); the default is the first "Apple Development" one (or
@@ -21,7 +21,6 @@ if [[ -z "$identity" ]]; then
 fi
 sign() { codesign --force --options runtime "$timestamp" ${keychain[@]+"${keychain[@]}"} --sign "$identity" "$@"; }
 sign "$app/Contents/MacOS/zorad"
-sign "$app/Contents/MacOS/zora-acdc"
 sign "$app/Contents/MacOS/zora-platform"
 sign --entitlements packaging/macos/Zora.entitlements "$app"
 codesign --verify --strict --deep "$app"

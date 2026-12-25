@@ -1318,13 +1318,13 @@ fn follow_up_with_recorded_speech() {
     d.open_follow_up(24346 * MS, 144346 * MS, "job-1".into());
     for (t, a, b) in [
         (
-            "Take a screenshot of my current terminal, and send it to Arlo Gil Gilbert.",
+            "Take a screenshot of my current terminal, and send it to Robin Rob Roberts.",
             24537,
             32577,
         ),
         ("Do it, Zora.", 34377, 35877),
         (
-            "Zora, send it of the current snapshot terminal of the current terminal snapshot, and send it to uh Alog Gilbert Gilbert on Slack.",
+            "Zora, send it of the current snapshot terminal of the current terminal snapshot, and send it to uh Robyn Roberts Roberts on Slack.",
             38217,
             48237,
         ),

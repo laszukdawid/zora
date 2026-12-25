@@ -349,7 +349,6 @@ fn shell_step(cmd: &str) -> Option<String> {
             (Some("curl" | "wget"), _) => "made a web request",
             (Some("zorad"), Some("screenshot")) => "took a screenshot",
             (Some("zorad"), Some("record")) => "worked with a screen recording",
-            (Some("grafana-get" | "grafana-save"), _) => "looked at Grafana",
             (Some("app"), _) => "switched apps",
             (
                 Some("rg" | "grep" | "find" | "ls" | "cat" | "head" | "tail" | "jq" | "sed" | "wc"),

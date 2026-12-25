@@ -197,7 +197,7 @@
     "say": [
      5,
      6,
-     "about other things. Hey Zora add a board task"
+     "about other things. Hey Zora add a unit test"
     ]
    },
    {
@@ -212,7 +212,7 @@
   "expect": [
    "captureStarted",
    "captureStarted",
-   "command:add a board task"
+   "command:add a unit test"
   ]
  },
  {

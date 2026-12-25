@@ -12,7 +12,7 @@ the menu-bar icon. For the rest (the windows on screen, screenshots, recordings,
 | Path | What |
 |---|---|
 | `crates/zora-core` | Platform-neutral logic: detector, dictation suppression, coordinator, store, config, harness argv |
-| `crates/zorad` | Daemon and CLI: plugin host, job guard/gate, recovery, pause state. `zora-script-plugin` is a reference plugin; `zora-acdc` puts voice commands on the ACDC task board. |
+| `crates/zorad` | Daemon and CLI: plugin host, job guard/gate, recovery, pause state. `zora-script-plugin` is a reference plugin. |
 | `crates/zora-plugin` | The plugin side of the protocol, shared by native plugins: framing, the microphone gate, the listening engine, dictation health rules, the tray model. No OS APIs. |
 | `crates/zora-listen` | The speech plugin `zora-listen` (Linux and Windows; its file mode builds everywhere). A crate of its own so only it links the ONNX runtime. |
 | `crates/zora-linux` | The other Linux plugins: `zora-dictation` (PipeWire) and `zora-desktop` (notifications and tray), and `zora-platform` |
@@ -481,7 +481,7 @@ notifications:
 - A running Zora applies the config only when `zorad settings` lists no problems. A save that leaves any is written
   but not in effect, and Settings says so.
 - Each agent must be found on `path` or on the login shell's `PATH`, which zorad reads at start with
-  `"$SHELL" -ilc` (in a new session, 5 s limit, as ACDC's desktop app does) and again when an agent isn't found. Those folders follow `path`, in
+  `"$SHELL" -ilc` (in a new session, 5 s limit) and again when an agent isn't found. Those folders follow `path`, in
   the job's `PATH` too, so version-manager installs (`~/.nvm/.../bin/pi`) need no setting.
 - `permissionMode` is one of `acceptEdits`, `auto`, `dontAsk`, `manual` or `plan`. Without it, Claude Code uses its
   own settings, and anything it would ask about is refused because nobody is there to answer.
@@ -627,8 +627,7 @@ Turning `speakReplies` off forgets what is waiting and cuts off what is being sa
 for talk replies only and ends the conversation. Losing the dictation monitor's health cuts Zora off too.
 
 The menu bar and notifications show the desktop helper, talk turns and Zora's own answers like jobs, under their
-own ids ([protocol.md](protocol.md#notify-core--plugin)); the ACDC board leaves them out. A talk answer is only
-said, never shown, so a notification can't offer one the person never heard. Speech from an agent or helper itself
+own ids ([protocol.md](protocol.md#notify-core--plugin)). A talk answer is only said, never shown, so a notification can't offer one the person never heard. Speech from an agent or helper itself
 (the `zora-desk` worker path speaks when `speakReplies` is off) doesn't go through the one voice and isn't gated. During a conversation a worker's result says whose it is ("Claude
 finished: …") and doesn't move the follow-up window away from the conversation.
 
@@ -671,25 +670,3 @@ as the segment's `voice`; the core turns them into the label and decides. The vo
 `~/Library/Application Support/Zora/voice/owner.json`; audio is never written to disk except by `voice record`.
 It catches people talking near you and audio from the speakers; it is not protection against someone playing a
 recording of you through another device.
-
-## ACDC task board
-
-`zora-acdc` is a notify plugin for the [ACDC](https://github.com/osano/acdc) task board on the same machine. Each
-voice command becomes a board task (tag `zora`). Zora claims it while the job runs, then moves it to review with the
-agent's summary, or to blocked with the reason it failed. If Zora stops mid-job, the task is blocked with a note.
-The board's own Zora plugin reads `zorad commands --json` and `zorad transcript --json` and shows the jobs and the
-last 100 transcript lines on a Zora tab. That copies the transcript into the board's database, where agents can read
-it; the plugin's `transcript` setting turns that off.
-
-```json
-"plugins": { "acdc": { "command": ["~/Applications/Zora.app/Contents/MacOS/zora-acdc"],
-                       "config": { "url": "http://127.0.0.1:8787/api", "workspace": null, "onSuccess": "review" } } },
-"notifications": { "acdc": ["commandQueued", "jobStarted", "jobSucceeded", "jobFailed"] }
-```
-
-- On Linux the binary is `~/.local/bin/zora-acdc`.
-- The URL must be `127.0.0.1` or `localhost`, so command text stays on this machine. The board holds it like any
-  task text, and agents on the board can read it.
-- Other settings: `agent` (the name Zora works under, default `zora`), `tags`, `claimMinutes` (default 60),
-  `onSuccess` (`review` or `done`).
-- Notification bodies are cut at 1000 characters, so a longer command shows shortened on its task.

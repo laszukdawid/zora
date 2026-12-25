@@ -22,7 +22,7 @@ version=$(packaging/macos/version.sh)
 
 swift build -c release --product zora
 swift build -c release --product zora-platform
-cargo build --release -p zorad --bin zorad --bin zora-acdc
+cargo build --release -p zorad --bin zorad
 
 app=.build/Zora.app
 rm -rf "$app"
@@ -30,7 +30,6 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Library/LaunchAgents"
 cp .build/release/zora "$app/Contents/MacOS/zora"
 cp .build/release/zora-platform "$app/Contents/MacOS/zora-platform"
 cp target/release/zorad "$app/Contents/MacOS/zorad"
-cp target/release/zora-acdc "$app/Contents/MacOS/zora-acdc"
 cp packaging/macos/Info.plist "$app/Contents/Info.plist"
 # The app's version follows the Cargo workspace version.
 plutil -replace CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"

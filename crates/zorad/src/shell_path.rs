@@ -58,8 +58,8 @@ async fn login_shell_path() -> Result<Vec<String>, String> {
         .spawn()
         .map_err(|e| format!("cannot run {shell}: {e}"))?;
     let stdout = child.stdout.take().ok_or("no stdout")?;
-    // Stop at the marker line: an rc file may leave a background job holding stdout open (as in ACDC's
-    // `login_path`), and the cap bounds an rc file that floods it.
+    // Stop at the marker line: an rc file may leave a background job holding stdout open,
+    // and the cap bounds an rc file that floods it.
     let mut lines = BufReader::new(stdout.take(1 << 20)).lines();
     let read = async {
         while let Ok(Some(line)) = lines.next_line().await {

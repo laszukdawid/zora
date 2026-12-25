@@ -97,12 +97,6 @@ Zora keeps about the last 4 hours of what it heard, as text:
 /Applications/Zora.app/Contents/MacOS/zorad transcript --since 30m
 ```
 
-### Show tasks on the ACDC board
-
-If you use the [ACDC](https://github.com/osano/acdc) task board, Zora can put each voice task on it and move it to
-review or blocked when the agent finishes. See [docs/development.md](docs/development.md#acdc-task-board) to turn it
-on.
-
 ### Optional features
 
 These are off until you turn them on in the config file, and newer than v0.2.0: until the next release they need a
@@ -137,8 +131,8 @@ play too: a tick when Zora hears its name, a pop when the task starts, a chime w
 - The transcript is a private file on your Mac. Zora removes entries older than 4 hours.
 - Zora itself sends nothing over the network. It hands your task to your coding agent, which works as it does when
   you use it yourself: it sends the task, and whatever project files it reads, to its model provider.
-- Two optional features share more. `context` adds your window titles, other tasks and, with owner voice set up, your
-  own recent speech to each task. The ACDC board's Zora plugin copies recent transcript lines to the board on your Mac.
+- One optional feature shares more: `context` adds your window titles, other tasks and, with owner voice set up, your
+  own recent speech to each task.
 - Pausing turns Zora's microphone off. Anything that still reaches Zora while paused is thrown away.
 - Your dictation app wins. If you use a push-to-talk dictation app (TypeWhisper by default), nothing you dictate can
   trigger a task, and when Zora can't tell whether you're dictating, it runs nothing.
