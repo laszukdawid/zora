@@ -8,6 +8,9 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use zora_core::config::{Config, create_private_dir, create_private_file, expand_tilde};
 
+/// A program that can't capture gives up by itself; one whose desktop asks the person first needs the time.
+const ANSWER: Duration = Duration::from_secs(60);
+
 pub fn screenshot(config: &Config) -> Result<String, String> {
     let cap = &config.capabilities.screenshot;
     if !cap.enabled {
@@ -15,7 +18,7 @@ pub fn screenshot(config: &Config) -> Result<String, String> {
     }
     let mut capture = Platform::load(config)?.command("screenshot")?;
     let path = new_file(&cap.dir, "screenshot", "png")?;
-    let out = match platform::run(capture.arg(&path), Duration::from_secs(15)) {
+    let out = match platform::run(capture.arg(&path), ANSWER) {
         Ok(out) => out,
         Err(e) => {
             let _ = std::fs::remove_file(&path);
@@ -162,8 +165,7 @@ fn has_started(child: &mut std::process::Child) -> bool {
         let _ = std::io::BufReader::new(out.take(64)).read_line(&mut line);
         let _ = tx.send(line);
     });
-    // A program that can't record gives up by itself; one that asks the person first needs the time.
-    rx.recv_timeout(Duration::from_secs(60))
+    rx.recv_timeout(ANSWER)
         .is_ok_and(|line| line.trim() == "started")
 }
 

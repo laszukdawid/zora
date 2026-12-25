@@ -123,7 +123,8 @@ To build a release locally instead, store the notarization credentials once with
 
 ## Linux
 
-Targets are Ubuntu 24.04 or newer and Arch, with PipeWire as the sound server (the default on both). Three plugins
+Targets are Ubuntu 24.04 or newer, Fedora and Arch (Omarchy included), with PipeWire as the sound server (the default
+on all of them). Three plugins
 do the OS work; `zorad` starts them from the config's `"plugins"` map:
 
 | Plugin | Capability | How |
@@ -137,8 +138,11 @@ do the OS work; `zorad` starts them from the config's `"plugins"` map:
 ```bash
 # Ubuntu 24.04+
 sudo apt install build-essential curl pkg-config clang libclang-dev libasound2-dev libpipewire-0.3-dev bzip2
+# Fedora
+sudo dnf install gcc gcc-c++ make curl pkgconf-pkg-config clang clang-devel alsa-lib-devel pipewire-devel bzip2
 # Arch
 sudo pacman -S --needed base-devel curl pkgconf clang alsa-lib pipewire bzip2
+# Everywhere: Rust 1.89 or later (https://rustup.rs)
 packaging/linux/install.sh          # builds, installs into ~/.local/bin, downloads the speech model, installs the unit
 systemctl --user enable --now zora
 ```
@@ -148,13 +152,25 @@ this), so it needs network access. Ubuntu 22.04 is too old: its PipeWire headers
 
 At run time the plugins need PipeWire with its session manager (WirePlumber), `curl` and `bzip2` for
 `zora-listen setup`, and for the tray a desktop that shows StatusNotifierItem icons: KDE Plasma and most panels do;
-on GNOME it needs the AppIndicator extension (preinstalled on Ubuntu; `gnome-shell-extension-appindicator` on Arch).
+on GNOME it needs the AppIndicator extension (preinstalled on Ubuntu; `gnome-shell-extension-appindicator` on Fedora and Arch, then log in again and turn it on).
 The tray's Settings dialogs use `zenity` or `kdialog`; without either, the tray says which command to run instead.
 
 The unit belongs to `graphical-session.target`, so Zora starts with the desktop session and stops at logout. The
 desktop has to start that target, and export its variables to systemd first: GNOME, KDE Plasma and Omarchy do. Start
 Zora from inside that session. After an update, `install.sh` moves an enabled unit to the current target;
 `systemctl --user restart zora` then runs the new version.
+
+### Ubuntu, Fedora and other portal desktops
+
+GNOME and KDE Plasma let programs capture the screen only through the desktop portal, so there:
+
+- **Screenshots and recordings** go through the portal. The desktop asks for permission, once or each time as it
+  sees fit; for recordings it asks which monitor to share. You have 45 s to answer.
+- **Recordings** are made by GStreamer, as `.webm` without sound. On Ubuntu:
+  `sudo apt install gstreamer1.0-tools gstreamer1.0-plugins-good gstreamer1.0-pipewire`. On Fedora:
+  `sudo dnf install gstreamer1 gstreamer1-plugins-good pipewire-gstreamer`.
+- **Windows on screen** aren't in the [context](#context): the portal has no list of them.
+- **Spoken replies** aren't available on Linux yet.
 
 ### Omarchy
 
@@ -304,7 +320,7 @@ its output file (nothing is linked).
 | `zorad transcript --since 30m [--last N] [--json]` | Print the stored transcript (the newest N lines with `--last`) |
 | `zorad commands [--since 4h] [--json]` | Voice commands and their jobs, never the transcript |
 | `zorad jobs [cancel\|clear <id>]` | List unfinished jobs; cancel a running one; clear one after checking it by hand |
-| `zorad screenshot`, `zorad record start\|stop\|status`, `zorad context` (macOS, Linux on Hyprland) | The tools jobs call back into, and the context a command would carry; see [Capabilities](#capabilities) and [Context](#context) |
+| `zorad screenshot`, `zorad record start\|stop\|status`, `zorad context` (macOS, Linux) | The tools jobs call back into, and the context a command would carry; see [Capabilities](#capabilities) and [Context](#context) |
 | `zorad simulate script.txt` | Feed a scripted transcript through the command logic (dry run) |
 | `zora setup [--project <dir>]` (macOS) | Permissions, speech model, config and project folder |
 | `zora status` (macOS) | Permissions, speech model, login item, dictation monitor |
@@ -488,15 +504,15 @@ notifications:
 
 ## Capabilities
 
-Zora lends its eyes to the jobs it starts, on macOS and on Linux under Hyprland. Each tool is off until its
+Zora lends its eyes to the jobs it starts, on macOS and Linux. Each tool is off until its
 `capabilities` entry says `enabled: true`. Jobs call them back through `zorad`. Accounts and app tools (Slack, Notion,
 mail) belong to the agents: route those commands to an agent that has them (see
 [Choosing the agent](#choosing-the-agent)).
 
 | Capability | Command | Needs on macOS | Needs on Linux |
 |---|---|---|---|
-| `screenshot` | `zorad screenshot` prints the PNG it saved in `dir` | Screen Recording for Zora.app | Hyprland, `grim` on `path` |
-| `screenRecording` | `zorad record start`, `record stop` (prints the video), `record status` | Screen Recording for Zora.app, `ffmpeg` on `path` | Hyprland, `gpu-screen-recorder` on `path` |
+| `screenshot` | `zorad screenshot` prints the PNG it saved in `dir` | Screen Recording for Zora.app | Hyprland: `grim` on `path`. Elsewhere: a desktop portal |
+| `screenRecording` | `zorad record start`, `record stop` (prints the video), `record status` | Screen Recording for Zora.app, `ffmpeg` on `path` | Hyprland: `gpu-screen-recorder` on `path`. Elsewhere: a desktop portal, `gst-launch-1.0` on `path` |
 
 With any capability on, every job gets `ZORA_BIN` (this `zorad`) and `ZORA_TOOLS` (how to use the enabled tools).
 The `claude` and `pi` harnesses also get `ZORA_TOOLS` as `--append-system-prompt`; a custom harness passes it on
@@ -507,7 +523,8 @@ itself.
   and ffmpeg waits at the check instead of failing, so `record start` stops it if no file appears within 6 s.
 - **Recording.** `record start` runs the recorder in its own process group, so it outlives the job that started it,
   and stops by itself after `maxMinutes`. Without a `dir`, recordings go to `~/Movies/Zora` as `.mov` on macOS and to
-  `~/Videos/Zora` as `.mp4` on Linux, where the focused monitor is recorded, without sound. "Zora, stop recording." is
+  `~/Videos/Zora` on Linux, without sound: the focused monitor as `.mp4` on Hyprland, the one you picked as `.webm`
+  elsewhere. "Zora, stop recording." is
   a `phrases.direct` command.
 
 ## Context

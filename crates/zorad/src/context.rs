@@ -162,7 +162,10 @@ fn newest(dir: &str, what: &str, ext: &str) -> Option<(String, Duration)> {
                 .and_then(|n| n.strip_prefix(what))
                 .is_some_and(|r| r.starts_with('-'))
         })
-        .filter_map(|e| Some((e.path(), e.metadata().ok()?.modified().ok()?)))
+        .filter_map(|e| Some((e.path(), e.metadata().ok()?)))
+        // An empty one was only reserved.
+        .filter(|(_, m)| m.is_file() && m.len() > 0)
+        .filter_map(|(p, m)| Some((p, m.modified().ok()?)))
         .max_by_key(|(_, m)| *m)
         .map(|(p, m)| {
             (

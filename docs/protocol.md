@@ -153,9 +153,9 @@ Not a plugin: a program the core runs once per request, for what it needs from t
 
 | Command | What it does |
 |---|---|
-| `info` | Prints `{"commands":[…], "recordingExt":"mov", "recordingDir":"~/Movies/Zora"}`: which of the commands below it has, the file type of its recordings, and the usual folder for them. The core never calls a command that isn't listed, and turns off the settings that need it, so list only what works in the current session. |
+| `info` | Prints `{"commands":[…], "recordingExt":"mov", "recordingDir":"~/Movies/Zora"}`: which of the commands below it has, the file type of its recordings, and the usual folder for them. The core never calls a command that isn't listed, and turns off the settings that need it, so list only what the current session should be able to do. |
 | `windows` | Prints `[{"app":"…","title":"…"}]`, the windows on screen, the one in front first. Stopped after 0.7 s; when it fails, the context just leaves the windows out. |
-| `screenshot <path>` | Writes a PNG of the screen to `path`. Stopped after 15 s. |
+| `screenshot <path>` | Writes a PNG of the screen to `path`. Stopped after 60 s, enough to ask the person. |
 | `record <path> <seconds>` | Records the screen into `path`. Prints `started` once it is capturing, as far as it can tell, or exits with the reason; it has 60 s, enough to ask the person. If `started` can't be written, whoever asked has gone: it must stop. Ends on SIGINT, or by itself after `seconds`, and exits once the file is finished. The core runs it in its own process group and kills the group 15 s after an unanswered SIGINT, so whatever it starts must stay in that group. |
 | `say` | Speaks the text on standard input and exits when it has been said. Killed when Zora has to be quiet, so it must be the process that speaks, not its parent. |
 

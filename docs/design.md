@@ -11,7 +11,7 @@ Zora is an always-on background service that does two things:
 
 Constraints:
 
-- **Platforms.** macOS first (it's where development happens now); Linux (Ubuntu, Arch) is the daily target. Most code is cross-platform. Speech, dictation detection and notifications are native **plugins**.
+- **Platforms.** macOS first (it's where development happens now); Linux (Ubuntu, Fedora, Arch) is the daily target. Most code is cross-platform. Speech, dictation detection and notifications are native **plugins**.
 - **Small footprint.** We budget the whole system: the core, the plugins, and the speech services they use.
 - **Dictation wins.** Push-to-talk dictation (TypeWhisper on macOS; whatever tool is configured on Linux) must not trigger commands. Detection is a heuristic, and it **fails closed**: when in doubt, nothing runs.
 - **Local processing.** Audio never leaves the speech plugin and is never stored. Command text leaves the machine only through the configured harness.

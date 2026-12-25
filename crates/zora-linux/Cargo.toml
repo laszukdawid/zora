@@ -24,6 +24,7 @@ zora-plugin = { path = "../zora-plugin" }
 serde_json.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+futures-util.workspace = true
 libc.workspace = true
 pipewire = "0.10"
 zbus = { version = "5", default-features = false, features = ["tokio"] }
