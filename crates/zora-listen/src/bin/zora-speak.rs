@@ -189,8 +189,11 @@ mod imp {
         let done_err = done.clone();
         let err_cb = errored.clone();
         let mut pos = 0usize;
+        let mut lead_frames = 0usize;
         let mut tail_frames = 0usize;
-        // Pad ~150 ms of silence after the last sample so the audio server drains cleanly.
+        // Pad ~250 ms of leading silence so PipeWire/USB/Bluetooth sinks wake up before the first syllable,
+        // and ~150 ms of trailing silence after the last sample so the audio server drains cleanly.
+        let preroll_frames = (config.sample_rate as usize * 25) / 100;
         let drain_frames = (config.sample_rate as usize * 15) / 100;
 
         let stream = device
@@ -198,7 +201,10 @@ mod imp {
                 *config,
                 move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
                     for frame in data.chunks_mut(channels) {
-                        let s = if pos < total {
+                        let s = if lead_frames < preroll_frames {
+                            lead_frames += 1;
+                            0.0
+                        } else if pos < total {
                             let v = mono[pos].clamp(-1.0, 1.0);
                             pos += 1;
                             v
