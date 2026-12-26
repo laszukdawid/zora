@@ -905,18 +905,18 @@ mod tests {
         assert!(a.windows(3).any(|w| w == ["1", "Codex", "on"]));
         assert!(a.windows(3).any(|w| w == ["0", "Claude Code", "off"]));
         let a = agent_args(Dialog::Zenity, "pi|team");
-        assert!(a.windows(3).any(|w| w == ["TRUE", "4", "pi|team"]));
+        assert!(a.windows(3).any(|w| w == ["TRUE", "5", "pi|team"]));
         assert_eq!(a.iter().filter(|x| *x == "TRUE").count(), 1);
         // No row cell can read as an option: zenity gets no `--` and a dash-led label is padded; kdialog gets `--`.
         let a = agent_args(Dialog::Zenity, "--help");
         assert!(!a.contains(&"--".to_string()));
-        assert!(a.windows(3).any(|w| w == ["TRUE", "4", " --help"]));
+        assert!(a.windows(3).any(|w| w == ["TRUE", "5", " --help"]));
         let a = agent_args(Dialog::KDialog, "--help");
         let rows = a.iter().position(|x| x == "--").unwrap();
-        assert_eq!(a[rows + 1..].len(), 3 * 5);
-        assert!(a.windows(3).any(|w| w == ["4", "--help", "on"]));
+        assert_eq!(a[rows + 1..].len(), 3 * 6);
+        assert!(a.windows(3).any(|w| w == ["5", "--help", "on"]));
         // Rows come back by index, so an id containing `|` maps back exactly.
-        assert_eq!(agent_picked("4|4", "pi|team").as_deref(), Some("pi|team"));
+        assert_eq!(agent_picked("5|5", "pi|team").as_deref(), Some("pi|team"));
         assert_eq!(agent_picked("2", "pi|team").as_deref(), Some("pi"));
         assert_eq!(agent_picked("9", "claude"), None);
         assert_eq!(agent_picked("pi", "claude"), None);

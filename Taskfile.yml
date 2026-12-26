@@ -1,0 +1,41 @@
+version: '3'
+
+tasks:
+  default:
+    desc: List available tasks
+    silent: true
+    cmds:
+      - task --list
+
+  install:
+    desc: Build and install Zora for the current OS
+    platforms: [linux, darwin, windows]
+    cmds:
+      - cmd: packaging/linux/install.sh {{.CLI_ARGS}}
+        platforms: [linux]
+      - cmd: packaging/macos/bundle.sh --install {{.CLI_ARGS}}
+        platforms: [darwin]
+      - cmd: powershell -ExecutionPolicy Bypass -File packaging/windows/install.ps1 {{.CLI_ARGS}}
+        platforms: [windows]
+
+  uninstall:
+    desc: Uninstall Zora for the current OS (keeps config, models, and state)
+    platforms: [linux, darwin, windows]
+    cmds:
+      - cmd: packaging/linux/uninstall.sh {{.CLI_ARGS}}
+        platforms: [linux]
+      - cmd: packaging/macos/uninstall.sh {{.CLI_ARGS}}
+        platforms: [darwin]
+      - cmd: powershell -ExecutionPolicy Bypass -File packaging/windows/uninstall.ps1 {{.CLI_ARGS}}
+        platforms: [windows]
+
+  uninstall:purge:
+    desc: Uninstall Zora and remove config, models, and state for the current OS
+    platforms: [linux, darwin, windows]
+    cmds:
+      - cmd: packaging/linux/uninstall.sh --purge
+        platforms: [linux]
+      - cmd: packaging/macos/uninstall.sh --purge
+        platforms: [darwin]
+      - cmd: powershell -ExecutionPolicy Bypass -File packaging/windows/uninstall.ps1 -Purge
+        platforms: [windows]

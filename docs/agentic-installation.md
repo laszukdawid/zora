@@ -20,7 +20,7 @@ Ask these before you start, and keep the answers for later steps:
 
 1. **Project folder.** Where should the coding agent work? It runs there and can change files, so a folder under
    version control is best.
-2. **Coding agent.** Claude Code (`claude`), Codex (`codex`), Pi (`pi`), or another command-line agent (for
+2. **Coding agent.** Claude Code (`claude`), Codex (`codex`), Pi (`pi`), Google Antigravity (`agy`), or another command-line agent (for
    example `opencode run {prompt}`)? It must already be installed and signed in.
 3. **Dictation app.** Do they use a push-to-talk dictation app (TypeWhisper, Superwhisper, macOS Dictation…)? Zora
    holds back while it is dictating, so it needs to know which one.
@@ -86,6 +86,7 @@ Claude Code is the default. For another agent:
 ```bash
 "$Z/zorad" settings set '{"harness": "codex"}'
 "$Z/zorad" settings set '{"harness": "pi"}'
+"$Z/zorad" settings set '{"harness": "agy"}'
 "$Z/zorad" settings set '{"harness": "custom", "customCommand": "opencode run {prompt}"}'
 ```
 
@@ -145,6 +146,7 @@ cd "<project folder>"
 claude -p "Reply with exactly: OK" --output-format text
 codex exec --sandbox workspace-write -- "Reply with exactly: OK"
 pi -p "Reply with exactly: OK"
+agy --output-format text -p "Reply with exactly: OK"
 ```
 
 Run only the line for the chosen agent (for a custom command, its own line). It should print `OK`. If it asks to

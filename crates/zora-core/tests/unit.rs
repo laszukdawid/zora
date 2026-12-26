@@ -102,6 +102,42 @@ fn builtin_agents_build_their_own_command_lines() {
         ("pi", vec!["-p".to_string(), "x".into()])
     );
     assert_eq!(pi.answer, Answer::Stdout);
+    let agy = Harness {
+        extra_args: vec!["--mode".into(), "accept-edits".into()],
+        ..Harness::preset("agy").unwrap()
+    };
+    let mut agy_spec = HarnessSpec::from_config("agy", &agy, &config);
+    assert_eq!(agy_spec.executable, "agy");
+    assert_eq!(agy_spec.answer, Answer::Stdout);
+    assert_eq!(
+        agy_spec.argv("review"),
+        [
+            "--output-format",
+            "text",
+            "--mode",
+            "accept-edits",
+            "-p",
+            "review"
+        ]
+    );
+    // "answer me" strips configured --mode and forces read-only plan mode.
+    let agy_answer = agy_spec.for_turn(true, "sess-1", false);
+    assert_eq!(
+        agy_answer.argv("what is this?"),
+        [
+            "--mode",
+            "plan",
+            "--output-format",
+            "text",
+            "-p",
+            "what is this?"
+        ]
+    );
+    assert_eq!(
+        agy_spec.with_context("review", Some("ctx")),
+        "ctx\nThe command:\nreview"
+    );
+    assert_eq!(agy.spoken_names(), ["antigravity", "agy", "agi"]);
     // The whole reply is the summary, even when it looks like Claude's JSON.
     let r = pi.summarize(0, "{\"result\":\"x\"}\nDone.\n", "");
     assert_eq!(r.summary, "{\"result\":\"x\"}\nDone.");
@@ -172,6 +208,9 @@ fn codex_bypass_flags_and_claude_only_options_are_rejected() {
         ("codex", "-C/"),
         ("codex", "--add-dir"),
         ("codex", "--worktree"),
+        ("agy", "--add-dir"),
+        ("agy", "--add-dir=/tmp"),
+        ("agy", "--dangerously-skip-permissions"),
     ] {
         let h = Harness {
             extra_args: vec![flag.into()],

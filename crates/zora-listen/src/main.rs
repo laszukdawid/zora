@@ -1,7 +1,9 @@
-//! The `transcript` plugin: local speech to text. Nothing is sent anywhere and no audio is stored.
+//! The `transcript` plugin: local speech to text (sherpa-onnx by default, or an OpenAI-compatible
+//! HTTP transcription endpoint such as Voxtype or whisper.cpp server). No audio is stored on disk.
 
 #[cfg(any(target_os = "linux", windows))]
 mod capture;
+mod openai;
 #[cfg(any(target_os = "linux", windows))]
 mod stt;
 
@@ -79,15 +81,78 @@ fn plugin(args: &[String]) -> i32 {
 #[cfg(any(target_os = "linux", windows))]
 mod native {
     use crate::capture::CpalInput;
+    use crate::openai::OpenAiRecognizer;
     use crate::stt::{self, Sherpa};
-    use serde_json::json;
+    use serde_json::{Value, json};
     use std::path::Path;
-    use zora_plugin::listen::{FileInput, Recognizer, run_listen_plugin};
+    use zora_plugin::listen::{FileInput, Recognizer, Utterance, run_listen_plugin};
+
+    enum BackendRecognizer {
+        Sherpa(Sherpa),
+        OpenAi(Box<OpenAiRecognizer>),
+    }
+
+    impl Recognizer for BackendRecognizer {
+        fn accept(&mut self, samples: &[f32]) {
+            match self {
+                Self::Sherpa(r) => r.accept(samples),
+                Self::OpenAi(r) => r.accept(samples),
+            }
+        }
+        fn partial(&mut self) -> String {
+            match self {
+                Self::Sherpa(r) => r.partial(),
+                Self::OpenAi(r) => r.partial(),
+            }
+        }
+        fn endpoint(&mut self) -> Option<Utterance> {
+            match self {
+                Self::Sherpa(r) => r.endpoint(),
+                Self::OpenAi(r) => r.endpoint(),
+            }
+        }
+        fn finish(&mut self) -> Option<Utterance> {
+            match self {
+                Self::Sherpa(r) => r.finish(),
+                Self::OpenAi(r) => r.finish(),
+            }
+        }
+        fn reset(&mut self) {
+            match self {
+                Self::Sherpa(r) => r.reset(),
+                Self::OpenAi(r) => r.reset(),
+            }
+        }
+    }
+
+    fn load_recognizer(cfg: &Value) -> Result<BackendRecognizer, String> {
+        let backend = cfg["backend"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let has_url = cfg["url"]
+            .as_str()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        match backend {
+            Some("openai") => Ok(BackendRecognizer::OpenAi(Box::new(OpenAiRecognizer::load(
+                cfg,
+            )?))),
+            Some("sherpa") => Ok(BackendRecognizer::Sherpa(Sherpa::load(cfg)?)),
+            None if has_url => Ok(BackendRecognizer::OpenAi(Box::new(OpenAiRecognizer::load(
+                cfg,
+            )?))),
+            None => Ok(BackendRecognizer::Sherpa(Sherpa::load(cfg)?)),
+            Some(other) => Err(format!(
+                "unknown zora-listen backend {other:?} (expected \"sherpa\" or \"openai\")"
+            )),
+        }
+    }
 
     pub fn run(file: Option<FileInput>) -> i32 {
         match file {
-            Some(input) => run_listen_plugin(move || input, Sherpa::load),
-            None => run_listen_plugin(CpalInput::default, Sherpa::load),
+            Some(input) => run_listen_plugin(move || input, load_recognizer),
+            None => run_listen_plugin(CpalInput::default, load_recognizer),
         }
     }
 

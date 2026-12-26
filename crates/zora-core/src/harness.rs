@@ -6,7 +6,7 @@ use std::path::Path;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HarnessSpec {
     pub id: String,
-    /// The harness type: claude, codex, pi or argv.
+    /// The harness type: claude, codex, pi, agy or argv.
     pub kind: String,
     pub workspace: String,
     pub executable: String,
@@ -30,7 +30,7 @@ pub const SPOKEN_PROMPT: &str = "Your final reply is read aloud to the person. K
 
 /// The talk agent's instructions: it answers, proposes and never acts.
 pub const TALK_PROMPT: &str = "You are Zora, the voice of the person's Mac. You talk with them while other agents \
-     (Claude, Pi, Codex) work in the background. You have no tools: you can't look anything up, open anything, or \
+     (Claude, Pi, Codex, Antigravity) work in the background. You have no tools: you can't look anything up, open anything, or \
      start or stop work. Answer from what Zora gives you: what's on screen, the jobs, and the conversation so far. \
      Your reply is read aloud: one to three short plain sentences, no markdown, no lists. If what you were given \
      doesn't hold the answer, say what's missing and suggest asking an agent. When the person wants something done, \
@@ -127,6 +127,11 @@ impl HarnessSpec {
             ),
             // Pi rejects `--`; after `-p` the next word is always the prompt, never a subcommand.
             "pi" => (with_prompt(&["-p"], &["{prompt}"]), Answer::Stdout),
+            // Antigravity (`agy`): `-p` takes the prompt as its argument, so keep it last after extraArgs.
+            "agy" => (
+                with_prompt(&["--output-format", "text"], &["-p", "{prompt}"]),
+                Answer::Stdout,
+            ),
             _ => (h.args.clone(), Answer::LastLine),
         };
         let mut env: Vec<(String, String)> =
@@ -268,6 +273,20 @@ impl HarnessSpec {
                     *a = "read-only".into();
                 }
             }
+            "agy" if answer => {
+                // Plan mode reads without editing or running mutating actions.
+                let mut i = 0;
+                while i < base.len() {
+                    if base[i] == "--mode" {
+                        base.drain(i..(i + 2).min(base.len()));
+                    } else if base[i].starts_with("--mode=") {
+                        base.remove(i);
+                    } else {
+                        i += 1;
+                    }
+                }
+                pre.extend(["--mode".into(), "plan".into()]);
+            }
             _ => {}
         }
         // Before the rest: Pi takes the word after `-p` as the prompt.
@@ -288,7 +307,7 @@ impl HarnessSpec {
             return prompt.to_string();
         };
         self.env.push(("ZORA_CONTEXT".into(), context.into()));
-        if matches!(self.kind.as_str(), "claude" | "pi" | "codex") {
+        if matches!(self.kind.as_str(), "claude" | "pi" | "codex" | "agy") {
             format!("{context}\nThe command:\n{prompt}")
         } else {
             prompt.to_string()
