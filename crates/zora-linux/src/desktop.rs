@@ -965,7 +965,8 @@ pub async fn run(config: Value, out: Arc<Out>, mut core_rx: UnboundedReceiver<Co
                 let show = model
                     .lock()
                     .unwrap()
-                    .handle(&n.kind, &n.title, &n.body, Instant::now());
+                    .handle(&n.kind, &n.title, &n.body, Instant::now())
+                    && n.banner;
                 let id = n.id;
                 if notify_tx.try_send((n, show)).is_err() {
                     out.send(ack(id, Err("too many notifications waiting".into())));

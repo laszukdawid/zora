@@ -74,12 +74,14 @@ Rules:
 
   Otherwise the command is discarded with reason `suppressionUnknown`.
 
-### `notify` (core → plugin)
+### `notify` and `status` (core → plugin)
 
 | Message | Fields |
 |---|---|
-| `notify` | `id, kind, title, body`, and `job, harness` when the event is about a job |
+| `notify` | `id, kind, title, body`, optional `job, harness` (when the event is about a job), optional `banner` (`false` when delivered only for `status`) |
 | `ack` (plugin → core) | `seq, generation, id, ok, error?` |
+
+A plugin with the `notify` capability receives the event kinds listed under `notifications.<id>` in the config (with `banner` omitted, meaning show a banner). A plugin that also declares `status` (the macOS app, `zora-desktop`, `zora-tray`) receives every event kind so its menu bar, tray icon and status file always reflect live state even when an older or customized config omits an event from `notifications.<id>`; unrouted events arrive with `banner: false` so the plugin updates its state without showing a banner.
 
 `job` (the job id) is set for `commandQueued`, `jobStarted`, `jobSucceeded` and `jobFailed`, so a notifier can follow one command through its life; `harness` for the first two. Plugins ignore fields they don't know.
 

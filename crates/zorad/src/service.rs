@@ -79,32 +79,43 @@ impl Notifier {
     }
 
     fn notify(&mut self, event: &ZoraEvent, plugins: &mut HashMap<String, Plugin>) {
-        for (id, kinds) in &self.routes {
-            if !kinds.contains(&event.kind()) {
-                continue;
-            }
-            if id == "log" {
-                eprintln!("[zorad] {}", event.metadata());
-                continue;
-            }
-            let Some(p) = plugins.get_mut(id) else {
+        if self
+            .routes
+            .get("log")
+            .is_some_and(|kinds| kinds.contains(&event.kind()))
+        {
+            eprintln!("[zorad] {}", event.metadata());
+        }
+        let (title, body) = event.display();
+        // Bound the encoded frame well under the protocol's 64 KiB line limit (JSON escaping can double it).
+        let title: String = title.chars().take(200).collect();
+        let body: String = body.chars().take(1000).collect();
+        for (id, p) in plugins.iter_mut() {
+            let routed = self
+                .routes
+                .get(id)
+                .is_some_and(|kinds| kinds.contains(&event.kind()));
+            let has_notify = p.capabilities.iter().any(|c| c == "notify");
+            let has_status = p.capabilities.iter().any(|c| c == "status");
+            let banner = if routed && has_notify {
+                None
+            } else if has_status {
+                Some(false)
+            } else {
                 continue;
             };
-            if !p.capabilities.iter().any(|c| c == "notify") || p.outstanding >= 16 {
+            if p.outstanding >= 16 {
                 continue;
             }
             self.next_id += 1;
-            let (title, body) = event.display();
-            // Bound the encoded frame well under the protocol's 64 KiB line limit (JSON escaping can double it).
-            let title: String = title.chars().take(200).collect();
-            let body: String = body.chars().take(1000).collect();
             let line = ToPlugin::Notify {
                 id: self.next_id,
                 kind: event.kind().as_str().into(),
-                title,
-                body,
+                title: title.clone(),
+                body: body.clone(),
                 job: event.job_id().map(String::from),
                 harness: event.harness().map(String::from),
+                banner,
             }
             .line();
             if p.tx.try_send(line).is_ok() {
@@ -251,7 +262,7 @@ pub async fn run(config: Config, opts: Options) -> i32 {
                     connection: Connection::Spawn(p.command.clone()),
                     config: cfg,
                     listen: listen_rx.clone(),
-                    allowed: opts.attached.then(|| vec!["notify"]),
+                    allowed: opts.attached.then(|| vec!["notify", "status"]),
                 }
             }),
     );
@@ -776,4 +787,76 @@ fn follow_up(coordinator: &mut Coordinator, context: String, now: Ns) -> Vec<Eff
         coordinator.follow_up_open()
     );
     fx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    fn make_plugin(caps: &[&str]) -> (Plugin, mpsc::Receiver<String>) {
+        let (tx, rx) = mpsc::channel(16);
+        let plugin = Plugin {
+            generation: 1,
+            capabilities: caps.iter().map(|s| s.to_string()).collect(),
+            tx,
+            outstanding: 0,
+        };
+        (plugin, rx)
+    }
+
+    #[test]
+    fn status_plugin_receives_unrouted_events_without_banner() {
+        let mut config = Config::default();
+        config.notifications.clear();
+        config.notifications.insert(
+            "desktop".into(),
+            vec!["commandQueued".into(), "jobSucceeded".into()],
+        );
+        config
+            .notifications
+            .insert("hook".into(), vec!["jobSucceeded".into()]);
+
+        let mut notifier = Notifier::new(&config);
+        let (desktop, mut desktop_rx) = make_plugin(&["notify", "status"]);
+        let (hook, mut hook_rx) = make_plugin(&["notify"]);
+        let (status_only, mut status_rx) = make_plugin(&["status"]);
+        let (mic, mut mic_rx) = make_plugin(&["transcript"]);
+        let mut plugins = HashMap::from([
+            ("desktop".into(), desktop),
+            ("hook".into(), hook),
+            ("status_only".into(), status_only),
+            ("mic".into(), mic),
+        ]);
+
+        // Unrouted for desktop and hook: desktop + status_only get banner: false; hook + mic get nothing.
+        notifier.notify(&ZoraEvent::CaptureStarted, &mut plugins);
+        let d: Value = serde_json::from_str(&desktop_rx.try_recv().unwrap()).unwrap();
+        assert_eq!(d["kind"], "captureStarted");
+        assert_eq!(d["banner"], false);
+        let s: Value = serde_json::from_str(&status_rx.try_recv().unwrap()).unwrap();
+        assert_eq!(s["kind"], "captureStarted");
+        assert_eq!(s["banner"], false);
+        assert!(hook_rx.try_recv().is_err());
+        assert!(mic_rx.try_recv().is_err());
+
+        // Routed for desktop and hook: both get notify with banner omitted; status_only still gets banner: false.
+        notifier.notify(
+            &ZoraEvent::JobSucceeded {
+                id: "j1".into(),
+                summary: "done".into(),
+            },
+            &mut plugins,
+        );
+        let d: Value = serde_json::from_str(&desktop_rx.try_recv().unwrap()).unwrap();
+        assert_eq!(d["kind"], "jobSucceeded");
+        assert!(d.get("banner").is_none());
+        let h: Value = serde_json::from_str(&hook_rx.try_recv().unwrap()).unwrap();
+        assert_eq!(h["kind"], "jobSucceeded");
+        assert!(h.get("banner").is_none());
+        let s: Value = serde_json::from_str(&status_rx.try_recv().unwrap()).unwrap();
+        assert_eq!(s["kind"], "jobSucceeded");
+        assert_eq!(s["banner"], false);
+        assert!(mic_rx.try_recv().is_err());
+    }
 }

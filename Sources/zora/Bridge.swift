@@ -243,7 +243,7 @@ final class Bridge: @unchecked Sendable {
             }
             pendingConfig = config
             writer.sync { lock.withLock { announced = nil } } // after any mark queued for the old epochs
-            sendRaw(["t": "ready", "protocol": 1, "generation": gen, "capabilities": ["transcript", "dictation", "notify", "listening"],
+            sendRaw(["t": "ready", "protocol": 1, "generation": gen, "capabilities": ["transcript", "dictation", "notify", "status", "listening"],
                      "clock": "darwin-uptime-raw-ns", "now_ns": HostClock.nowNanos()])
             lock.withLock { ready = true }
             if isRestart { pipeline?.markDiscontinuity() } // sessions are scoped to a generation
@@ -261,6 +261,7 @@ final class Bridge: @unchecked Sendable {
             let id = msg["id"] as? NSNumber ?? 0
             let title = msg["title"] as? String ?? "Zora", body = msg["body"] as? String ?? ""
             let kind = msg["kind"] as? String ?? ""
+            let banner = (msg["banner"] as? Bool) ?? true
             let sounds = (pendingConfig["sounds"] as? Bool) ?? true
             Task { @MainActor [weak self] in
                 guard let indicator = self?.indicator else { return }
@@ -276,8 +277,8 @@ final class Bridge: @unchecked Sendable {
                     // "Stop it, Zora": forget quietly. Withdraw the listening notice; nothing else is shown.
                     notifier.withdraw(identifier: listeningID)
                     ok = true
-                } else if kind == "jobStarted" {
-                    // Only moves the menu-bar icon; the "got it" banner already said it is running.
+                } else if !banner || kind == "jobStarted" {
+                    // Only moves the menu-bar icon; not routed as a banner (or "got it" already said it is running).
                     ok = true
                 } else {
                     ok = await notifier.post(title: title, body: body, identifier: kind == "captureStarted" ? listeningID : UUID().uuidString)

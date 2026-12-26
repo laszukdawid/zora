@@ -163,6 +163,8 @@ pub enum ToPlugin {
         job: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         harness: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        banner: Option<bool>,
     },
     Clock {
         id: u64,
