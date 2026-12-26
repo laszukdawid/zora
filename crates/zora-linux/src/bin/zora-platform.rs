@@ -41,7 +41,7 @@ fn main() {
         },
         ["say"] => linux::say(),
         ["playing"] => {
-            if zora_linux::pw::is_audio_playing() {
+            if linux::is_media_playing() {
                 Ok(())
             } else {
                 std::process::exit(1);
@@ -145,13 +145,19 @@ mod linux {
         find_zora_speak().is_some() && tts_model_ready()
     }
 
-    /// Exit code returned when `ZORA_SKIP_IF_PLAYING=1` and external audio playback is active.
+    /// Exit code returned when `ZORA_SKIP_IF_PLAYING=1` and active media playback is detected.
     const EXIT_SKIPPED_PLAYING: i32 = 75;
+
+    pub fn is_media_playing() -> bool {
+        runtime()
+            .map(|rt| rt.block_on(zora_linux::mpris::is_media_playing()))
+            .unwrap_or(false)
+    }
 
     /// Becomes zora-speak, so stopping this program stops speech immediately.
     pub fn say() -> Result<(), String> {
         if std::env::var_os("ZORA_SKIP_IF_PLAYING").is_some_and(|v| v == "1")
-            && zora_linux::pw::is_audio_playing()
+            && is_media_playing()
         {
             std::process::exit(EXIT_SKIPPED_PLAYING);
         }

@@ -461,6 +461,9 @@ pub async fn run(config: Config, opts: Options) -> i32 {
                 if speech.as_ref().is_some_and(|(s, _)| *s == id) {
                     speech = None;
                 }
+                if outcome == crate::voice::SpokenOutcome::SkippedPlaying {
+                    eprintln!("[zorad] skipped saying id={id} (media playing)");
+                }
                 match front.spoken(id, outcome, now_ns()) {
                     Some(context) => follow_up(&mut coordinator, context, now),
                     None => vec![],

@@ -426,9 +426,9 @@ impl Default for ProgressUpdates {
     fn default() -> Self {
         ProgressUpdates {
             enabled: true,
-            first_seconds: 12.0,
-            interval_seconds: 25.0,
-            heartbeat_seconds: 60.0,
+            first_seconds: 8.0,
+            interval_seconds: 20.0,
+            heartbeat_seconds: 25.0,
         }
     }
 }
