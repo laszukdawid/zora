@@ -40,8 +40,15 @@ fn main() {
             Err(_) => Err(format!("not a number of seconds: {secs}")),
         },
         ["say"] => linux::say(),
+        ["playing"] => {
+            if linux::is_media_playing() {
+                Ok(())
+            } else {
+                std::process::exit(1);
+            }
+        }
         _ => Err(
-            "usage: zora-platform info|windows|screenshot <path>|record <path> <seconds>|say"
+            "usage: zora-platform info|windows|screenshot <path>|record <path> <seconds>|say|playing"
                 .into(),
         ),
     };
@@ -138,8 +145,21 @@ mod linux {
         find_zora_speak().is_some() && tts_model_ready()
     }
 
+    /// Exit code returned when `ZORA_SKIP_IF_PLAYING=1` and active media playback is detected.
+    const EXIT_SKIPPED_PLAYING: i32 = 75;
+
+    pub fn is_media_playing() -> bool {
+        runtime()
+            .map(|rt| rt.block_on(zora_linux::mpris::is_media_playing()))
+            .unwrap_or(false)
+    }
+
     /// Becomes zora-speak, so stopping this program stops speech immediately.
     pub fn say() -> Result<(), String> {
+        if std::env::var_os("ZORA_SKIP_IF_PLAYING").is_some_and(|v| v == "1") && is_media_playing()
+        {
+            std::process::exit(EXIT_SKIPPED_PLAYING);
+        }
         let program = find_zora_speak().unwrap_or_else(|| std::path::PathBuf::from("zora-speak"));
         Err(missing(
             "zora-speak",

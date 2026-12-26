@@ -1981,11 +1981,12 @@ fn status_is_answered_without_a_model_and_zoras_own_voice_is_ignored() {
     let cfg = env.config(
         json!([
             {"delayMs": 3500, "say": "Hey Zora, review the code. Do it, Zora.", "durMs": 800},
-            {"delayMs": 2000, "say": "Zora, status.", "durMs": 600},
+            // Wait past the 1.5s hold-back + 2.5s fake_say ack ("First light.") + 1s echo tail.
+            {"delayMs": 6000, "say": "Zora, status.", "durMs": 600},
             // Heard while Zora answers: its own voice, not a command.
             {"delayMs": 1500, "say": "Hey Zora, open the dashboard. Do it, Zora.", "durMs": 500}
         ]),
-        sh("sleep 9; echo reviewed", &[]),
+        sh("sleep 14; echo reviewed", &[]),
     );
     edit_config(&cfg, |doc| doc["speakReplies"] = json!(true));
     let daemon = env.start_daemon_with(&cfg, &[("ZORA_PLATFORM", say.to_str().unwrap())]);
@@ -2017,7 +2018,8 @@ fn do_it_hands_over_what_was_heard_and_never_resumes_the_finished_review() {
     let cfg = env.config(
         json!([
             {"delayMs": 3500, "say": "Hey Zora, ask helper to review PR 74. Do it, Zora.", "durMs": 800},
-            {"delayMs": 2000, "say": "Hey Zora, what should I tell Anna? Answer me.", "durMs": 800},
+            // Wait past the 1.5s hold-back + ack ("Helper takes the watch.") + 1s echo tail.
+            {"delayMs": 3500, "say": "Hey Zora, what should I tell Anna? Answer me.", "durMs": 800},
             {"delayMs": 7000, "say": "Zora, ask helper to draft that in Slack.", "durMs": 800},
             {"delayMs": 300, "say": "Do it.", "durMs": 400}
         ]),
@@ -2032,7 +2034,7 @@ fn do_it_hands_over_what_was_heard_and_never_resumes_the_finished_review() {
         // The review takes a while; each job writes down what it was told (a custom harness gets the context in
         // ZORA_CONTEXT) and asked.
         doc["harnesses"]["helper"] = json!({"type": "argv", "workspace": env.home.join("ws"), "executable": "/bin/sh",
-            "args": ["-c", "printf '%s\\n%s' \"$ZORA_CONTEXT\" \"$1\" > \"$HOME/prompt-$ZORA_SESSION.txt\"; case \"$1\" in *review*) sleep 3;; esac; \
+            "args": ["-c", "printf '%s\\n%s' \"$ZORA_CONTEXT\" \"$1\" > \"$HOME/prompt-$ZORA_SESSION.txt\"; case \"$1\" in *review*) sleep 5;; esac; \
                       echo \"helper ${ZORA_FOLLOW_UP:-0} $ZORA_SESSION\"", "zora", "{prompt}"],
             "names": ["helper"]});
     });
@@ -2044,13 +2046,13 @@ fn do_it_hands_over_what_was_heard_and_never_resumes_the_finished_review() {
             .filter(|c| c.3.as_deref().is_some_and(|s| s.starts_with("helper")))
             .collect();
         let spoken = std::fs::read_to_string(&said).unwrap_or_default();
-        (helpers.len() == 2 && spoken.contains("Handed to")).then_some(helpers)
+        (helpers.len() == 2 && spoken.contains("Helper takes the watch.")).then_some(helpers)
     });
     let (_, err) = term_and_collect(child);
     let helpers = done.unwrap_or_else(|| panic!("commands: {:?}; stderr:\n{err}", env.commands()));
     let spoken = std::fs::read_to_string(&said).unwrap_or_default();
     assert!(spoken.contains("Tell Anna the fix is merged."), "{spoken}");
-    assert!(spoken.contains("Handed to Helper."), "{spoken}");
+    assert!(spoken.contains("Helper takes the watch."), "{spoken}");
     let parse = |s: &str| {
         let p: Vec<String> = s.split(' ').map(String::from).collect();
         (p[1].clone(), p[2].clone())
@@ -2117,7 +2119,7 @@ fn an_unnamed_handoff_passes_the_desktop_helper_and_a_bare_do_it_commits_the_pro
     let jobs = done.unwrap_or_else(|| panic!("commands: {:?}; stderr:\n{err}", env.commands()));
     let spoken = std::fs::read_to_string(&said).unwrap_or_default();
     assert!(spoken.contains("Tell Anna the fix is merged."), "{spoken}");
-    assert!(spoken.contains("Handed to"), "{spoken}");
+    assert!(spoken.contains("takes the watch."), "{spoken}");
     let rows = env.commands();
     let passed = rows
         .iter()

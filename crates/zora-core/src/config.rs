@@ -409,6 +409,139 @@ impl Capabilities {
     }
 }
 
+/// Periodic spoken/visual progress updates while a worker job runs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ProgressUpdates {
+    pub enabled: bool,
+    /// Don't narrate quick jobs that finish before this many seconds.
+    pub first_seconds: f64,
+    /// Minimum gap between spoken updates.
+    pub interval_seconds: f64,
+    /// Max silence before a heartbeat when no new tool step is observed.
+    pub heartbeat_seconds: f64,
+}
+
+impl Default for ProgressUpdates {
+    fn default() -> Self {
+        ProgressUpdates {
+            enabled: true,
+            first_seconds: 8.0,
+            interval_seconds: 20.0,
+            heartbeat_seconds: 25.0,
+        }
+    }
+}
+
+/// Per-event field-level overrides in config: omitted fields inherit that event's default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct EventFeedbackOverride {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notify: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phrase: Option<String>,
+}
+
+/// Resolved feedback policy for a single meaningful event (status tracking is always separate).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventFeedback {
+    pub notify: bool,
+    pub voice: bool,
+    pub phrase: String,
+}
+
+/// Every configurable event key in `config.events`.
+pub const FEEDBACK_EVENTS: [&str; 11] = [
+    "captureStarted",
+    "commandQueued",
+    "commandHandedOff",
+    "jobProgress",
+    "jobHeartbeat",
+    "jobSucceeded",
+    "jobFailed",
+    "jobStopped",
+    "captureDiscarded",
+    "degraded",
+    "statusIdle",
+];
+
+/// Default Slavic Dawn (Zorya) feedback policy for `key`.
+pub fn default_event_feedback(key: &str) -> Option<EventFeedback> {
+    let (notify, voice, phrase) = match key {
+        "captureStarted" => (true, false, ""),
+        "commandQueued" => (true, true, "First light."),
+        "commandHandedOff" => (true, true, "{agent} takes the watch."),
+        "jobProgress" => (false, true, "Still on watch — {step}."),
+        "jobHeartbeat" => (false, true, "Dawn holds — {duration} in."),
+        "jobSucceeded" => (true, true, "{summary}"),
+        "jobFailed" => (true, true, "The light faltered: {reason}"),
+        "jobStopped" => (true, true, "{agent} stands down."),
+        "captureDiscarded" => (true, false, ""),
+        "degraded" => (true, false, ""),
+        "statusIdle" => (true, true, "The sky is clear."),
+        _ => return None,
+    };
+    Some(EventFeedback {
+        notify,
+        voice,
+        phrase: phrase.to_string(),
+    })
+}
+
+/// Allowed `{slot}` placeholders for `key`'s phrase template.
+pub fn allowed_placeholders(key: &str) -> &'static [&'static str] {
+    match key {
+        "captureStarted" | "statusIdle" => &[],
+        "commandQueued" | "commandHandedOff" | "jobStopped" => &["agent"],
+        "jobProgress" => &["agent", "step", "duration"],
+        "jobHeartbeat" => &["agent", "duration"],
+        "jobSucceeded" => &["agent", "summary"],
+        "jobFailed" => &["agent", "reason"],
+        "captureDiscarded" | "degraded" => &["reason"],
+        _ => &[],
+    }
+}
+
+/// Validates `{placeholder}` syntax and checks every slot against `allowed`.
+pub fn validate_phrase_template(key: &str, phrase: &str) -> Result<(), String> {
+    let allowed = allowed_placeholders(key);
+    let mut chars = phrase.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '{' => {
+                let mut name = String::new();
+                let mut closed = false;
+                for ch in chars.by_ref() {
+                    if ch == '}' {
+                        closed = true;
+                        break;
+                    }
+                    if ch == '{' {
+                        return Err(format!("events.{key}.phrase has nested '{{'"));
+                    }
+                    name.push(ch);
+                }
+                if !closed || name.is_empty() {
+                    return Err(format!(
+                        "events.{key}.phrase has an unclosed or empty '{{}}'"
+                    ));
+                }
+                if !allowed.contains(&name.as_str()) {
+                    return Err(format!(
+                        "events.{key}.phrase uses unknown placeholder '{{{name}}}' (allowed: {allowed:?})"
+                    ));
+                }
+            }
+            '}' => return Err(format!("events.{key}.phrase has unmatched '}}'")),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Config {
@@ -429,6 +562,13 @@ pub struct Config {
     /// Speak each job's reply (and failures), then open the follow-up window; only where the OS's `zora-platform`
     /// can `say`.
     pub speak_replies: bool,
+    /// Whether Zora may speak while external media/audio is playing on the system output. Default false so music
+    /// and calls are never interrupted (notifications and status still update).
+    pub speak_while_playing: bool,
+    pub progress_updates: ProgressUpdates,
+    /// Per-event feedback overrides (`notify`, `voice`, `phrase`); omitted fields inherit Dawn defaults.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub events: BTreeMap<String, EventFeedbackOverride>,
     pub jobs: Jobs,
     pub notifications: BTreeMap<String, Vec<String>>,
     pub plugins: BTreeMap<String, PluginSpec>,
@@ -477,6 +617,9 @@ impl Default for Config {
                 },
             )]),
             speak_replies: false,
+            speak_while_playing: false,
+            progress_updates: ProgressUpdates::default(),
+            events: BTreeMap::new(),
             jobs: Jobs::default(),
             notifications,
             plugins: BTreeMap::new(),
@@ -765,6 +908,37 @@ impl Config {
             .collect()
     }
 
+    /// Hold-back delay before releasing a command: 0 when `dictation.monitor` is `"none"`, since no dictation
+    /// stream can arrive to suppress it.
+    pub fn effective_hold_back_seconds(&self) -> f64 {
+        if self.dictation.monitor == "none" {
+            0.0
+        } else {
+            self.capture.hold_back_seconds
+        }
+    }
+
+    /// Resolved feedback policy for `key`, merging any configured field-level overrides onto its Dawn default.
+    pub fn event_feedback(&self, key: &str) -> EventFeedback {
+        let mut base = default_event_feedback(key).unwrap_or(EventFeedback {
+            notify: true,
+            voice: false,
+            phrase: String::new(),
+        });
+        if let Some(ov) = self.events.get(key) {
+            if let Some(n) = ov.notify {
+                base.notify = n;
+            }
+            if let Some(v) = ov.voice {
+                base.voice = v;
+            }
+            if let Some(p) = &ov.phrase {
+                base.phrase = p.clone();
+            }
+        }
+        base
+    }
+
     /// Human-readable problems; empty means valid.
     pub fn validate(&self) -> Vec<String> {
         let mut problems = Vec::new();
@@ -817,11 +991,36 @@ impl Config {
             ),
             ("talk.idleSeconds", self.talk.idle_seconds),
             ("talk.timeoutSeconds", self.talk.timeout_seconds),
+            (
+                "progressUpdates.firstSeconds",
+                self.progress_updates.first_seconds,
+            ),
+            (
+                "progressUpdates.intervalSeconds",
+                self.progress_updates.interval_seconds,
+            ),
+            (
+                "progressUpdates.heartbeatSeconds",
+                self.progress_updates.heartbeat_seconds,
+            ),
         ] {
             if seconds(v).is_none() {
                 problems.push(format!(
                     "{name} must be between 0 and {MAX_SECONDS} (exclusive of 0)"
                 ));
+            }
+        }
+        for (key, ov) in &self.events {
+            if !FEEDBACK_EVENTS.contains(&key.as_str()) {
+                problems.push(format!(
+                    "events.{key} is not a recognized event (expected one of {FEEDBACK_EVENTS:?})"
+                ));
+                continue;
+            }
+            if let Some(phrase) = &ov.phrase
+                && let Err(e) = validate_phrase_template(key, phrase)
+            {
+                problems.push(e);
             }
         }
         if !(0.0..=MAX_SECONDS).contains(&self.context.transcript_seconds) {
@@ -1152,5 +1351,64 @@ mod tests {
         assert!(refused.is_err());
         assert_eq!(std::fs::read(&path).unwrap(), before);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn event_feedback_merges_partial_overrides_and_validates_templates() {
+        let mut cfg = Config {
+            dry_run: true,
+            ..Config::default()
+        };
+        assert_eq!(cfg.event_feedback("commandQueued").phrase, "First light.");
+        assert!(cfg.event_feedback("commandQueued").voice);
+        assert!(cfg.event_feedback("commandQueued").notify);
+        assert!(!cfg.event_feedback("jobProgress").notify);
+        assert!(cfg.event_feedback("jobProgress").voice);
+
+        // Partial override: only mute voice on jobProgress; phrase and notify stay at defaults.
+        cfg.events.insert(
+            "jobProgress".into(),
+            EventFeedbackOverride {
+                voice: Some(false),
+                ..Default::default()
+            },
+        );
+        let fb = cfg.event_feedback("jobProgress");
+        assert!(!fb.voice);
+        assert!(!fb.notify);
+        assert_eq!(fb.phrase, "Still on watch — {step}.");
+        assert!(cfg.validate().is_empty(), "{:?}", cfg.validate());
+
+        // Unknown placeholder is rejected.
+        cfg.events.insert(
+            "commandQueued".into(),
+            EventFeedbackOverride {
+                phrase: Some("Hello {unknown}".into()),
+                ..Default::default()
+            },
+        );
+        assert!(
+            cfg.validate()
+                .iter()
+                .any(|p| p.contains("unknown placeholder"))
+        );
+
+        // Unknown event key is rejected.
+        cfg.events.clear();
+        cfg.events
+            .insert("bogusEvent".into(), EventFeedbackOverride::default());
+        assert!(
+            cfg.validate()
+                .iter()
+                .any(|p| p.contains("not a recognized event"))
+        );
+    }
+
+    #[test]
+    fn hold_back_is_zero_when_dictation_monitor_is_none() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.effective_hold_back_seconds(), 1.5);
+        cfg.dictation.monitor = "none".into();
+        assert_eq!(cfg.effective_hold_back_seconds(), 0.0);
     }
 }

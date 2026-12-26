@@ -4,7 +4,7 @@
 //! through `zorad pause|resume|settings`, never by editing files.
 
 use ksni::TrayMethods;
-use ksni::menu::{MenuItem, StandardItem, SubMenu};
+use ksni::menu::{CheckmarkItem, MenuItem, StandardItem, SubMenu};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::Write;
@@ -22,6 +22,7 @@ const CUSTOM: &str = "custom";
 #[derive(Debug, Clone)]
 pub enum Action {
     Pause(Request),
+    ToggleSpeak(bool),
     Names,
     Agent,
     Folder,
@@ -118,6 +119,9 @@ impl StatusWriter {
                 "pauseLabel": v.pause_label,
                 "pauseEnabled": v.pause_enabled,
                 "showPauseHour": v.show_pause_hour,
+                "speakReplies": v.speak_replies,
+                "speechAvailable": v.speech_available,
+                "activeStep": v.active_step,
                 "history": v.history,
             }),
             None => json!({
@@ -129,6 +133,9 @@ impl StatusWriter {
                 "pauseLabel": "Resume Listening",
                 "pauseEnabled": false,
                 "showPauseHour": false,
+                "speakReplies": null,
+                "speechAvailable": null,
+                "activeStep": null,
                 "history": [],
             }),
         };
@@ -204,6 +211,7 @@ fn notification_icon() -> &'static str {
 struct ZoraTray {
     model: Arc<Mutex<TrayModel>>,
     tx: UnboundedSender<Action>,
+    speak_pending: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn icon_name(icon: Icon) -> &'static str {
@@ -319,6 +327,30 @@ impl ksni::Tray for ZoraTray {
             SubMenu {
                 label: "Settings".into(),
                 submenu: vec![
+                    CheckmarkItem {
+                        label: if view.speech_available == Some(false) {
+                            "Speak Replies (unavailable)".into()
+                        } else {
+                            "Speak Replies".into()
+                        },
+                        checked: view.speak_replies.unwrap_or(false),
+                        enabled: view.speech_available != Some(false)
+                            && !self
+                                .speak_pending
+                                .load(std::sync::atomic::Ordering::Acquire),
+                        activate: Box::new(move |t: &mut Self| {
+                            if t.speak_pending
+                                .swap(true, std::sync::atomic::Ordering::AcqRel)
+                            {
+                                return;
+                            }
+                            let next = !view.speak_replies.unwrap_or(false);
+                            Self::send(&t.tx, Action::ToggleSpeak(next));
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                    MenuItem::Separator,
                     StandardItem {
                         label: "Names Zora Answers To…".into(),
                         activate: Box::new(|t: &mut Self| Self::send(&t.tx, Action::Names)),
@@ -449,7 +481,8 @@ impl Notifier {
 
     /// Mirrors the macOS app: a voice cancel withdraws the listening banner and shows nothing.
     async fn notify(&mut self, n: &Notify, show: bool) -> Result<(), String> {
-        if n.kind == "captureDiscarded" && n.body == "cancelled" {
+        let cancelled = n.reason.as_deref() == Some("cancelled") || n.body == "cancelled";
+        if n.kind == "captureDiscarded" && cancelled {
             let id = std::mem::take(&mut self.listening_id);
             return self.close(id).await;
         }
@@ -871,6 +904,7 @@ pub async fn run(config: Value, out: Arc<Out>, mut core_rx: UnboundedReceiver<Co
         config: opts.zorad_config.clone(),
     });
     let model = Arc::new(Mutex::new(TrayModel::new()));
+    let speak_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (action_tx, mut action_rx) = tokio::sync::mpsc::unbounded_channel::<Action>();
     let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<Ev>();
     let mut tray: Option<ksni::Handle<ZoraTray>> = None;
@@ -912,6 +946,7 @@ pub async fn run(config: Value, out: Arc<Out>, mut core_rx: UnboundedReceiver<Co
             let t = ZoraTray {
                 model: model.clone(),
                 tx: action_tx.clone(),
+                speak_pending: speak_pending.clone(),
             };
             match t.assume_sni_available(true).spawn().await {
                 Ok(h) => tray = Some(h),
@@ -962,15 +997,25 @@ pub async fn run(config: Value, out: Arc<Out>, mut core_rx: UnboundedReceiver<Co
                     .set_core_listening(listening, until, epoch, confirmed);
             }
             Ev::Core(CoreMsg::Notify(n)) => {
-                let show = model
-                    .lock()
-                    .unwrap()
-                    .handle(&n.kind, &n.title, &n.body, Instant::now())
-                    && n.banner;
+                let show = model.lock().unwrap().handle_with_reason(
+                    &n.kind,
+                    &n.title,
+                    &n.body,
+                    n.reason.as_deref(),
+                    Instant::now(),
+                ) && n.banner;
                 let id = n.id;
                 if notify_tx.try_send((n, show)).is_err() {
                     out.send(ack(id, Err("too many notifications waiting".into())));
                 }
+            }
+            Ev::Core(CoreMsg::State(st)) => {
+                speak_pending.store(false, std::sync::atomic::Ordering::Release);
+                model.lock().unwrap().set_daemon_state(
+                    st.speak_replies,
+                    st.speech_available,
+                    st.active_step,
+                );
             }
             Ev::Core(CoreMsg::Clock { id }) => {
                 out.send(clock_reply(id));
@@ -1018,6 +1063,30 @@ pub async fn run(config: Value, out: Arc<Out>, mut core_rx: UnboundedReceiver<Co
                     };
                     edit_setting(&cli, &a, &mut n).await;
                     *OPEN.lock().unwrap() = false;
+                });
+            }
+            Ev::Action(Action::ToggleSpeak(next)) => {
+                let cli = cli.clone();
+                let speak_pending = speak_pending.clone();
+                tokio::spawn(async move {
+                    let payload = json!({"speakReplies": next}).to_string();
+                    match cli.run(&["settings".into(), "set".into(), payload]).await {
+                        Ok(out) => {
+                            if let Some(warning) = zora_plugin::tray::unapplied(&out) {
+                                eprintln!("zora-desktop: {warning}");
+                                let mut n = Notifier {
+                                    conn: None,
+                                    listening_id: 0,
+                                };
+                                let _ = n.post("Zora", &warning, 0).await;
+                                speak_pending.store(false, std::sync::atomic::Ordering::Release);
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("zora-desktop: failed to set speakReplies={next}: {e}");
+                            speak_pending.store(false, std::sync::atomic::Ordering::Release);
+                        }
+                    }
                 });
             }
             Ev::Action(Action::Restart) => {

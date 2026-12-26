@@ -6,6 +6,8 @@ pub mod desktop;
 #[cfg(target_os = "linux")]
 pub mod hypr;
 #[cfg(target_os = "linux")]
+pub mod mpris;
+#[cfg(target_os = "linux")]
 pub mod portal;
 #[cfg(target_os = "linux")]
 pub mod pw;

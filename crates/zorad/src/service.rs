@@ -52,6 +52,7 @@ struct Plugin {
 
 struct Notifier {
     routes: HashMap<String, HashSet<EventKind>>,
+    event_notify: HashMap<String, bool>,
     next_id: u64,
 }
 
@@ -63,7 +64,17 @@ impl Plugin {
 
 impl Notifier {
     fn new(config: &Config) -> Notifier {
-        let routes = config
+        let mut n = Notifier {
+            routes: HashMap::new(),
+            event_notify: HashMap::new(),
+            next_id: 0,
+        };
+        n.reload(config);
+        n
+    }
+
+    fn reload(&mut self, config: &Config) {
+        self.routes = config
             .notifications
             .iter()
             .map(|(id, kinds)| {
@@ -75,7 +86,24 @@ impl Notifier {
                 (id.clone(), set)
             })
             .collect();
-        Notifier { routes, next_id: 0 }
+        self.event_notify = zora_core::config::FEEDBACK_EVENTS
+            .iter()
+            .map(|&k| (k.to_string(), config.event_feedback(k).notify))
+            .collect();
+    }
+
+    fn event_notify_enabled(&self, event: &ZoraEvent) -> bool {
+        let key = match event {
+            ZoraEvent::CaptureStarted => "captureStarted",
+            ZoraEvent::CommandQueued { .. } => "commandQueued",
+            ZoraEvent::JobSucceeded { .. } => "jobSucceeded",
+            ZoraEvent::JobFailed { reason, .. } if reason == "cancelled" => "jobStopped",
+            ZoraEvent::JobFailed { .. } => "jobFailed",
+            ZoraEvent::CaptureDiscarded { .. } => "captureDiscarded",
+            ZoraEvent::Degraded { .. } => "degraded",
+            ZoraEvent::Started { .. } | ZoraEvent::JobStarted { .. } => return true,
+        };
+        self.event_notify.get(key).copied().unwrap_or(true)
     }
 
     fn notify(&mut self, event: &ZoraEvent, plugins: &mut HashMap<String, Plugin>) {
@@ -90,6 +118,7 @@ impl Notifier {
         // Bound the encoded frame well under the protocol's 64 KiB line limit (JSON escaping can double it).
         let title: String = title.chars().take(200).collect();
         let body: String = body.chars().take(1000).collect();
+        let allow_banner = self.event_notify_enabled(event);
         for (id, p) in plugins.iter_mut() {
             let routed = self
                 .routes
@@ -97,7 +126,7 @@ impl Notifier {
                 .is_some_and(|kinds| kinds.contains(&event.kind()));
             let has_notify = p.capabilities.iter().any(|c| c == "notify");
             let has_status = p.capabilities.iter().any(|c| c == "status");
-            let banner = if routed && has_notify {
+            let banner = if allow_banner && routed && has_notify {
                 None
             } else if has_status {
                 Some(false)
@@ -108,6 +137,13 @@ impl Notifier {
                 continue;
             }
             self.next_id += 1;
+            let reason = match event {
+                ZoraEvent::CaptureDiscarded { reason } => Some(reason.as_str().to_string()),
+                ZoraEvent::JobFailed { reason, .. } if reason == "cancelled" => {
+                    Some("cancelled".into())
+                }
+                _ => None,
+            };
             let line = ToPlugin::Notify {
                 id: self.next_id,
                 kind: event.kind().as_str().into(),
@@ -116,6 +152,7 @@ impl Notifier {
                 job: event.job_id().map(String::from),
                 harness: event.harness().map(String::from),
                 banner,
+                reason,
             }
             .line();
             if p.tx.try_send(line).is_ok() {
@@ -192,6 +229,16 @@ pub async fn run(config: Config, opts: Options) -> i32 {
     front.reload(&config, &jobs);
     let mut coordinator = Coordinator::new(&config, now_ns());
     let no_monitor = config.dictation.monitor == "none";
+    if no_monitor {
+        let now = now_ns();
+        let _ = coordinator.handle(
+            Input::Dictation(DictationSignal::Health {
+                healthy: true,
+                at: now,
+            }),
+            now,
+        );
+    }
 
     // Listening on/off (paused state survives restarts).
     let pause_path = crate::pause::path();
@@ -276,12 +323,6 @@ pub async fn run(config: Config, opts: Options) -> i32 {
             stop_rx.clone(),
         )));
     }
-    if no_monitor {
-        queue.force(Item::Core(Input::Dictation(DictationSignal::Health {
-            healthy: true,
-            at: now_ns(),
-        })));
-    }
 
     // Ticker and signals.
     {
@@ -307,11 +348,14 @@ pub async fn run(config: Config, opts: Options) -> i32 {
         &mut plugins,
     );
     let retention = config.retention_hours * 3600.0;
+    let mut applied_config = config.clone();
     let mut last_maintenance = Instant::now();
     // None: the first check always reloads, so a save between the startup read and here is never missed.
     let mut config_mtime = None;
     let mut last_config_check = Instant::now();
     let mut last_pause_check = Instant::now();
+    let mut last_progress_check = Instant::now();
+    let mut last_pushed_state: Option<(bool, bool, Option<String>)> = None;
     let failure_check = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut notices: HashMap<String, Instant> = HashMap::new();
     let mut shutting_down: Option<(Instant, HashSet<String>)> = None;
@@ -413,19 +457,33 @@ pub async fn run(config: Config, opts: Options) -> i32 {
             }
             Item::Core(Input::Segment(s)) if s.start < listening_since => vec![],
             Item::Core(Input::FollowUp { context }) => follow_up(&mut coordinator, context, now),
-            Item::Spoken { id, ok } => {
+            Item::Spoken { id, outcome } => {
                 if speech.as_ref().is_some_and(|(s, _)| *s == id) {
                     speech = None;
                 }
-                match front.spoken(id, ok, now_ns()) {
+                if outcome == crate::voice::SpokenOutcome::SkippedPlaying {
+                    eprintln!("[zorad] skipped saying id={id} (media playing)");
+                }
+                match front.spoken(id, outcome, now_ns()) {
                     Some(context) => follow_up(&mut coordinator, context, now),
                     None => vec![],
                 }
+            }
+            Item::ProgressResult {
+                job_id,
+                session_path,
+                step,
+            } => {
+                front.on_progress_result(&job_id, session_path, step, Instant::now());
+                vec![]
             }
             Item::Core(Input::Segment(s)) => {
                 front.heard_now();
                 coordinator.handle(Input::Segment(s), now)
             }
+            // When `dictation.monitor` is `"none"`, ignore stray dictation signals from plugins so monitor mode
+            // has one authority.
+            Item::Core(Input::Dictation(_)) if no_monitor => vec![],
             Item::Core(input) => coordinator.handle(input, now),
             Item::Loss => coordinator.handle(Input::Gap, now),
             Item::PluginUp {
@@ -436,6 +494,15 @@ pub async fn run(config: Config, opts: Options) -> i32 {
             } => {
                 if capabilities.iter().any(|c| c == "transcript") {
                     tracker.up(&id, Instant::now() + PAUSE_CONFIRM);
+                }
+                if capabilities.iter().any(|c| c == "status") {
+                    let state_line = ToPlugin::State {
+                        speak_replies: front.speak_enabled(),
+                        speech_available: front.speech_available(),
+                        active_step: front.active_step().map(String::from),
+                    }
+                    .line();
+                    let _ = tx.try_send(state_line);
                 }
                 plugins.insert(
                     id,
@@ -542,7 +609,8 @@ pub async fn run(config: Config, opts: Options) -> i32 {
                 &mut plugins,
             );
         }
-        // Live reload of phrases, wake names and capture limits (a stat once a second; nothing else reloads).
+        // Live reload of phrases, wake names, capture limits, speech/events and routes (field-scoped so toggling
+        // `speakReplies` never wipes an open follow-up window or synchronously re-probes `zora-platform info`).
         if last_config_check.elapsed() >= Duration::from_secs(1) {
             last_config_check = Instant::now();
             let m = modified(&opts.config_path);
@@ -553,11 +621,29 @@ pub async fn run(config: Config, opts: Options) -> i32 {
                         new.dry_run = config.dry_run;
                         let problems = new.validate();
                         if problems.is_empty() {
-                            coordinator.reload_detector(new.detector_config());
-                            coordinator.reload_voice(new.voice.clone());
+                            if new.detector_config() != applied_config.detector_config() {
+                                coordinator.reload_detector(new.detector_config());
+                            }
+                            if new.voice != applied_config.voice {
+                                coordinator.reload_voice(new.voice.clone());
+                            }
+                            if new.notifications != applied_config.notifications
+                                || new.events != applied_config.events
+                            {
+                                notifier.reload(&new);
+                            }
                             // Jobs already queued keep the harness they were submitted with.
-                            front.reload(&new, &jobs);
-                            eprintln!("[zorad] config reloaded: wake names {:?}", new.wake_names);
+                            if new.path != applied_config.path {
+                                front.reload(&new, &jobs);
+                            } else {
+                                front.reload_config(&new, &jobs);
+                            }
+                            applied_config = new;
+                            eprintln!(
+                                "[zorad] config reloaded: wake names {:?} speakReplies={}",
+                                applied_config.wake_names,
+                                front.speak_enabled()
+                            );
                         } else {
                             notifier.notify(
                                 &ZoraEvent::Degraded {
@@ -576,6 +662,59 @@ pub async fn run(config: Config, opts: Options) -> i32 {
                 }
             }
         }
+        // Off-loop periodic progress probes for started worker jobs (rate-limited to once per second so
+        // hold-back/sync wake ticks never trigger extra filesystem scans).
+        if shutting_down.is_none() && last_progress_check.elapsed() >= Duration::from_secs(1) {
+            last_progress_check = Instant::now();
+            for probe in front.due_progress_probes(last_progress_check) {
+                let q = queue.clone();
+                tokio::spawn(async move {
+                    let (session_path, step) = if let Some(session) = probe.session {
+                        let ws = probe.workspace;
+                        let cached = probe.cached_path;
+                        let since = probe.since;
+                        tokio::task::spawn_blocking(move || {
+                            crate::status::probe_step(&session, &ws, cached, since)
+                        })
+                        .await
+                        .unwrap_or((None, None))
+                    } else {
+                        (None, None)
+                    };
+                    q.force(Item::ProgressResult {
+                        job_id: probe.job_id,
+                        session_path,
+                        step,
+                    });
+                });
+            }
+        }
+        // Push coalescible daemon state snapshot to `status`-capable plugins whenever applied speech state
+        // or the active step changes.
+        let current_state = (
+            front.speak_enabled(),
+            front.speech_available(),
+            front.active_step().map(String::from),
+        );
+        if shutting_down.is_none() && last_pushed_state.as_ref() != Some(&current_state) {
+            let line = ToPlugin::State {
+                speak_replies: current_state.0,
+                speech_available: current_state.1,
+                active_step: current_state.2.clone(),
+            }
+            .line();
+            let mut all_sent = true;
+            for p in plugins.values() {
+                if p.capabilities.iter().any(|c| c == "status")
+                    && p.tx.try_send(line.clone()).is_err()
+                {
+                    all_sent = false;
+                }
+            }
+            if all_sent {
+                last_pushed_state = Some(current_state);
+            }
+        }
         // One voice, after any config reload so new settings apply first: say the next thing once nobody is
         // mid-command or dictating (dictation would type it), then listen for the next turn, so Zora's own voice
         // can't start one. Dictation starting, speech or talk turned off, or shutdown cuts Zora off. Without a
@@ -588,7 +727,7 @@ pub async fn run(config: Config, opts: Options) -> i32 {
             task.abort();
             eprintln!("[zorad] stopped saying id={id}");
             // Not heard: it opens no window and doesn't enter the conversation.
-            front.spoken(id, false, now_ns());
+            front.spoken(id, crate::voice::SpokenOutcome::Failed, now_ns());
         }
         let busy = coordinator.is_capturing()
             || coordinator.pending_count() > 0
@@ -598,14 +737,23 @@ pub async fn run(config: Config, opts: Options) -> i32 {
             && let Some(u) = front.next_utterance(busy)
         {
             let (q, id, text) = (queue.clone(), u.id, u.text);
-            let command = front.say_command();
+            let mut command = front.say_command();
+            if let Some(c) = command.as_mut() {
+                if !front.speak_while_playing() {
+                    c.env("ZORA_SKIP_IF_PLAYING", "1");
+                }
+                // Only cache fixed acknowledgment cues; never cache private talk or dynamic worker replies.
+                if matches!(u.kind, crate::voice::Kind::Ack { .. }) {
+                    c.env("ZORA_TTS_CACHE", "1");
+                }
+            }
             eprintln!("[zorad] saying id={id} chars={}", text.chars().count());
             let task = tokio::spawn(async move {
-                let ok = match command {
+                let outcome = match command {
                     Some(c) => say(c, &text).await,
-                    None => false,
+                    None => crate::voice::SpokenOutcome::Failed,
                 };
-                q.force(Item::Spoken { id, ok });
+                q.force(Item::Spoken { id, outcome });
             });
             speech = Some((id, task.abort_handle()));
         }
@@ -751,9 +899,13 @@ fn execute(
     }
 }
 
-/// Says `text` with `command` (`zora-platform say`), the text on standard input so it can't be taken for an option. Whether all
-/// of it was said: the whole text written and the command exiting 0, within one deadline (it is killed after that).
-async fn say(command: std::process::Command, text: &str) -> bool {
+/// Exit code returned by `zora-platform say` when `ZORA_SKIP_IF_PLAYING=1` and external audio is active.
+const EXIT_SKIPPED_PLAYING: i32 = 75;
+
+/// Says `text` with `command` (`zora-platform say`), the text on standard input so it can't be taken for an option.
+/// Returns whether it played cleanly, was skipped due to active playback, or failed/timed out.
+async fn say(command: std::process::Command, text: &str) -> crate::voice::SpokenOutcome {
+    use crate::voice::SpokenOutcome;
     use tokio::io::AsyncWriteExt;
     let child = tokio::process::Command::from(command)
         .stdin(std::process::Stdio::piped())
@@ -761,22 +913,27 @@ async fn say(command: std::process::Command, text: &str) -> bool {
         .kill_on_drop(true)
         .spawn();
     let Ok(mut child) = child else {
-        return false;
+        return SpokenOutcome::Failed;
     };
     let stdin = child.stdin.take();
     let run = async move {
         let Some(mut stdin) = stdin else {
-            return false;
+            return SpokenOutcome::Failed;
         };
         let written =
             stdin.write_all(text.as_bytes()).await.is_ok() && stdin.shutdown().await.is_ok();
         drop(stdin);
-        let exited = matches!(child.wait().await, Ok(status) if status.success());
-        written && exited
+        match child.wait().await {
+            Ok(status) if status.code() == Some(EXIT_SKIPPED_PLAYING) => {
+                SpokenOutcome::SkippedPlaying
+            }
+            Ok(status) if written && status.success() => SpokenOutcome::Spoken,
+            _ => SpokenOutcome::Failed,
+        }
     };
     tokio::time::timeout(Duration::from_secs(120), run)
         .await
-        .unwrap_or(false)
+        .unwrap_or(SpokenOutcome::Failed)
 }
 
 /// Opens the follow-up window for the job `context`, whose reply was just given.
