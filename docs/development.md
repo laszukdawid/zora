@@ -188,6 +188,13 @@ Checked against Omarchy 4.6's scripts, not yet run on it.
   with `superwhisper audio set keepMicrophoneReady false`.
 - **Screen.** Screenshots, recordings and the windows in the [context](#context) work through Hyprland; Omarchy
   already ships the programs they need.
+- **Bar widget (Sonic Dawn).** A native Omarchy shell plugin lives in
+  `packaging/linux/omarchy-plugin/laszukdawid.zora/`. Copy (or symlink) it to
+  `~/.config/omarchy/plugins/laszukdawid.zora` and run `omarchy bar put laszukdawid.zora --section right`.
+  It watches `zora-desktop`'s `status.json` live: the sun sets below the horizon when paused, rises when listening,
+  and ripples/sweeps the wave bars while capturing or running a command (left-click opens the status/history popup;
+  right-click toggles Pause/Resume). Set `"tray": false` under `plugins.desktop.config` to hide the duplicate
+  system tray icon while keeping desktop notifications.
 - **Spoken replies** aren't available on Linux yet, so neither is the talk agent ("…, answer me").
 
 ### Config
@@ -206,7 +213,9 @@ or turn the monitor off (below).
 ```
 
 - The plugin named `desktop` gets the events listed under `notifications.desktop` (by default the same ones the
-  macOS app shows). Its config takes `tray` and `notifications` (both default `true`), `zorad` (path to `zorad`,
+  macOS app shows). Its config takes `tray` and `notifications` (both default `true`), `statusFile` (path to the
+  atomic JSON status snapshot used by external bar widgets; defaults to `$XDG_STATE_HOME/zora/status.json`, set
+  `""` or `false` to disable), `zorad` (path to `zorad`,
   default: next to the plugin, then `PATH`) and `zoradConfig` (a `--config` path for the tray's `zorad` calls).
 - `zora-listen` takes `backend` (`"sherpa"` by default, or `"openai"` — also auto-selected when `url` is set).
   For `"sherpa"`: `model` (a model directory; default `$XDG_DATA_HOME/zora/models/<model>`), `threads` (default

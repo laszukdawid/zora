@@ -1,0 +1,347 @@
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import qs.Commons
+import qs.Commons as Commons
+import qs.Ui
+
+BarWidget {
+  id: root
+  moduleName: "laszukdawid.zora"
+  implicitWidth: button.implicitWidth
+  implicitHeight: button.implicitHeight
+
+  // Live state from zora-desktop's status.json; can also be overridden via
+  // `omarchy agent look plugin --set previewState=paused` for visual inspection.
+  property string zoraState: "stopped"
+  property string previewState: ""
+  readonly property string activeState: previewState !== "" ? previewState : zoraState
+  property bool zoraRunning: false
+  property bool zoraPaused: false
+  property string stateLine: ""
+  property string statusTooltip: ""
+  property bool pauseEnabled: false
+  property bool showPauseHour: false
+  property var recentHistory: []
+  property string lastError: ""
+  property bool popupOpen: false
+
+  readonly property string homeDir: Quickshell.env("HOME") || ""
+  readonly property string stateDir: Quickshell.env("XDG_STATE_HOME") || (homeDir + "/.local/state")
+  readonly property string statusPath: String(root.setting("statusFile", stateDir + "/zora/status.json"))
+  readonly property string zoradBin: String(root.setting("zorad", homeDir + "/.local/bin/zorad"))
+  readonly property string zoradConfig: String(root.setting("zoradConfig", ""))
+
+  readonly property bool isPaused: previewState !== "" ? previewState === "paused" : zoraPaused
+  readonly property bool isUrgent: activeState === "failed" || activeState === "degraded"
+  readonly property bool reducedMotion: Style.reduceMotion || root.underFullscreen
+
+  function close() {
+    popupOpen = false
+  }
+
+  // Neutralize markup before passing dynamic text to Omarchy-owned sinks (e.g. tooltip).
+  function plainText(value) {
+    return String(value || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .slice(0, 240)
+  }
+
+  function applyStatus(raw) {
+    if (!raw || raw.length > 65536) return
+    try {
+      var data = JSON.parse(raw)
+      if (!data || typeof data !== "object") return
+      var allowed = {
+        idle: true, paused: true, listening: true, running: true,
+        done: true, failed: true, degraded: true, stopped: true
+      }
+      var nextIcon = String(data.icon || "stopped")
+      if (allowed[nextIcon]) root.zoraState = nextIcon
+      root.zoraRunning = data.running === true
+      root.zoraPaused = typeof data.paused === "boolean" ? data.paused : (nextIcon === "paused")
+      root.stateLine = String(data.stateLine || "").slice(0, 160)
+      root.statusTooltip = String(data.tooltip || "").slice(0, 240)
+      root.pauseEnabled = data.pauseEnabled === true
+      root.showPauseHour = data.showPauseHour === true
+      root.lastError = ""
+      retryTimer.stop()
+      if (Array.isArray(data.history)) {
+        var items = []
+        var limit = Math.min(data.history.length, 5)
+        for (var i = 0; i < limit; i++) {
+          var line = String(data.history[i] || "").trim().slice(0, 140)
+          if (line.length > 0) items.push(line)
+        }
+        root.recentHistory = items
+      } else {
+        root.recentHistory = []
+      }
+    } catch (e) {
+      // Ignore partial writes; FileView re-fires once the atomic rename lands.
+    }
+  }
+
+  function runZorad(args) {
+    if (cmdProc.running) return
+    root.lastError = ""
+    var cmd = [root.zoradBin]
+    if (root.zoradConfig !== "") cmd.push("--config", root.zoradConfig)
+    cmdProc.command = cmd.concat(args)
+    cmdProc.running = true
+  }
+
+  function togglePause() {
+    if (!root.zoraRunning || !root.pauseEnabled) return
+    runZorad(root.isPaused ? ["resume"] : ["pause"])
+  }
+
+  function pauseOneHour() {
+    if (!root.zoraRunning || !root.pauseEnabled) return
+    runZorad(["pause", "1h"])
+  }
+
+  function restartService() {
+    if (restartProc.running) return
+    root.lastError = ""
+    restartProc.running = true
+  }
+
+  Commons.Translations {
+    id: strings
+    directory: Qt.resolvedUrl("i18n")
+  }
+
+  // Bounded retry if the status file or its parent directory didn't exist at startup.
+  Timer {
+    id: retryTimer
+    interval: 10000
+    repeat: true
+    onTriggered: statusFile.reload()
+  }
+
+  FileView {
+    id: statusFile
+    path: root.statusPath
+    watchChanges: true
+    onLoaded: root.applyStatus(text())
+    onFileChanged: reload()
+    onLoadFailed: {
+      root.zoraRunning = false
+      root.zoraPaused = false
+      root.zoraState = "stopped"
+      root.pauseEnabled = false
+      root.showPauseHour = false
+      root.stateLine = ""
+      root.statusTooltip = ""
+      if (!retryTimer.running) retryTimer.start()
+    }
+  }
+
+  Process {
+    id: cmdProc
+    running: false
+    onExited: function(code) {
+      if (code !== 0) root.lastError = strings.t("error.command").arg(code)
+    }
+  }
+
+  Process {
+    id: restartProc
+    running: false
+    command: ["systemctl", "--user", "--no-block", "restart", "zora.service"]
+    onExited: function(code) {
+      if (code !== 0) root.lastError = strings.t("error.command").arg(code)
+    }
+  }
+
+  readonly property string localizedStatus: {
+    var key = "status." + root.activeState
+    var translated = strings.t(key)
+    return translated === key ? strings.t("status.idle") : translated
+  }
+
+  BarIconButton {
+    id: button
+    anchors.fill: parent
+    bar: root.bar
+    active: root.isUrgent || root.activeState === "listening" || root.activeState === "running"
+    tooltipText: root.statusTooltip !== ""
+      ? root.plainText(root.statusTooltip)
+      : strings.t("title") + ": " + root.localizedStatus
+
+    iconComponent: Component {
+      SonicDawnIcon {
+        zoraState: root.activeState
+        reducedMotion: root.reducedMotion
+        strokeColor: button.foreground
+        accentColor: Commons.Color.accent
+        urgentColor: Commons.Color.urgent
+      }
+    }
+
+    onPressed: function(mouseButton) {
+      if (mouseButton === Qt.RightButton) {
+        root.togglePause()
+      } else {
+        root.popupOpen = !root.popupOpen
+      }
+    }
+  }
+
+  PopupCard {
+    id: popup
+    anchorItem: root
+    bar: root.bar
+    owner: root
+    open: root.popupOpen
+    contentWidth: popup.fittedContentWidth(Style.space(280))
+    contentHeight: popup.fittedContentHeight(column.implicitHeight)
+
+    Column {
+      id: column
+      width: parent.width
+      spacing: Style.space(6)
+
+      Row {
+        width: parent.width
+        spacing: Style.space(10)
+
+        SonicDawnIcon {
+          width: Style.space(22)
+          height: Style.space(22)
+          anchors.verticalCenter: parent.verticalCenter
+          zoraState: root.activeState
+          reducedMotion: root.reducedMotion
+          strokeColor: Commons.Color.popups.text
+          accentColor: Commons.Color.accent
+          urgentColor: Commons.Color.urgent
+        }
+
+        Column {
+          width: parent.width - Style.space(32)
+          spacing: Style.space(2)
+
+          Text {
+            width: parent.width
+            textFormat: Text.PlainText
+            text: strings.t("title")
+            color: Commons.Color.popups.text
+            font.family: Style.font.family
+            font.pixelSize: Style.font.subtitle
+            font.bold: true
+            elide: Text.ElideRight
+          }
+
+          Text {
+            width: parent.width
+            textFormat: Text.PlainText
+            text: root.stateLine !== "" ? root.stateLine : root.localizedStatus
+            color: Commons.Color.muted
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+            wrapMode: Text.WordWrap
+          }
+        }
+      }
+
+      Rectangle {
+        width: parent.width
+        height: 1
+        color: Commons.Color.popups.border
+        opacity: 0.6
+      }
+
+      PopupMenuRow {
+        visible: root.zoraRunning && root.pauseEnabled
+        text: root.isPaused ? strings.t("action.resume") : strings.t("action.pause")
+        onTriggered: {
+          root.popupOpen = false
+          root.togglePause()
+        }
+      }
+
+      PopupMenuRow {
+        visible: root.zoraRunning && root.pauseEnabled && root.showPauseHour && !root.isPaused
+        text: strings.t("action.pauseHour")
+        onTriggered: {
+          root.popupOpen = false
+          root.pauseOneHour()
+        }
+      }
+
+      Rectangle {
+        visible: root.recentHistory.length > 0
+        width: parent.width
+        height: 1
+        color: Commons.Color.popups.border
+        opacity: 0.6
+      }
+
+      Text {
+        visible: root.recentHistory.length > 0
+        width: parent.width
+        textFormat: Text.PlainText
+        text: strings.t("section.recent")
+        color: Commons.Color.muted
+        font.family: Style.font.family
+        font.pixelSize: Style.font.caption
+        font.bold: true
+      }
+
+      Repeater {
+        model: root.recentHistory
+        delegate: Text {
+          required property string modelData
+          width: column.width
+          textFormat: Text.PlainText
+          text: modelData
+          color: Commons.Color.popups.text
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+          elide: Text.ElideRight
+          maximumLineCount: 2
+          wrapMode: Text.WordWrap
+        }
+      }
+
+      Rectangle {
+        width: parent.width
+        height: 1
+        color: Commons.Color.popups.border
+        opacity: 0.6
+      }
+
+      PopupMenuRow {
+        text: strings.t("action.restart")
+        onTriggered: {
+          root.popupOpen = false
+          root.restartService()
+        }
+      }
+
+      Text {
+        visible: root.lastError !== ""
+        width: parent.width
+        textFormat: Text.PlainText
+        text: root.lastError
+        color: Commons.Color.urgent
+        font.family: Style.font.family
+        font.pixelSize: Style.font.caption
+        wrapMode: Text.WordWrap
+      }
+
+      Text {
+        width: parent.width
+        textFormat: Text.PlainText
+        text: strings.t("hint.rightClick")
+        color: Commons.Color.muted
+        font.family: Style.font.family
+        font.pixelSize: Style.font.caption
+        opacity: 0.75
+      }
+    }
+  }
+}

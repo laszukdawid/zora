@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/zora-icon.svg" alt="Zora Sonic Dawn icon" width="96" height="96">
+</p>
+
 # Zora
 
 Zora lets you hand a task to your coding agent by voice, in the middle of a conversation, without touching the
@@ -159,9 +163,9 @@ play too: a tick when Zora hears its name, a pop when the task starts, a chime w
 
 ## Other platforms
 
-Zora is built and supported for macOS. Linux and Windows ports exist (speech, dictation and tray plugins for each)
-but have seen little real-world use. Try them if you're curious; reports and fixes are welcome. See
-[docs/development.md](docs/development.md#linux).
+Zora is built and supported for macOS. Linux and Windows ports exist (speech, dictation and tray plugins for each),
+including a native Omarchy bar widget with the animated Sonic Dawn indicator (`packaging/linux/omarchy-plugin/laszukdawid.zora`).
+Try them if you're curious; reports and fixes are welcome. See [docs/development.md](docs/development.md#linux).
 
 ## For developers
 

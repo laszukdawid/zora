@@ -1,0 +1,18 @@
+{
+  "title": "Zora",
+  "status.idle": "Listening for wake phrase",
+  "status.paused": "Paused",
+  "status.listening": "Heard wake phrase…",
+  "status.running": "Running command…",
+  "status.done": "Done",
+  "status.failed": "Command failed",
+  "status.degraded": "Needs attention",
+  "status.stopped": "Not running",
+  "action.pause": "Pause Listening",
+  "action.resume": "Resume Listening",
+  "action.pauseHour": "Pause for 1 Hour",
+  "action.restart": "Restart Zora",
+  "section.recent": "Recent",
+  "error.command": "Command failed (exit %1)",
+  "hint.rightClick": "Right-click icon to pause or resume"
+}
