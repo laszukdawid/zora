@@ -7,12 +7,15 @@ use ksni::TrayMethods;
 use ksni::menu::{MenuItem, StandardItem, SubMenu};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use zbus::zvariant;
 use zora_plugin::proto::{CoreMsg, Notify, Out, clock_reply};
-use zora_plugin::tray::{Icon, Request, TrayModel, agent_choices};
+use zora_plugin::tray::{Icon, Request, TrayModel, View, agent_choices};
 
 const CUSTOM: &str = "custom";
 
@@ -30,6 +33,19 @@ pub struct Options {
     pub notifications: bool,
     pub zorad: String,
     pub zorad_config: Option<String>,
+    pub status_file: Option<PathBuf>,
+}
+
+fn default_status_file() -> Option<PathBuf> {
+    if let Ok(state) = std::env::var("XDG_STATE_HOME")
+        && !state.is_empty()
+    {
+        return Some(PathBuf::from(state).join("zora").join("status.json"));
+    }
+    std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.is_empty())
+        .map(|h| PathBuf::from(h).join(".local/state/zora/status.json"))
 }
 
 impl Options {
@@ -45,12 +61,141 @@ impl Options {
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "zorad".into())
             });
+        let status_file = match config.get("statusFile") {
+            Some(Value::String(s)) if s.is_empty() => None,
+            Some(Value::String(s)) => Some(PathBuf::from(s)),
+            Some(Value::Bool(false)) => None,
+            _ => default_status_file(),
+        };
         Options {
             tray: config["tray"].as_bool().unwrap_or(true),
             notifications: config["notifications"].as_bool().unwrap_or(true),
             zorad,
             zorad_config: config["zoradConfig"].as_str().map(String::from),
+            status_file,
         }
+    }
+}
+
+fn icon_key(icon: Icon) -> &'static str {
+    match icon {
+        Icon::Idle => "idle",
+        Icon::Paused => "paused",
+        Icon::Listening => "listening",
+        Icon::Running => "running",
+        Icon::Done => "done",
+        Icon::Failed => "failed",
+        Icon::Degraded => "degraded",
+    }
+}
+
+struct StatusWriter {
+    path: Option<PathBuf>,
+    last: Option<Vec<u8>>,
+    seq: u64,
+}
+
+impl StatusWriter {
+    fn new(path: Option<PathBuf>) -> Self {
+        Self {
+            path,
+            last: None,
+            seq: 0,
+        }
+    }
+
+    fn write(&mut self, snapshot: Option<(&View, bool)>) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        let payload = match snapshot {
+            Some((v, paused)) => json!({
+                "running": true,
+                "paused": paused,
+                "icon": icon_key(v.icon),
+                "stateLine": v.state_line,
+                "tooltip": v.tooltip,
+                "pauseLabel": v.pause_label,
+                "pauseEnabled": v.pause_enabled,
+                "showPauseHour": v.show_pause_hour,
+                "history": v.history,
+            }),
+            None => json!({
+                "running": false,
+                "paused": false,
+                "icon": "stopped",
+                "stateLine": "Zora is not running",
+                "tooltip": "Zora is not running",
+                "pauseLabel": "Resume Listening",
+                "pauseEnabled": false,
+                "showPauseHour": false,
+                "history": [],
+            }),
+        };
+        let Ok(bytes) = serde_json::to_vec(&payload) else {
+            return;
+        };
+        if self.last.as_deref() == Some(bytes.as_slice()) {
+            return;
+        }
+        self.seq = self.seq.wrapping_add(1);
+        match write_private_atomic(path, &bytes, self.seq) {
+            Ok(()) => self.last = Some(bytes),
+            Err(e) => eprintln!("zora-desktop: cannot write {}: {e}", path.display()),
+        }
+    }
+}
+
+fn write_private_atomic(path: &Path, bytes: &[u8], seq: u64) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+    }
+    let tmp = path.with_file_name(format!(".status.{}.{seq}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_data()
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn snapshot(model: &Mutex<TrayModel>) -> (View, bool) {
+    let m = model.lock().unwrap();
+    let paused = matches!(m.toggle_request(), Some(Request::Resume));
+    (m.view(), paused)
+}
+
+fn notification_icon() -> &'static str {
+    let icon_rel = "icons/hicolor/scalable/apps/zora.svg";
+    let base = std::env::var("XDG_DATA_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .filter(|h| !h.is_empty())
+                .map(|h| PathBuf::from(h).join(".local/share"))
+        });
+    if base.is_some_and(|dir| dir.join(icon_rel).is_file()) {
+        "zora"
+    } else {
+        "audio-input-microphone"
     }
 }
 
@@ -283,7 +428,7 @@ impl Notifier {
                 &(
                     "Zora",
                     replaces,
-                    "audio-input-microphone",
+                    notification_icon(),
                     title,
                     escape(body),
                     actions,
@@ -752,6 +897,12 @@ pub async fn run(config: Value, out: Arc<Out>, mut core_rx: UnboundedReceiver<Co
         });
     }
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
+    let mut status_writer = StatusWriter::new(opts.status_file.clone());
+    let mut stopped = false;
+    {
+        let (view, paused) = snapshot(&model);
+        status_writer.write(Some((&view, paused)));
+    }
 
     loop {
         if opts.tray
@@ -776,10 +927,12 @@ pub async fn run(config: Value, out: Arc<Out>, mut core_rx: UnboundedReceiver<Co
             Some(a) = action_rx.recv() => Ev::Action(a),
             Some(d) = done_rx.recv() => d,
             _ = ticker.tick() => {
-                if model.lock().unwrap().tick(Instant::now())
-                    && let Some(t) = &tray
-                {
-                    t.update(|_| {}).await;
+                if !stopped && model.lock().unwrap().tick(Instant::now()) {
+                    let (view, paused) = snapshot(&model);
+                    status_writer.write(Some((&view, paused)));
+                    if let Some(t) = &tray {
+                        t.update(|_| {}).await;
+                    }
                 }
                 continue;
             }
@@ -791,6 +944,7 @@ pub async fn run(config: Value, out: Arc<Out>, mut core_rx: UnboundedReceiver<Co
                 until,
                 epoch,
             }) => {
+                stopped = false;
                 model
                     .lock()
                     .unwrap()
@@ -821,10 +975,13 @@ pub async fn run(config: Value, out: Arc<Out>, mut core_rx: UnboundedReceiver<Co
                 out.send(clock_reply(id));
             }
             Ev::Core(CoreMsg::Stop) => {
+                stopped = true;
+                status_writer.write(None);
                 if let Some(t) = tray.take() {
                     t.shutdown().await;
                 }
                 out.send(json!({"t": "stopped"}));
+                continue;
             }
             Ev::Core(_) => {}
             Ev::Action(Action::Pause(req)) => {
@@ -869,10 +1026,15 @@ pub async fn run(config: Value, out: Arc<Out>, mut core_rx: UnboundedReceiver<Co
                     .await;
             }
         }
-        if let Some(t) = &tray {
-            t.update(|_| {}).await;
+        if !stopped {
+            let (view, paused) = snapshot(&model);
+            status_writer.write(Some((&view, paused)));
+            if let Some(t) = &tray {
+                t.update(|_| {}).await;
+            }
         }
     }
+    status_writer.write(None);
     if let Some(t) = tray.take() {
         t.shutdown().await;
     }
@@ -965,7 +1127,43 @@ mod tests {
         let o = Options::from_config(&json!({"zorad": "/x/zorad"}));
         assert!(o.tray && o.notifications);
         assert_eq!(o.zorad, "/x/zorad");
-        let o = Options::from_config(&json!({"tray": false}));
+        assert!(o.status_file.is_some());
+        let o = Options::from_config(&json!({"tray": false, "statusFile": ""}));
         assert!(!o.tray);
+        assert!(o.status_file.is_none());
+    }
+
+    #[test]
+    fn status_writer_writes_private_running_paused_and_stopped_snapshots() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("zora-status-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("status.json");
+        let mut writer = StatusWriter::new(Some(path.clone()));
+        let mut model = TrayModel::new();
+
+        model.set_core_listening(false, None, Some(1), Some(false));
+        let paused = matches!(model.toggle_request(), Some(Request::Resume));
+        writer.write(Some((&model.view(), paused)));
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(v["running"], true);
+        assert_eq!(v["paused"], true);
+        assert_eq!(v["icon"], "degraded");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        model.set_core_listening(true, None, Some(2), None);
+        let paused = matches!(model.toggle_request(), Some(Request::Resume));
+        writer.write(Some((&model.view(), paused)));
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(v["paused"], false);
+        assert_eq!(v["icon"], "idle");
+
+        writer.write(None);
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(v["running"], false);
+        assert_eq!(v["paused"], false);
+        assert_eq!(v["icon"], "stopped");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round">
+  <!-- Rising sun arc -->
+  <path d="M5.2 12.5 A6.8 6.8 0 0 1 18.8 12.5" stroke-width="2"/>
+  <!-- Horizon line -->
+  <line x1="2.2" y1="12.5" x2="21.8" y2="12.5" stroke-width="2"/>
+  <!-- Five soundwave reflection bars -->
+  <g stroke-width="1.8">
+    <line x1="5.2" y1="15.8" x2="5.2" y2="17.8"/>
+    <line x1="8.6" y1="15.8" x2="8.6" y2="19.6"/>
+    <line x1="12.0" y1="15.8" x2="12.0" y2="21.4"/>
+    <line x1="15.4" y1="15.8" x2="15.4" y2="19.6"/>
+    <line x1="18.8" y1="15.8" x2="18.8" y2="17.8"/>
+  </g>
+</svg>

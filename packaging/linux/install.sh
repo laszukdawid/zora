@@ -30,6 +30,11 @@ for bin in zorad zora-listen zora-dictation zora-desktop zora-platform; do
 done
 ok "Installed zorad, zora-listen, zora-dictation, zora-desktop, zora-platform"
 
+step "Installing desktop icon"
+install -Dm644 docs/assets/zora-icon.svg "$HOME/.local/share/icons/hicolor/scalable/apps/zora.svg"
+gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
+ok "Installed ~/.local/share/icons/hicolor/scalable/apps/zora.svg"
+
 step "Installing systemd user unit"
 install -Dm644 packaging/linux/zora.service "$HOME/.config/systemd/user/zora.service"
 systemctl --user daemon-reload

@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "laszukdawid.zora",
+  "name": "Zora",
+  "version": "1.0.0",
+  "author": "laszukdawid",
+  "description": "Animated Sonic Dawn status indicator and quick controls for Zora voice commands",
+  "kinds": ["bar-widget"],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Zora",
+    "description": "Animated Sonic Dawn status indicator and quick controls for Zora",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
