@@ -22,6 +22,11 @@ BarWidget {
   property string statusTooltip: ""
   property bool pauseEnabled: false
   property bool showPauseHour: false
+  property bool speakReplies: false
+  property bool speechAvailable: true
+  property bool speechKnown: false
+  property bool speakPending: false
+  property string activeStep: ""
   property var recentResponses: []
   property var recentTranscript: []
   property string activeTab: "responses"
@@ -85,6 +90,15 @@ BarWidget {
       root.statusTooltip = String(data.tooltip || "").slice(0, 240)
       root.pauseEnabled = data.pauseEnabled === true
       root.showPauseHour = data.showPauseHour === true
+      if (typeof data.speakReplies === "boolean") {
+        root.speakReplies = data.speakReplies
+        root.speechKnown = true
+        root.speakPending = false
+      } else {
+        root.speechKnown = false
+      }
+      root.speechAvailable = data.speechAvailable !== false
+      root.activeStep = typeof data.activeStep === "string" ? data.activeStep.slice(0, 120) : ""
       root.lastError = ""
       retryTimer.stop()
     } catch (e) {
@@ -164,6 +178,15 @@ BarWidget {
     runZorad(["pause", "1h"])
   }
 
+  function toggleSpeak() {
+    if (!root.zoraRunning || !root.speechAvailable || root.speakPending || speakProc.running) return
+    root.lastError = ""
+    root.speakPending = true
+    var next = !root.speakReplies
+    speakProc.command = zoradCmd(["settings", "set", JSON.stringify({ speakReplies: next })])
+    speakProc.running = true
+  }
+
   function restartService() {
     if (restartProc.running) return
     root.lastError = ""
@@ -204,6 +227,8 @@ BarWidget {
       root.zoraState = "stopped"
       root.pauseEnabled = false
       root.showPauseHour = false
+      root.speechKnown = false
+      root.activeStep = ""
       root.stateLine = ""
       root.statusTooltip = ""
       if (!retryTimer.running) retryTimer.start()
@@ -215,6 +240,30 @@ BarWidget {
     running: false
     onExited: function(code) {
       if (code !== 0) root.lastError = strings.t("error.command").arg(code)
+    }
+  }
+
+  Process {
+    id: speakProc
+    running: false
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        try {
+          var data = JSON.parse(text)
+          if (data && Array.isArray(data.problems) && data.problems.length > 0) {
+            root.speakPending = false
+            root.lastError = "Saved, but not applied: " + data.problems.join("; ")
+          }
+        } catch (e) {
+        }
+      }
+    }
+    onExited: function(code) {
+      if (code !== 0) {
+        root.speakPending = false
+        root.lastError = strings.t("error.command").arg(code)
+      }
     }
   }
 
@@ -326,7 +375,10 @@ BarWidget {
           Text {
             width: parent.width
             textFormat: Text.PlainText
-            text: root.stateLine !== "" ? root.stateLine : root.localizedStatus
+            text: {
+              var base = root.stateLine !== "" ? root.stateLine : root.localizedStatus
+              return root.activeStep !== "" ? base + " · " + root.activeStep : base
+            }
             color: Commons.Color.muted
             font.family: Style.font.family
             font.pixelSize: Style.font.caption
@@ -382,11 +434,21 @@ BarWidget {
       }
 
       Rectangle {
-        visible: pauseHourRow.visible
+        visible: pauseHourRow.visible || speakRow.visible
         width: parent.width
         height: 1
         color: Commons.Color.popups.border
         opacity: 0.6
+      }
+
+      PopupMenuRow {
+        id: speakRow
+        visible: root.zoraRunning && root.speechKnown
+        enabled: root.speechAvailable && !root.speakPending
+        text: !root.speechAvailable
+          ? strings.t("voice.unavailable")
+          : (root.speakReplies ? strings.t("voice.on") : strings.t("voice.off"))
+        onTriggered: root.toggleSpeak()
       }
 
       PopupMenuRow {
