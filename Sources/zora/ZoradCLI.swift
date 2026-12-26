@@ -147,9 +147,14 @@ private final class PipeDrain: @unchecked Sendable {
         var count: Int32 = 0
         guard ioctl(fd, Self.fionread, &count) == 0, count > 0 else { return false }
         var chunk = [UInt8](repeating: 0, count: Int(count))
-        let got = read(fd, &chunk, chunk.count)
-        guard got > 0 else { return false }
+        var got = 0
+        while got < chunk.count {
+            let n = chunk.withUnsafeMutableBytes { read(fd, $0.baseAddress! + got, $0.count - got) }
+            if n < 0 && errno == EINTR { continue }
+            guard n > 0 else { break }
+            got += n
+        }
         data.append(contentsOf: chunk[..<got])
-        return true
+        return got > 0
     }
 }
