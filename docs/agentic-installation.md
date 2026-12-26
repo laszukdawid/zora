@@ -81,11 +81,11 @@ prints are problems to fix in the steps below.
 
 ## 6. Choose the coding agent
 
-Claude Code is the default. For another agent:
+Pi is the default. For another agent:
 
 ```bash
+"$Z/zorad" settings set '{"harness": "claude"}'
 "$Z/zorad" settings set '{"harness": "codex"}'
-"$Z/zorad" settings set '{"harness": "pi"}'
 "$Z/zorad" settings set '{"harness": "agy"}'
 "$Z/zorad" settings set '{"harness": "custom", "customCommand": "opencode run {prompt}"}'
 ```

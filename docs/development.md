@@ -470,7 +470,7 @@ dictation:
   padSeconds: 1
   monitor: plugin
 voice: {commands: anyone, threshold: 0.5, blockWhilePlaying: true}
-defaultHarness: claude
+defaultHarness: pi
 speakReplies: true
 harnesses:
   claude: {type: claude, workspace: ~/projects/some-repo, permissionMode: acceptEdits}

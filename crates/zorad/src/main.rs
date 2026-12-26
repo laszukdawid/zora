@@ -112,7 +112,7 @@ fn load_config(path: Option<PathBuf>, create: bool) -> Result<Config, String> {
         }
         if Config::create_default(&path)? {
             eprintln!(
-                "wrote default config to {}; set harnesses.claude.workspace before running without --dry-run",
+                "wrote default config to {}; set harnesses.pi.workspace before running without --dry-run",
                 path.display()
             );
         }

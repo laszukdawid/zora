@@ -468,8 +468,14 @@ impl Default for Config {
             capture: Capture::default(),
             dictation: Dictation::default(),
             voice: Voice::default(),
-            default_harness: "claude".into(),
-            harnesses: BTreeMap::from([("claude".to_string(), Harness::default())]),
+            default_harness: "pi".into(),
+            harnesses: BTreeMap::from([(
+                "pi".to_string(),
+                Harness {
+                    kind: "pi".into(),
+                    ..Harness::default()
+                },
+            )]),
             speak_replies: false,
             jobs: Jobs::default(),
             notifications,
