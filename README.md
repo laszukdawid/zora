@@ -161,11 +161,16 @@ play too: a tick when Zora hears its name, a pop when the task starts, a chime w
 | A task fails with "not found on PATH" | Zora looks where a new terminal looks. Check that `command -v <agent>` finds it in a new terminal; if it only works elsewhere, add its folder to `path` ([install guide](docs/agentic-installation.md#7-edit-the-config-file-where-needed)). |
 | Your name is often misheard | Add a second, more distinct name in **Settings…**. Zora already accepts common mishearings ("Zara", "Sora" for "Zora"). |
 
-## Other platforms
+## Omarchy & Linux
 
-Zora is built and supported for macOS. Linux and Windows ports exist (speech, dictation and tray plugins for each),
-including a native Omarchy bar widget with the animated Sonic Dawn indicator (`packaging/linux/omarchy-plugin/laszukdawid.zora`).
-Try them if you're curious; reports and fixes are welcome. See [docs/development.md](docs/development.md#linux).
+Zora runs on Linux (Arch / Omarchy, Ubuntu 24.04+, Fedora) with PipeWire:
+
+- **Install:** Run `task install` (or `packaging/linux/install.sh`), then `systemctl --user enable --now zora`.
+- **Speech-to-text:** Uses local `sherpa-onnx` Zipformer by default, or any OpenAI-compatible `/v1/audio/transcriptions` server (such as Voxtype's local API).
+- **Spoken replies:** Run `zora-speak setup` to download the local Kokoro int8 neural voice, then set `"speakReplies": true` in `~/.config/zora/config.json`.
+- **Native Omarchy bar widget:** Copy or symlink `packaging/linux/omarchy-plugin/laszukdawid.zora` into `~/.config/omarchy/plugins/laszukdawid.zora` and run `omarchy bar put laszukdawid.zora --section right`. It renders the animated **Sonic Dawn** indicator (sun sets below the horizon when paused, rises when active, and ripples/sweeps during capture and agent runs) with a click popup featuring a green/yellow **On/Paused** toggle, **Pause for 1 Hour**, and live **Executions** and **Transcript** tabs.
+
+Windows plugins also exist (experimental). See [docs/development.md](docs/development.md#linux) for full setup and configuration details.
 
 ## For developers
 

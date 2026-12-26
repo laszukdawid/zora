@@ -25,10 +25,10 @@ step "Building Zora"
 cargo build --release -p zorad -p zora-listen -p zora-linux
 
 step "Installing binaries to ~/.local/bin"
-for bin in zorad zora-listen zora-dictation zora-desktop zora-platform; do
+for bin in zorad zora-listen zora-speak zora-dictation zora-desktop zora-platform; do
     install -Dm755 "target/release/$bin" "$HOME/.local/bin/$bin"
 done
-ok "Installed zorad, zora-listen, zora-dictation, zora-desktop, zora-platform"
+ok "Installed zorad, zora-listen, zora-speak, zora-dictation, zora-desktop, zora-platform"
 
 step "Installing desktop icon"
 install -Dm644 docs/assets/zora-icon.svg "$HOME/.local/share/icons/hicolor/scalable/apps/zora.svg"

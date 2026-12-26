@@ -22,7 +22,9 @@ BarWidget {
   property string statusTooltip: ""
   property bool pauseEnabled: false
   property bool showPauseHour: false
-  property var recentHistory: []
+  property var recentResponses: []
+  property var recentTranscript: []
+  property string activeTab: "responses"
   property string lastError: ""
   property bool popupOpen: false
 
@@ -40,6 +42,10 @@ BarWidget {
     popupOpen = false
   }
 
+  onPopupOpenChanged: {
+    if (popupOpen) refreshHistory()
+  }
+
   // Neutralize markup before passing dynamic text to Omarchy-owned sinks (e.g. tooltip).
   function plainText(value) {
     return String(value || "")
@@ -47,6 +53,19 @@ BarWidget {
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
       .slice(0, 240)
+  }
+
+  function formatTime(unixSeconds) {
+    var s = Number(unixSeconds)
+    if (!isFinite(s) || s <= 0) return ""
+    var d = new Date(s * 1000)
+    return d.toLocaleTimeString(Qt.locale(Commons.I18n.formatLocale), "HH:mm")
+  }
+
+  function zoradCmd(args) {
+    var cmd = [root.zoradBin]
+    if (root.zoradConfig !== "") cmd.push("--config", root.zoradConfig)
+    return cmd.concat(args)
   }
 
   function applyStatus(raw) {
@@ -68,28 +87,70 @@ BarWidget {
       root.showPauseHour = data.showPauseHour === true
       root.lastError = ""
       retryTimer.stop()
-      if (Array.isArray(data.history)) {
-        var items = []
-        var limit = Math.min(data.history.length, 5)
-        for (var i = 0; i < limit; i++) {
-          var line = String(data.history[i] || "").trim().slice(0, 140)
-          if (line.length > 0) items.push(line)
-        }
-        root.recentHistory = items
-      } else {
-        root.recentHistory = []
-      }
     } catch (e) {
       // Ignore partial writes; FileView re-fires once the atomic rename lands.
+    }
+  }
+
+  function applyCommands(raw) {
+    if (!raw || raw.length > 524288) return
+    try {
+      var data = JSON.parse(raw)
+      var list = Array.isArray(data && data.commands) ? data.commands : []
+      var out = []
+      var start = Math.max(0, list.length - 10)
+      for (var i = list.length - 1; i >= start; i--) {
+        var c = list[i]
+        if (!c || typeof c !== "object") continue
+        out.push({
+          time: formatTime(c.finished_at || c.captured_at),
+          harness: String(c.harness || "").slice(0, 24),
+          prompt: String(c.text || "").trim().slice(0, 120),
+          status: String(c.status || "").slice(0, 24),
+          summary: String(c.summary || c.error || "").trim().slice(0, 320)
+        })
+      }
+      root.recentResponses = out
+    } catch (e) {
+    }
+  }
+
+  function applyTranscript(raw) {
+    if (!raw || raw.length > 262144) return
+    try {
+      var data = JSON.parse(raw)
+      var segs = Array.isArray(data && data.segments) ? data.segments : []
+      var out = []
+      for (var i = segs.length - 1; i >= 0 && out.length < 15; i--) {
+        var s = segs[i]
+        if (!s || typeof s !== "object") continue
+        var text = String(s.text || "").trim().slice(0, 200)
+        if (text.length === 0) continue
+        out.push({
+          time: formatTime(s.start),
+          text: text
+        })
+      }
+      root.recentTranscript = out
+    } catch (e) {
+    }
+  }
+
+  function refreshHistory() {
+    if (!commandsProc.running) {
+      commandsProc.command = zoradCmd(["commands", "--since", "24h", "--json"])
+      commandsProc.running = true
+    }
+    if (!transcriptProc.running) {
+      transcriptProc.command = zoradCmd(["transcript", "--since", "1h", "--last", "15", "--json"])
+      transcriptProc.running = true
     }
   }
 
   function runZorad(args) {
     if (cmdProc.running) return
     root.lastError = ""
-    var cmd = [root.zoradBin]
-    if (root.zoradConfig !== "") cmd.push("--config", root.zoradConfig)
-    cmdProc.command = cmd.concat(args)
+    cmdProc.command = zoradCmd(args)
     cmdProc.running = true
   }
 
@@ -112,6 +173,15 @@ BarWidget {
   Commons.Translations {
     id: strings
     directory: Qt.resolvedUrl("i18n")
+  }
+
+  // Live refresh only while the popup is open (zero polling when closed).
+  Timer {
+    id: liveHistoryTimer
+    interval: 2000
+    repeat: true
+    running: root.popupOpen
+    onTriggered: root.refreshHistory()
   }
 
   // Bounded retry if the status file or its parent directory didn't exist at startup.
@@ -157,6 +227,24 @@ BarWidget {
     }
   }
 
+  Process {
+    id: commandsProc
+    running: false
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.applyCommands(text)
+    }
+  }
+
+  Process {
+    id: transcriptProc
+    running: false
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.applyTranscript(text)
+    }
+  }
+
   readonly property string localizedStatus: {
     var key = "status." + root.activeState
     var translated = strings.t(key)
@@ -197,7 +285,7 @@ BarWidget {
     bar: root.bar
     owner: root
     open: root.popupOpen
-    contentWidth: popup.fittedContentWidth(Style.space(280))
+    contentWidth: popup.fittedContentWidth(Style.space(340))
     contentHeight: popup.fittedContentHeight(column.implicitHeight)
 
     Column {
@@ -221,7 +309,7 @@ BarWidget {
         }
 
         Column {
-          width: parent.width - Style.space(32)
+          width: parent.width - Style.space(32) - (statusToggle.visible ? statusToggle.width + Style.space(10) : 0)
           spacing: Style.space(2)
 
           Text {
@@ -245,9 +333,56 @@ BarWidget {
             wrapMode: Text.WordWrap
           }
         }
+
+        // Green (On) / Yellow (Paused) enable-disable pill in the header
+        Rectangle {
+          id: statusToggle
+          visible: root.zoraRunning && root.pauseEnabled
+          anchors.verticalCenter: parent.verticalCenter
+          readonly property color pillColor: root.isPaused ? "#e5c07b" : "#38d9a9"
+          width: toggleRow.implicitWidth + Style.space(16)
+          height: Style.space(24)
+          radius: height / 2
+          color: toggleMouse.containsMouse ? Qt.rgba(pillColor.r, pillColor.g, pillColor.b, 0.28)
+            : Qt.rgba(pillColor.r, pillColor.g, pillColor.b, 0.16)
+          border.width: 1
+          border.color: pillColor
+
+          Row {
+            id: toggleRow
+            anchors.centerIn: parent
+            spacing: Style.space(6)
+
+            Rectangle {
+              width: Style.space(7)
+              height: Style.space(7)
+              radius: width / 2
+              anchors.verticalCenter: parent.verticalCenter
+              color: statusToggle.pillColor
+            }
+
+            Text {
+              textFormat: Text.PlainText
+              text: root.isPaused ? strings.t("toggle.paused") : strings.t("toggle.on")
+              color: statusToggle.pillColor
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              font.bold: true
+            }
+          }
+
+          MouseArea {
+            id: toggleMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: root.togglePause()
+          }
+        }
       }
 
       Rectangle {
+        visible: pauseHourRow.visible
         width: parent.width
         height: 1
         color: Commons.Color.popups.border
@@ -255,15 +390,7 @@ BarWidget {
       }
 
       PopupMenuRow {
-        visible: root.zoraRunning && root.pauseEnabled
-        text: root.isPaused ? strings.t("action.resume") : strings.t("action.pause")
-        onTriggered: {
-          root.popupOpen = false
-          root.togglePause()
-        }
-      }
-
-      PopupMenuRow {
+        id: pauseHourRow
         visible: root.zoraRunning && root.pauseEnabled && root.showPauseHour && !root.isPaused
         text: strings.t("action.pauseHour")
         onTriggered: {
@@ -273,37 +400,157 @@ BarWidget {
       }
 
       Rectangle {
-        visible: root.recentHistory.length > 0
         width: parent.width
         height: 1
         color: Commons.Color.popups.border
         opacity: 0.6
       }
 
-      Text {
-        visible: root.recentHistory.length > 0
+      // Tab bar: Responses / Transcript
+      Row {
         width: parent.width
-        textFormat: Text.PlainText
-        text: strings.t("section.recent")
-        color: Commons.Color.muted
-        font.family: Style.font.family
-        font.pixelSize: Style.font.caption
-        font.bold: true
+        spacing: Style.space(6)
+
+        Repeater {
+          model: [
+            { id: "responses", label: strings.t("tab.responses") },
+            { id: "transcript", label: strings.t("tab.transcript") }
+          ]
+          delegate: Rectangle {
+            required property var modelData
+            readonly property bool selected: root.activeTab === modelData.id
+            width: (column.width - Style.space(6)) / 2
+            height: Style.space(26)
+            radius: Style.cornerRadius
+            color: selected ? Style.hoverFill : "transparent"
+            border.width: selected ? 1 : 0
+            border.color: Commons.Color.popups.border
+
+            Text {
+              anchors.centerIn: parent
+              textFormat: Text.PlainText
+              text: modelData.label
+              color: selected ? Commons.Color.popups.text : Commons.Color.muted
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              font.bold: selected
+            }
+
+            MouseArea {
+              anchors.fill: parent
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.activeTab = modelData.id
+            }
+          }
+        }
       }
 
-      Repeater {
-        model: root.recentHistory
-        delegate: Text {
-          required property string modelData
-          width: column.width
-          textFormat: Text.PlainText
-          text: modelData
-          color: Commons.Color.popups.text
-          font.family: Style.font.family
-          font.pixelSize: Style.font.caption
-          elide: Text.ElideRight
-          maximumLineCount: 2
-          wrapMode: Text.WordWrap
+      Flickable {
+        id: historyFlick
+        width: parent.width
+        height: Math.min(Style.space(220), Math.max(Style.space(36), historyContent.implicitHeight))
+        contentWidth: width
+        contentHeight: historyContent.implicitHeight
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+
+        Column {
+          id: historyContent
+          width: historyFlick.width
+          spacing: Style.space(8)
+
+          // Responses view
+          Text {
+            visible: root.activeTab === "responses" && root.recentResponses.length === 0
+            width: parent.width
+            textFormat: Text.PlainText
+            text: strings.t("empty.responses")
+            color: Commons.Color.muted
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+          }
+
+          Repeater {
+            model: root.activeTab === "responses" ? root.recentResponses : []
+            delegate: Column {
+              required property var modelData
+              width: historyContent.width
+              spacing: Style.space(2)
+
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: {
+                  var parts = []
+                  if (modelData.time !== "") parts.push(modelData.time)
+                  if (modelData.harness !== "") parts.push(modelData.harness)
+                  var statusLabel = modelData.status === "succeeded" ? strings.t("exec.done")
+                    : (modelData.status === "running" ? strings.t("exec.running")
+                    : (modelData.status === "queued" ? strings.t("exec.queued")
+                    : (modelData.status === "failed" ? strings.t("exec.failed") : modelData.status)))
+                  if (statusLabel !== "") parts.push(statusLabel)
+                  return parts.join(" · ")
+                }
+                color: modelData.status === "failed" ? Commons.Color.urgent
+                  : ((modelData.status === "running" || modelData.status === "queued") ? Commons.Color.accent : Commons.Color.muted)
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+              }
+
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: modelData.prompt
+                color: Commons.Color.popups.text
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                font.bold: true
+                wrapMode: Text.WordWrap
+                maximumLineCount: 2
+                elide: Text.ElideRight
+              }
+
+              Text {
+                visible: modelData.summary !== ""
+                width: parent.width
+                textFormat: Text.PlainText
+                text: modelData.summary
+                color: Commons.Color.muted
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                wrapMode: Text.WordWrap
+                maximumLineCount: 4
+                elide: Text.ElideRight
+              }
+            }
+          }
+
+          // Transcript view
+          Text {
+            visible: root.activeTab === "transcript" && root.recentTranscript.length === 0
+            width: parent.width
+            textFormat: Text.PlainText
+            text: strings.t("empty.transcript")
+            color: Commons.Color.muted
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+          }
+
+          Repeater {
+            model: root.activeTab === "transcript" ? root.recentTranscript : []
+            delegate: Text {
+              required property var modelData
+              width: historyContent.width
+              textFormat: Text.PlainText
+              text: (modelData.time !== "" ? modelData.time + "  " : "") + modelData.text
+              color: Commons.Color.popups.text
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
+              maximumLineCount: 3
+              elide: Text.ElideRight
+            }
+          }
         }
       }
 

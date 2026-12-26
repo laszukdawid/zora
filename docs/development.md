@@ -176,7 +176,7 @@ GNOME and KDE Plasma let programs capture the screen only through the desktop po
   `sudo apt install gstreamer1.0-tools gstreamer1.0-plugins-good gstreamer1.0-pipewire`. On Fedora:
   `sudo dnf install gstreamer1 gstreamer1-plugins-good pipewire-gstreamer`.
 - **Windows on screen** aren't in the [context](#context): the portal has no list of them.
-- **Spoken replies** aren't available on Linux yet.
+- **Spoken replies** work via `zora-speak setup` (local Kokoro int8 neural TTS via `sherpa-onnx`, played through PipeWire) with `"speakReplies": true`.
 
 ### Omarchy
 
@@ -192,10 +192,12 @@ Checked against Omarchy 4.6's scripts, not yet run on it.
   `packaging/linux/omarchy-plugin/laszukdawid.zora/`. Copy (or symlink) it to
   `~/.config/omarchy/plugins/laszukdawid.zora` and run `omarchy bar put laszukdawid.zora --section right`.
   It watches `zora-desktop`'s `status.json` live: the sun sets below the horizon when paused, rises when listening,
-  and ripples/sweeps the wave bars while capturing or running a command (left-click opens the status/history popup;
-  right-click toggles Pause/Resume). Set `"tray": false` under `plugins.desktop.config` to hide the duplicate
+  and ripples/sweeps the wave bars while capturing or running a command. Left-click opens a popup with a green/yellow
+  **On/Paused** toggle, **Pause for 1 Hour**, live **Executions** and **Transcript** tabs, and **Restart Zora**;
+  right-click toggles Pause/Resume. Set `"tray": false` under `plugins.desktop.config` to hide the duplicate
   system tray icon while keeping desktop notifications.
-- **Spoken replies** aren't available on Linux yet, so neither is the talk agent ("…, answer me").
+- **Spoken replies.** Run `zora-speak setup` to download the local Kokoro int8 voice model (`~/.local/share/zora/models/kokoro-int8-en-v0_19`)
+  and set `"speakReplies": true` in `~/.config/zora/config.json`. `zora-platform info` advertises `"say"` automatically once the model is installed.
 
 ### Config
 
