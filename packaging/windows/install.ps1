@@ -49,9 +49,9 @@ if (Test-Path -LiteralPath $config) {
     $c = [ordered]@{
         wakeNames      = @("zora", "nova")
         dictation      = [ordered]@{ windowsApps = @(); monitor = "plugin" }
-        defaultHarness = "claude"
+        defaultHarness = "pi"
         harnesses      = [ordered]@{
-            claude = [ordered]@{ type = "claude"; workspace = ""; permissionMode = "acceptEdits" }
+            pi = [ordered]@{ type = "pi"; workspace = "" }
         }
         plugins        = [ordered]@{
             listen    = @{ command = @(Join-Path $dest "zora-listen.exe") }

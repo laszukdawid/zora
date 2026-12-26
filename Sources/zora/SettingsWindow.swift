@@ -60,7 +60,7 @@ final class SettingsModel {
     var names: [String] = []
     var newName = ""
     var workspace = ""
-    var harness = "claude" {
+    var harness = "pi" {
         didSet {
             guard harness != oldValue else { return }
             // Each agent keeps its own unsaved folder choice while the picker moves between them.

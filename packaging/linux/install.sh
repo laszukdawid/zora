@@ -61,7 +61,7 @@ if [ -e "$config" ] || [ -L "$config" ]; then
         "${DIM}" "${RESET}${BOLD}" "${RESET}" "${DIM}" "${RESET}"
 elif ln -T -- "$tmp" "$config"; then
     ok "Wrote ${BOLD}${config}${RESET}"
-    printf '  1. Set %sharnesses.claude.workspace%s in %s\n' "${BOLD}" "${RESET}" "$config"
+    printf '  1. Set %sharnesses.pi.workspace%s in %s\n' "${BOLD}" "${RESET}" "$config"
     printf '  2. Name your dictation tool in %sdictation.linuxApps%s (or set %sdictation.monitor%s to %s"none"%s):\n' \
         "${BOLD}" "${RESET}" "${BOLD}" "${RESET}" "${BOLD}" "${RESET}"
     cmd "zora-dictation watch"

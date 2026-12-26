@@ -52,6 +52,7 @@ fn config_rejects_permission_bypass_everywhere() {
         dry_run: true,
         ..Config::default()
     };
+    c.harnesses.insert("claude".into(), Harness::default());
     c.harnesses.get_mut("claude").unwrap().extra_args =
         vec!["--dangerously-skip-permissions".into()];
     assert_eq!(c.validate().len(), 1);
@@ -310,12 +311,19 @@ fn config_rejects_harness_env_that_would_inject_variables() {
             ..Config::default()
         };
         c.harnesses
-            .get_mut("claude")
+            .get_mut("pi")
             .unwrap()
             .env
             .insert(k.into(), v.into());
         assert_eq!(c.validate().len(), 1, "{k:?}={v:?}");
     }
+}
+
+#[test]
+fn pi_is_the_default_agent() {
+    let c = Config::default();
+    assert_eq!(c.default_harness, "pi");
+    assert_eq!(c.harnesses["pi"].program(), "pi");
 }
 
 #[test]
@@ -1570,13 +1578,7 @@ fn enabled_capabilities_reach_the_harness() {
 
 fn routed_config() -> Config {
     let mut c = Config::default();
-    c.harnesses.insert(
-        "pi".into(),
-        Harness {
-            kind: "pi".into(),
-            ..Harness::default()
-        },
-    );
+    c.harnesses.insert("claude".into(), Harness::default());
     c.harnesses.insert(
         "desk".into(),
         Harness {

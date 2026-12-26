@@ -1,9 +1,9 @@
 {
   "wakeNames": ["zora", "nova"],
   "dictation": { "linuxApps": [], "monitor": "plugin" },
-  "defaultHarness": "claude",
+  "defaultHarness": "pi",
   "harnesses": {
-    "claude": { "type": "claude", "workspace": "~/projects/some-repo", "permissionMode": "acceptEdits" }
+    "pi": { "type": "pi", "workspace": "~/projects/some-repo" }
   },
   "plugins": {
     "listen": { "command": ["~/.local/bin/zora-listen"] },
