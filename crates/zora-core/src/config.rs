@@ -525,7 +525,9 @@ pub fn validate_phrase_template(key: &str, phrase: &str) -> Result<(), String> {
                     name.push(ch);
                 }
                 if !closed || name.is_empty() {
-                    return Err(format!("events.{key}.phrase has an unclosed or empty '{{}}'"));
+                    return Err(format!(
+                        "events.{key}.phrase has an unclosed or empty '{{}}'"
+                    ));
                 }
                 if !allowed.contains(&name.as_str()) {
                     return Err(format!(

@@ -156,8 +156,7 @@ mod linux {
 
     /// Becomes zora-speak, so stopping this program stops speech immediately.
     pub fn say() -> Result<(), String> {
-        if std::env::var_os("ZORA_SKIP_IF_PLAYING").is_some_and(|v| v == "1")
-            && is_media_playing()
+        if std::env::var_os("ZORA_SKIP_IF_PLAYING").is_some_and(|v| v == "1") && is_media_playing()
         {
             std::process::exit(EXIT_SKIPPED_PLAYING);
         }

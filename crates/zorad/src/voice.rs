@@ -343,7 +343,10 @@ mod tests {
             },
             None,
         );
-        assert!(v.take(false, false, 0).is_none(), "progress waits for quiet");
+        assert!(
+            v.take(false, false, 0).is_none(),
+            "progress waits for quiet"
+        );
         v.say(
             "First light.".into(),
             Kind::Ack {
@@ -353,7 +356,10 @@ mod tests {
         );
         let u = v.take(false, false, 0).unwrap();
         assert_eq!(u.text, "First light.");
-        assert!(v.take(true, true, 0).is_none(), "never speaks while capturing");
+        assert!(
+            v.take(true, true, 0).is_none(),
+            "never speaks while capturing"
+        );
     }
 
     #[test]

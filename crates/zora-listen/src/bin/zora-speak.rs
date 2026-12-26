@@ -412,12 +412,12 @@ mod imp {
         // Only read/write the static cue WAV cache when explicitly opted in by the caller (`ZORA_TTS_CACHE=1`),
         // so private talk answers and dynamic job results are never written to disk.
         let use_cache = std::env::var_os("ZORA_TTS_CACHE").is_some_and(|v| v == "1");
-        let cache_path = if use_cache && wav_out.is_none() && text.chars().count() <= CACHE_MAX_CHARS
-        {
-            Some(cache_dir().join(format!("{}.wav", cache_key(&dir, sid, speed, text))))
-        } else {
-            None
-        };
+        let cache_path =
+            if use_cache && wav_out.is_none() && text.chars().count() <= CACHE_MAX_CHARS {
+                Some(cache_dir().join(format!("{}.wav", cache_key(&dir, sid, speed, text))))
+            } else {
+                None
+            };
         if let Some(ref p) = cache_path
             && let Ok(bytes) = std::fs::read(p)
             && let Some((samples, rate)) = decode_wav_pcm16(&bytes)

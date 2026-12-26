@@ -182,14 +182,15 @@ impl Front {
                 .values()
                 .any(|m| m.lane == Lane::Worker && m.started.is_some())
         {
-            self.active_step = self
-                .meta
-                .iter()
-                .find_map(|(id, m)| {
-                    (m.lane == Lane::Worker && m.started.is_some())
-                        .then(|| m.last_step_announced.as_ref().map(|s| (id.clone(), s.clone())))
-                        .flatten()
-                });
+            self.active_step = self.meta.iter().find_map(|(id, m)| {
+                (m.lane == Lane::Worker && m.started.is_some())
+                    .then(|| {
+                        m.last_step_announced
+                            .as_ref()
+                            .map(|s| (id.clone(), s.clone()))
+                    })
+                    .flatten()
+            });
         }
     }
 

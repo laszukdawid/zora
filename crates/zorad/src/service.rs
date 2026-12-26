@@ -705,7 +705,9 @@ pub async fn run(config: Config, opts: Options) -> i32 {
             .line();
             let mut all_sent = true;
             for p in plugins.values() {
-                if p.capabilities.iter().any(|c| c == "status") && p.tx.try_send(line.clone()).is_err() {
+                if p.capabilities.iter().any(|c| c == "status")
+                    && p.tx.try_send(line.clone()).is_err()
+                {
                     all_sent = false;
                 }
             }

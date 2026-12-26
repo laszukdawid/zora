@@ -335,7 +335,9 @@ impl ksni::Tray for ZoraTray {
                         },
                         checked: view.speak_replies.unwrap_or(false),
                         enabled: view.speech_available != Some(false)
-                            && !self.speak_pending.load(std::sync::atomic::Ordering::Acquire),
+                            && !self
+                                .speak_pending
+                                .load(std::sync::atomic::Ordering::Acquire),
                         activate: Box::new(move |t: &mut Self| {
                             if t.speak_pending
                                 .swap(true, std::sync::atomic::Ordering::AcqRel)
