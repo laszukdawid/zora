@@ -51,24 +51,19 @@ struct ZoradCLI: Sendable {
                 }
                 DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timer)
                 // Drain both pipes while it runs, so neither can fill up and block the child.
-                let group = DispatchGroup()
-                let errData = DataBox()
-                group.enter()
-                DispatchQueue.global().async {
-                    errData.value = err.fileHandleForReading.readDataToEndOfFile()
-                    group.leave()
-                }
-                let o = out.fileHandleForReading.readDataToEndOfFile()
-                group.wait()
+                let o = PipeDrain(out), e = PipeDrain(err)
                 process.waitUntilExit()
+                // The child's own output is already in the pipes. EOF never comes if another process inherited them.
+                let deadline = DispatchTime.now() + 1
+                let outData = o.finish(by: deadline), errData = e.finish(by: deadline)
                 timer.cancel()
                 let late = timedOut.withLock { $0 }
                 cont.resume(returning: Result(
                     code: process.terminationStatus,
-                    out: String(decoding: o, as: UTF8.self),
+                    out: String(decoding: outData, as: UTF8.self),
                     err: late
                         ? "zorad did not answer within \(Int(timeout)) s; the change may or may not have been saved"
-                        : String(decoding: errData.value, as: UTF8.self),
+                        : String(decoding: errData, as: UTF8.self),
                     timedOut: late))
             }
         }
@@ -115,7 +110,28 @@ struct SettingsError: Error, CustomStringConvertible {
     var description: String { message }
 }
 
-/// Written by one reader thread, read only after `DispatchGroup.wait()`.
-private final class DataBox: @unchecked Sendable {
-    var value = Data()
+/// Collects what a pipe delivers until EOF, or until the caller stops waiting for it.
+private final class PipeDrain: Sendable {
+    private let handle: FileHandle
+    private let data = OSAllocatedUnfairLock(initialState: Data())
+    private let eof = DispatchSemaphore(value: 0)
+
+    init(_ pipe: Pipe) {
+        handle = pipe.fileHandleForReading
+        handle.readabilityHandler = { [data, eof] h in
+            let chunk = h.availableData
+            if chunk.isEmpty {
+                h.readabilityHandler = nil
+                eof.signal()
+            } else {
+                data.withLock { $0.append(chunk) }
+            }
+        }
+    }
+
+    func finish(by deadline: DispatchTime) -> Data {
+        _ = eof.wait(timeout: deadline)
+        handle.readabilityHandler = nil
+        return data.withLock { $0 }
+    }
 }
