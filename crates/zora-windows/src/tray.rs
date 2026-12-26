@@ -208,7 +208,8 @@ impl App {
                 Some(CoreMsg::Notify(n)) => {
                     let show = self
                         .model
-                        .handle(&n.kind, &n.title, &n.body, Instant::now());
+                        .handle(&n.kind, &n.title, &n.body, Instant::now())
+                        && n.banner;
                     if show && self.opts.notifications {
                         self.balloon(
                             &n.title,

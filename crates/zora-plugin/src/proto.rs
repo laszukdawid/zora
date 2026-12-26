@@ -17,6 +17,8 @@ pub struct Notify {
     pub body: String,
     pub job: Option<String>,
     pub harness: Option<String>,
+    /// Whether this event is routed as a banner notification; defaults to true when omitted.
+    pub banner: bool,
 }
 
 /// A message from the core. Unknown or malformed ones become `Other` and are ignored, as the protocol asks.
@@ -96,6 +98,7 @@ pub fn parse(line: &str) -> CoreMsg {
                 body: s("body").unwrap_or_default(),
                 job: s("job"),
                 harness: s("harness"),
+                banner: v["banner"].as_bool().unwrap_or(true),
             }),
             None => CoreMsg::Other,
         },
@@ -320,9 +323,15 @@ mod tests {
             panic!()
         };
         assert_eq!(
-            (n.id, n.kind.as_str(), n.job.as_deref()),
-            (3, "jobStarted", Some("j1"))
+            (n.id, n.kind.as_str(), n.job.as_deref(), n.banner),
+            (3, "jobStarted", Some("j1"), true)
         );
+        let CoreMsg::Notify(silent) = parse(
+            r#"{"t":"notify","id":4,"kind":"captureStarted","title":"T","body":"B","banner":false}"#,
+        ) else {
+            panic!()
+        };
+        assert!(!silent.banner);
         assert_eq!(parse(r#"{"t":"clock","id":2}"#), CoreMsg::Clock { id: 2 });
         assert_eq!(parse(r#"{"t":"stop"}"#), CoreMsg::Stop);
     }

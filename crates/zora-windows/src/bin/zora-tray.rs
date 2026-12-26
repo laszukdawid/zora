@@ -8,7 +8,7 @@ fn main() {
     use zora_plugin::proto::{Out, handshake, parse, read_line};
 
     let out = Arc::new(Out::stdout());
-    let session = match handshake(&mut std::io::stdin().lock(), &out, &["notify"]) {
+    let session = match handshake(&mut std::io::stdin().lock(), &out, &["notify", "status"]) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("zora-tray: {e}");

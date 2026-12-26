@@ -185,7 +185,14 @@ fn main() {
                 out.send(json!({"t": "synced", "id": msg["id"], "at_ns": now_ns(), "healthy": true, "capturing": c}));
             }
             Some("notify") => {
-                eprintln!("notify kind={}", msg["kind"].as_str().unwrap_or(""));
+                if let Some(b) = msg["banner"].as_bool() {
+                    eprintln!(
+                        "notify kind={} banner={b}",
+                        msg["kind"].as_str().unwrap_or("")
+                    );
+                } else {
+                    eprintln!("notify kind={}", msg["kind"].as_str().unwrap_or(""));
+                }
                 out.send(json!({"t": "ack", "id": msg["id"], "ok": true}));
             }
             Some("start") | Some("listening") => {
