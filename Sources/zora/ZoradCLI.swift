@@ -54,8 +54,7 @@ struct ZoradCLI: Sendable {
                 let o = PipeDrain(out), e = PipeDrain(err)
                 process.waitUntilExit()
                 // The child's own output is already in the pipes. EOF never comes if another process inherited them.
-                let deadline = DispatchTime.now() + 1
-                let outData = o.finish(by: deadline), errData = e.finish(by: deadline)
+                let outData = o.finish(), errData = e.finish()
                 timer.cancel()
                 let late = timedOut.withLock { $0 }
                 cont.resume(returning: Result(
@@ -110,28 +109,47 @@ struct SettingsError: Error, CustomStringConvertible {
     var description: String { message }
 }
 
-/// Collects what a pipe delivers until EOF, or until the caller stops waiting for it.
-private final class PipeDrain: Sendable {
-    private let handle: FileHandle
-    private let data = OSAllocatedUnfairLock(initialState: Data())
-    private let eof = DispatchSemaphore(value: 0)
+/// Collects what a pipe delivers until EOF or `finish()`, then closes the read end. State is confined to `queue`.
+private final class PipeDrain: @unchecked Sendable {
+    /// `FIONREAD`, `_IOR('f', 127, int)`: a macro Swift does not import.
+    private static let fionread: UInt = 0x4004_667F
+    private let fd: Int32
+    private let queue = DispatchQueue(label: "zorad-pipe", qos: .userInitiated)
+    private let source: DispatchSourceRead
+    private var data = Data()
 
     init(_ pipe: Pipe) {
-        handle = pipe.fileHandleForReading
-        handle.readabilityHandler = { [data, eof] h in
-            let chunk = h.availableData
-            if chunk.isEmpty {
-                h.readabilityHandler = nil
-                eof.signal()
-            } else {
-                data.withLock { $0.append(chunk) }
+        let handle = pipe.fileHandleForReading
+        fd = handle.fileDescriptor
+        source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        source.setEventHandler { [weak self] in
+            guard let self else { return }
+            // Readable with nothing to read means EOF.
+            if !readAvailable() { source.cancel() }
+        }
+        source.setCancelHandler { try? handle.close() }
+        source.activate()
+    }
+
+    /// What has arrived so far, without waiting for EOF.
+    func finish() -> Data {
+        queue.sync {
+            if !source.isCancelled {
+                _ = readAvailable()
+                source.cancel()
             }
+            return data
         }
     }
 
-    func finish(by deadline: DispatchTime) -> Data {
-        _ = eof.wait(timeout: deadline)
-        handle.readabilityHandler = nil
-        return data.withLock { $0 }
+    /// Reads only the bytes already in the pipe, so it neither blocks nor follows a process that keeps writing.
+    private func readAvailable() -> Bool {
+        var count: Int32 = 0
+        guard ioctl(fd, Self.fionread, &count) == 0, count > 0 else { return false }
+        var chunk = [UInt8](repeating: 0, count: Int(count))
+        let got = read(fd, &chunk, chunk.count)
+        guard got > 0 else { return false }
+        data.append(contentsOf: chunk[..<got])
+        return true
     }
 }
