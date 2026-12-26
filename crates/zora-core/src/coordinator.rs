@@ -81,7 +81,7 @@ pub struct Coordinator {
 impl Coordinator {
     pub fn new(config: &Config, now: Ns) -> Coordinator {
         let pad = secs(config.dictation.pad_seconds);
-        let hold_back = secs(config.capture.hold_back_seconds);
+        let hold_back = secs(config.effective_hold_back_seconds());
         let horizon = (secs(config.capture.timeout_seconds) + hold_back + 2 * pad + 60 * SECOND)
             .max(600 * SECOND);
         Coordinator {

@@ -449,6 +449,8 @@ struct SettingsChange {
     custom_command: Option<String>,
     /// Owner voice settings; only the fields given change.
     voice: Option<VoiceChange>,
+    /// Global master switch for spoken replies and cues.
+    speak_replies: Option<bool>,
     /// The values the editor loaded for the fields it changes; the change is refused if the file differs.
     expect: Option<SettingsExpect>,
 }
@@ -469,6 +471,7 @@ struct SettingsExpect {
     wake_names: Option<Vec<String>>,
     phrases: Option<PhrasesChange>,
     workspace: Option<String>,
+    speak_replies: Option<bool>,
 }
 
 /// Exit code of `settings set` when the file changed since the caller loaded it.
@@ -536,6 +539,12 @@ fn conflicts(expect: &SettingsExpect, current: &Config) -> Vec<&'static str> {
     {
         out.push("workspace");
     }
+    if expect
+        .speak_replies
+        .is_some_and(|s| s != current.speak_replies)
+    {
+        out.push("speakReplies");
+    }
     out
 }
 
@@ -575,6 +584,7 @@ fn settings_json(config: &Config, path: &std::path::Path, dry_run: bool) -> serd
         "locale": config.locale,
         "dictationBundleIDs": config.dictation.bundle_ids,
         "voice": config.voice,
+        "speakReplies": config.speak_replies,
         "problems": checked.validate(),
     })
 }
@@ -684,6 +694,9 @@ fn apply_settings(
         if let Some(b) = v.block_while_playing {
             doc["voice"]["blockWhilePlaying"] = json!(b);
         }
+    }
+    if let Some(s) = change.speak_replies {
+        doc["speakReplies"] = json!(s);
     }
     // The agent first, so a folder in the same change lands on the agent it was chosen for.
     let mut after = before.clone();

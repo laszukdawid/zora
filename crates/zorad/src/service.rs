@@ -52,6 +52,7 @@ struct Plugin {
 
 struct Notifier {
     routes: HashMap<String, HashSet<EventKind>>,
+    event_notify: HashMap<String, bool>,
     next_id: u64,
 }
 
@@ -63,7 +64,17 @@ impl Plugin {
 
 impl Notifier {
     fn new(config: &Config) -> Notifier {
-        let routes = config
+        let mut n = Notifier {
+            routes: HashMap::new(),
+            event_notify: HashMap::new(),
+            next_id: 0,
+        };
+        n.reload(config);
+        n
+    }
+
+    fn reload(&mut self, config: &Config) {
+        self.routes = config
             .notifications
             .iter()
             .map(|(id, kinds)| {
@@ -75,7 +86,24 @@ impl Notifier {
                 (id.clone(), set)
             })
             .collect();
-        Notifier { routes, next_id: 0 }
+        self.event_notify = zora_core::config::FEEDBACK_EVENTS
+            .iter()
+            .map(|&k| (k.to_string(), config.event_feedback(k).notify))
+            .collect();
+    }
+
+    fn event_notify_enabled(&self, event: &ZoraEvent) -> bool {
+        let key = match event {
+            ZoraEvent::CaptureStarted => "captureStarted",
+            ZoraEvent::CommandQueued { .. } => "commandQueued",
+            ZoraEvent::JobSucceeded { .. } => "jobSucceeded",
+            ZoraEvent::JobFailed { reason, .. } if reason == "cancelled" => "jobStopped",
+            ZoraEvent::JobFailed { .. } => "jobFailed",
+            ZoraEvent::CaptureDiscarded { .. } => "captureDiscarded",
+            ZoraEvent::Degraded { .. } => "degraded",
+            ZoraEvent::Started { .. } | ZoraEvent::JobStarted { .. } => return true,
+        };
+        self.event_notify.get(key).copied().unwrap_or(true)
     }
 
     fn notify(&mut self, event: &ZoraEvent, plugins: &mut HashMap<String, Plugin>) {
@@ -90,6 +118,7 @@ impl Notifier {
         // Bound the encoded frame well under the protocol's 64 KiB line limit (JSON escaping can double it).
         let title: String = title.chars().take(200).collect();
         let body: String = body.chars().take(1000).collect();
+        let allow_banner = self.event_notify_enabled(event);
         for (id, p) in plugins.iter_mut() {
             let routed = self
                 .routes
@@ -97,7 +126,7 @@ impl Notifier {
                 .is_some_and(|kinds| kinds.contains(&event.kind()));
             let has_notify = p.capabilities.iter().any(|c| c == "notify");
             let has_status = p.capabilities.iter().any(|c| c == "status");
-            let banner = if routed && has_notify {
+            let banner = if allow_banner && routed && has_notify {
                 None
             } else if has_status {
                 Some(false)
@@ -192,6 +221,16 @@ pub async fn run(config: Config, opts: Options) -> i32 {
     front.reload(&config, &jobs);
     let mut coordinator = Coordinator::new(&config, now_ns());
     let no_monitor = config.dictation.monitor == "none";
+    if no_monitor {
+        let now = now_ns();
+        let _ = coordinator.handle(
+            Input::Dictation(DictationSignal::Health {
+                healthy: true,
+                at: now,
+            }),
+            now,
+        );
+    }
 
     // Listening on/off (paused state survives restarts).
     let pause_path = crate::pause::path();
@@ -276,12 +315,6 @@ pub async fn run(config: Config, opts: Options) -> i32 {
             stop_rx.clone(),
         )));
     }
-    if no_monitor {
-        queue.force(Item::Core(Input::Dictation(DictationSignal::Health {
-            healthy: true,
-            at: now_ns(),
-        })));
-    }
 
     // Ticker and signals.
     {
@@ -307,6 +340,7 @@ pub async fn run(config: Config, opts: Options) -> i32 {
         &mut plugins,
     );
     let retention = config.retention_hours * 3600.0;
+    let mut applied_config = config.clone();
     let mut last_maintenance = Instant::now();
     // None: the first check always reloads, so a save between the startup read and here is never missed.
     let mut config_mtime = None;
@@ -426,6 +460,9 @@ pub async fn run(config: Config, opts: Options) -> i32 {
                 front.heard_now();
                 coordinator.handle(Input::Segment(s), now)
             }
+            // When `dictation.monitor` is `"none"`, ignore stray dictation signals from plugins so monitor mode
+            // has one authority.
+            Item::Core(Input::Dictation(_)) if no_monitor => vec![],
             Item::Core(input) => coordinator.handle(input, now),
             Item::Loss => coordinator.handle(Input::Gap, now),
             Item::PluginUp {
@@ -542,7 +579,8 @@ pub async fn run(config: Config, opts: Options) -> i32 {
                 &mut plugins,
             );
         }
-        // Live reload of phrases, wake names and capture limits (a stat once a second; nothing else reloads).
+        // Live reload of phrases, wake names, capture limits, speech/events and routes (field-scoped so toggling
+        // `speakReplies` never wipes an open follow-up window or synchronously re-probes `zora-platform info`).
         if last_config_check.elapsed() >= Duration::from_secs(1) {
             last_config_check = Instant::now();
             let m = modified(&opts.config_path);
@@ -553,11 +591,29 @@ pub async fn run(config: Config, opts: Options) -> i32 {
                         new.dry_run = config.dry_run;
                         let problems = new.validate();
                         if problems.is_empty() {
-                            coordinator.reload_detector(new.detector_config());
-                            coordinator.reload_voice(new.voice.clone());
+                            if new.detector_config() != applied_config.detector_config() {
+                                coordinator.reload_detector(new.detector_config());
+                            }
+                            if new.voice != applied_config.voice {
+                                coordinator.reload_voice(new.voice.clone());
+                            }
+                            if new.notifications != applied_config.notifications
+                                || new.events != applied_config.events
+                            {
+                                notifier.reload(&new);
+                            }
                             // Jobs already queued keep the harness they were submitted with.
-                            front.reload(&new, &jobs);
-                            eprintln!("[zorad] config reloaded: wake names {:?}", new.wake_names);
+                            if new.path != applied_config.path {
+                                front.reload(&new, &jobs);
+                            } else {
+                                front.reload_config(&new, &jobs);
+                            }
+                            applied_config = new;
+                            eprintln!(
+                                "[zorad] config reloaded: wake names {:?} speakReplies={}",
+                                applied_config.wake_names,
+                                front.speak_enabled()
+                            );
                         } else {
                             notifier.notify(
                                 &ZoraEvent::Degraded {

@@ -107,11 +107,17 @@ impl Front {
         f
     }
 
-    /// New settings; jobs already queued keep theirs, and the conversation carries on unless talk was turned off.
+    /// New settings including a fresh `zora-platform info` probe (used at startup or when `path` changes).
     pub fn reload(&mut self, config: &Config, jobs: &JobManager) {
         self.platform = Platform::load(config)
             .inspect_err(|e| eprintln!("[zorad] no screen or speech: {e}"))
             .ok();
+        self.reload_config(config, jobs);
+    }
+
+    /// Live-reloads config without re-probing `zora-platform info` (fast path for toggling `speakReplies`,
+    /// events, harnesses, etc.).
+    pub fn reload_config(&mut self, config: &Config, jobs: &JobManager) {
         // Agents are only told about what works here.
         let config = &platform::supported(config, self.platform.as_ref());
         self.router.reload(config);
@@ -119,6 +125,14 @@ impl Front {
         if let Some(job) = self.apply(config) {
             jobs.cancel(&job);
         }
+    }
+
+    pub fn speak_enabled(&self) -> bool {
+        self.speak
+    }
+
+    pub fn speech_available(&self) -> bool {
+        self.platform.as_ref().is_some_and(|p| p.can("say"))
     }
 
     /// Returns a talk turn to cancel: talk (or speech) was turned off mid-turn.
