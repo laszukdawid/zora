@@ -5,12 +5,13 @@
 //! was heard, never a reply they haven't heard yet. Everything Zora says goes through the one voice.
 
 use crate::context::Context;
+use crate::cues::{self, Cues, Slots};
 use crate::jobs::{JobEvent, JobManager, Lane, Submit};
 use crate::platform::{self, Platform};
 use crate::status::{self, Control};
 use crate::store_thread::StoreHandle;
 use crate::talk::{self, Outcome, Talk};
-use crate::voice::{Kind, Utterance, Voice};
+use crate::voice::{Kind, SpokenOutcome, Utterance, Voice};
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant, SystemTime};
 use zora_core::clock::{Ns, now_ns};
@@ -73,6 +74,8 @@ pub struct Front {
     meta: HashMap<String, Meta>,
     recent: VecDeque<Done>,
     speak: bool,
+    speak_while_playing: bool,
+    cues: Cues,
     platform: Option<Platform>,
     talk_on: bool,
     talk_spec: Option<HarnessSpec>,
@@ -94,6 +97,8 @@ impl Front {
             meta: HashMap::new(),
             recent: VecDeque::new(),
             speak: false,
+            speak_while_playing: false,
+            cues: Cues::default(),
             platform: None,
             talk_on: false,
             talk_spec: None,
@@ -131,6 +136,11 @@ impl Front {
         self.speak
     }
 
+    pub fn speak_while_playing(&self) -> bool {
+        self.speak_while_playing
+    }
+
+    #[allow(dead_code)]
     pub fn speech_available(&self) -> bool {
         self.platform.as_ref().is_some_and(|p| p.can("say"))
     }
@@ -138,6 +148,8 @@ impl Front {
     /// Returns a talk turn to cancel: talk (or speech) was turned off mid-turn.
     fn apply(&mut self, config: &Config) -> Option<String> {
         self.speak = config.speak_replies;
+        self.speak_while_playing = config.speak_while_playing;
+        self.cues = Cues::from_config(config);
         self.talk_spec = config
             .harnesses
             .get(&config.talk.harness)
@@ -194,14 +206,15 @@ impl Front {
         self.voice.take(capturing, quiet, now_ns())
     }
 
-    /// Utterance `id` has been said (`ok`) or failed to be; returns the follow-up window to open: none when it
-    /// wasn't heard, or when it belongs to a conversation that has ended.
-    pub fn spoken(&mut self, id: u64, ok: bool, now: Ns) -> Option<String> {
-        let u = self.voice.done(id, now)?;
+    /// Utterance `id` has finished with `outcome`; returns the follow-up window to open: none when it
+    /// wasn't heard (failed or skipped due to playback), or when it belongs to a conversation that has ended.
+    pub fn spoken(&mut self, id: u64, outcome: SpokenOutcome, now: Ns) -> Option<String> {
+        let u = self.voice.done(id, outcome, now)?;
+        let ok = outcome == SpokenOutcome::Spoken;
         match u.kind {
             Kind::Talk(turn) => self.talk.said(turn, &u.text, ok),
             // A worker's reply doesn't take the window from a conversation that is still going.
-            Kind::Job if self.talk.live() => return None,
+            Kind::Job { .. } if self.talk.live() => return None,
             _ => {}
         }
         u.window
@@ -251,9 +264,27 @@ impl Front {
         match status::control(&cmd.text, |w| router.harness_for(w).map(String::from)) {
             Some(Control::Status) => {
                 eprintln!("[zorad] route id={} status", cmd.id);
-                let text = self.status(jobs);
+                let (text, idle) = self.status(jobs);
                 let window = self.window_after(&cmd);
-                self.reply(true, &text, window, notify);
+                if idle {
+                    if self.speak
+                        && let Some(spoken_text) = self.cues.voice("statusIdle", &Slots::default())
+                    {
+                        self.voice.say_deduped(
+                            spoken_text,
+                            Kind::Reply,
+                            window,
+                            Some("statusIdle".into()),
+                            Duration::from_secs(8),
+                        );
+                    }
+                    if self.cues.feedback("statusIdle").notify {
+                        let id = format!("reply-{}", uuid::Uuid::new_v4());
+                        notify(ZoraEvent::JobSucceeded { id, summary: text });
+                    }
+                } else {
+                    self.reply(true, &text, window, notify);
+                }
                 return;
             }
             // "…, answer me" never changes anything, stopping included.
@@ -490,14 +521,37 @@ impl Front {
                         started: None,
                     },
                 );
-                if let Carry::Said { talk, .. } = carry {
+                let agent_cap = cues::capitalize(&self.router.display(&routed.harness));
+                let (cue_key, window) = if let Carry::Said { talk, .. } = carry {
                     // The conversation stays open for the next turn, unless it ended while the command waited.
                     let window = (talk == self.talk.id()).then(|| {
                         self.talk.handed_over();
                         talk
                     });
-                    let agent = self.router.display(&routed.harness);
-                    self.say(format!("Handed to {agent}."), Kind::Reply, window);
+                    ("commandHandedOff", window)
+                } else if routed.harness != self.router.default_id() {
+                    ("commandHandedOff", None)
+                } else {
+                    ("commandQueued", None)
+                };
+                if self.speak
+                    && let Some(ack_text) = self.cues.voice(
+                        cue_key,
+                        &Slots {
+                            agent: Some(&agent_cap),
+                            ..Default::default()
+                        },
+                    )
+                {
+                    self.voice.say_deduped(
+                        ack_text,
+                        Kind::Ack {
+                            job_id: cmd.id.clone(),
+                        },
+                        window,
+                        Some(format!("ack:{}", cmd.id)),
+                        Duration::ZERO,
+                    );
                 }
                 notify(ZoraEvent::CommandQueued {
                     id: cmd.id,
@@ -598,7 +652,7 @@ impl Front {
         s
     }
 
-    fn status(&self, jobs: &JobManager) -> String {
+    fn status(&self, jobs: &JobManager) -> (String, bool) {
         let running: Vec<status::Job> = jobs
             .running_jobs()
             .into_iter()
@@ -614,11 +668,21 @@ impl Front {
                 })
             })
             .collect();
+        let waiting = jobs.queued(Lane::Worker).len();
         let last = self
             .recent
             .back()
             .map(|d| (d.asked.as_str(), d.at.elapsed()));
-        status::describe(&running, jobs.queued(Lane::Worker).len(), last)
+        if running.is_empty() && waiting == 0 && last.is_none() {
+            let idle_text = self.cues.feedback("statusIdle").phrase;
+            let text = if idle_text.trim().is_empty() {
+                "The sky is clear.".into()
+            } else {
+                idle_text
+            };
+            return (text, true);
+        }
+        (status::describe(&running, waiting, last), false)
     }
 
     /// "Stop Claude", "stop everything": its jobs running and waiting, in one go, so a waiting one can't take the
@@ -903,9 +967,11 @@ impl Front {
         store: &StoreHandle,
         notify: Notify,
     ) -> Option<String> {
+        self.voice.cancel_job(&id);
         self.context.job_done(&id);
         record(store, &id, &result, clean);
         let agent = self.router.display(&harness);
+        let agent_cap = cues::capitalize(&agent);
         let started = meta.as_ref().and_then(|m| m.started);
         // A quick success shows on screen (an app in front, a window moved): that is the reply.
         let quick = started.is_some_and(|(t, _)| t.elapsed() < Duration::from_secs(1));
@@ -940,20 +1006,63 @@ impl Front {
         if !self.speak || (result.success && quick) {
             return window;
         }
-        let Some(text) = spoken(&result.summary, result.success) else {
-            return window;
-        };
-        // With a conversation going, other workers running or a named agent, say whose result it is.
+        let cancelled = !result.success && result.summary == "cancelled";
         let others = self
             .meta
             .values()
             .any(|m| m.lane == Lane::Worker && m.started.is_some());
-        let text = if self.talk.live() || others || harness != self.router.default_id() {
-            named(&agent, &text, &result)
+        let text = if cancelled {
+            self.cues.voice(
+                "jobStopped",
+                &Slots {
+                    agent: Some(&agent_cap),
+                    ..Default::default()
+                },
+            )
+        } else if result.success {
+            let summary = spoken(&result.summary, true);
+            self.cues
+                .voice(
+                    "jobSucceeded",
+                    &Slots {
+                        agent: Some(&agent_cap),
+                        summary: summary.as_deref(),
+                        ..Default::default()
+                    },
+                )
+                .map(|t| {
+                    if self.talk.live() || others || harness != self.router.default_id() {
+                        named(&agent, &t, &result)
+                    } else {
+                        t
+                    }
+                })
         } else {
-            text
+            let raw = spoken(&result.summary, false).unwrap_or_else(|| "unknown error".into());
+            let reason = raw.strip_prefix("That failed: ").unwrap_or(&raw);
+            self.cues
+                .voice(
+                    "jobFailed",
+                    &Slots {
+                        agent: Some(&agent_cap),
+                        reason: Some(reason),
+                        ..Default::default()
+                    },
+                )
+                .map(|t| {
+                    if (self.talk.live() || others || harness != self.router.default_id())
+                        && !t.to_lowercase().contains(&agent.to_lowercase())
+                    {
+                        format!("{agent_cap}: {t}")
+                    } else {
+                        t
+                    }
+                })
         };
-        self.voice.say(text, Kind::Job, window);
+        let Some(text) = text else {
+            return window;
+        };
+        self.voice.say(text, Kind::Job { job_id: id }, window);
         None
     }
 }

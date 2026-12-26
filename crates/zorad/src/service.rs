@@ -447,11 +447,11 @@ pub async fn run(config: Config, opts: Options) -> i32 {
             }
             Item::Core(Input::Segment(s)) if s.start < listening_since => vec![],
             Item::Core(Input::FollowUp { context }) => follow_up(&mut coordinator, context, now),
-            Item::Spoken { id, ok } => {
+            Item::Spoken { id, outcome } => {
                 if speech.as_ref().is_some_and(|(s, _)| *s == id) {
                     speech = None;
                 }
-                match front.spoken(id, ok, now_ns()) {
+                match front.spoken(id, outcome, now_ns()) {
                     Some(context) => follow_up(&mut coordinator, context, now),
                     None => vec![],
                 }
@@ -644,7 +644,7 @@ pub async fn run(config: Config, opts: Options) -> i32 {
             task.abort();
             eprintln!("[zorad] stopped saying id={id}");
             // Not heard: it opens no window and doesn't enter the conversation.
-            front.spoken(id, false, now_ns());
+            front.spoken(id, crate::voice::SpokenOutcome::Failed, now_ns());
         }
         let busy = coordinator.is_capturing()
             || coordinator.pending_count() > 0
@@ -654,14 +654,23 @@ pub async fn run(config: Config, opts: Options) -> i32 {
             && let Some(u) = front.next_utterance(busy)
         {
             let (q, id, text) = (queue.clone(), u.id, u.text);
-            let command = front.say_command();
+            let mut command = front.say_command();
+            if let Some(c) = command.as_mut() {
+                if !front.speak_while_playing() {
+                    c.env("ZORA_SKIP_IF_PLAYING", "1");
+                }
+                // Only cache fixed acknowledgment cues; never cache private talk or dynamic worker replies.
+                if matches!(u.kind, crate::voice::Kind::Ack { .. }) {
+                    c.env("ZORA_TTS_CACHE", "1");
+                }
+            }
             eprintln!("[zorad] saying id={id} chars={}", text.chars().count());
             let task = tokio::spawn(async move {
-                let ok = match command {
+                let outcome = match command {
                     Some(c) => say(c, &text).await,
-                    None => false,
+                    None => crate::voice::SpokenOutcome::Failed,
                 };
-                q.force(Item::Spoken { id, ok });
+                q.force(Item::Spoken { id, outcome });
             });
             speech = Some((id, task.abort_handle()));
         }
@@ -807,9 +816,13 @@ fn execute(
     }
 }
 
-/// Says `text` with `command` (`zora-platform say`), the text on standard input so it can't be taken for an option. Whether all
-/// of it was said: the whole text written and the command exiting 0, within one deadline (it is killed after that).
-async fn say(command: std::process::Command, text: &str) -> bool {
+/// Exit code returned by `zora-platform say` when `ZORA_SKIP_IF_PLAYING=1` and external audio is active.
+const EXIT_SKIPPED_PLAYING: i32 = 75;
+
+/// Says `text` with `command` (`zora-platform say`), the text on standard input so it can't be taken for an option.
+/// Returns whether it played cleanly, was skipped due to active playback, or failed/timed out.
+async fn say(command: std::process::Command, text: &str) -> crate::voice::SpokenOutcome {
+    use crate::voice::SpokenOutcome;
     use tokio::io::AsyncWriteExt;
     let child = tokio::process::Command::from(command)
         .stdin(std::process::Stdio::piped())
@@ -817,22 +830,27 @@ async fn say(command: std::process::Command, text: &str) -> bool {
         .kill_on_drop(true)
         .spawn();
     let Ok(mut child) = child else {
-        return false;
+        return SpokenOutcome::Failed;
     };
     let stdin = child.stdin.take();
     let run = async move {
         let Some(mut stdin) = stdin else {
-            return false;
+            return SpokenOutcome::Failed;
         };
         let written =
             stdin.write_all(text.as_bytes()).await.is_ok() && stdin.shutdown().await.is_ok();
         drop(stdin);
-        let exited = matches!(child.wait().await, Ok(status) if status.success());
-        written && exited
+        match child.wait().await {
+            Ok(status) if status.code() == Some(EXIT_SKIPPED_PLAYING) => {
+                SpokenOutcome::SkippedPlaying
+            }
+            Ok(status) if written && status.success() => SpokenOutcome::Spoken,
+            _ => SpokenOutcome::Failed,
+        }
     };
     tokio::time::timeout(Duration::from_secs(120), run)
         .await
-        .unwrap_or(false)
+        .unwrap_or(SpokenOutcome::Failed)
 }
 
 /// Opens the follow-up window for the job `context`, whose reply was just given.

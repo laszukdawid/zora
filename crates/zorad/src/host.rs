@@ -220,10 +220,10 @@ pub enum Item {
     },
     Notice(String),
     Job(crate::jobs::JobEvent),
-    /// Zora finished saying utterance `id` (`ok`: it was said).
+    /// Zora finished saying utterance `id` (`outcome`: spoken, skipped due to playback, or failed).
     Spoken {
         id: u64,
-        ok: bool,
+        outcome: crate::voice::SpokenOutcome,
     },
     Shutdown,
     /// The attached plugin connection failed: stop and exit non-zero so the app restarts the core.

@@ -184,7 +184,10 @@ mod imp {
         let channels = config.channels.max(1) as usize;
         let total = mono.len();
         let done = Arc::new(AtomicBool::new(false));
+        let errored = Arc::new(AtomicBool::new(false));
         let done_cb = done.clone();
+        let done_err = done.clone();
+        let err_cb = errored.clone();
         let mut pos = 0usize;
         let mut tail_frames = 0usize;
         // Pad ~150 ms of silence after the last sample so the audio server drains cleanly.
@@ -212,7 +215,11 @@ mod imp {
                         }
                     }
                 },
-                move |err| eprintln!("zora-speak: audio output error: {err}"),
+                move |err| {
+                    eprintln!("zora-speak: audio output error: {err}");
+                    err_cb.store(true, Ordering::Release);
+                    done_err.store(true, Ordering::Release);
+                },
                 None,
             )
             .map_err(|e| format!("cannot open audio output stream: {e}"))?;
@@ -224,6 +231,9 @@ mod imp {
             std::thread::sleep(Duration::from_millis(20));
         }
         drop(stream);
+        if errored.load(Ordering::Acquire) {
+            return Err("audio output stream failed".into());
+        }
         Ok(())
     }
 
@@ -249,6 +259,136 @@ mod imp {
         }
     }
 
+    /// Max text length eligible for the static cue WAV cache (keeps cache small and focused on fixed cues).
+    const CACHE_MAX_CHARS: usize = 80;
+
+    fn cache_dir() -> PathBuf {
+        #[cfg(not(windows))]
+        let base = std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home().join(".cache"))
+            .join("zora/tts");
+        #[cfg(windows)]
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home().join("AppData").join("Local"))
+            .join("Zora")
+            .join("cache")
+            .join("tts");
+        base
+    }
+
+    fn cache_key(dir: &Path, sid: i32, speed: f32, text: &str) -> String {
+        let mut h = Sha256::new();
+        let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        h.update(canonical.to_string_lossy().as_bytes());
+        h.update(b"\0");
+        for f in ["model.int8.onnx", "voices.bin", LEXICON_FILE] {
+            if let Ok(meta) = std::fs::metadata(dir.join(f)) {
+                h.update(f.as_bytes());
+                h.update(meta.len().to_le_bytes());
+                if let Ok(mtime) = meta.modified()
+                    && let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH)
+                {
+                    h.update(dur.as_secs().to_le_bytes());
+                }
+            }
+        }
+        h.update(sid.to_le_bytes());
+        h.update(speed.to_bits().to_le_bytes());
+        h.update(b"\0");
+        h.update(text.as_bytes());
+        h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn encode_wav_pcm16(samples: &[f32], sample_rate: u32) -> Vec<u8> {
+        let data_len = (samples.len() * 2) as u32;
+        let mut out = Vec::with_capacity(44 + data_len as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36u32.saturating_add(data_len)).to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        for &s in samples {
+            let v = (s.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    fn decode_wav_pcm16(bytes: &[u8]) -> Option<(Vec<f32>, u32)> {
+        if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+            return None;
+        }
+        let channels = u16::from_le_bytes([bytes[22], bytes[23]]);
+        let sample_rate = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
+        let bits = u16::from_le_bytes([bytes[34], bytes[35]]);
+        if channels != 1 || bits != 16 || sample_rate == 0 || &bytes[36..40] != b"data" {
+            return None;
+        }
+        let data_len = u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]) as usize;
+        let pcm = bytes.get(44..44 + data_len)?;
+        let samples = pcm
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / i16::MAX as f32)
+            .collect();
+        Some((samples, sample_rate))
+    }
+
+    fn write_cache_atomic(path: &Path, data: &[u8]) {
+        use std::io::Write;
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+            if std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .is_err()
+            {
+                return;
+            }
+            let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+            let ok = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)
+                .and_then(|mut f| f.write_all(data))
+                .is_ok();
+            if ok {
+                let _ = std::fs::rename(&tmp, path);
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if std::fs::create_dir_all(parent).is_err() {
+                return;
+            }
+            let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+            if std::fs::write(&tmp, data).is_ok() {
+                let _ = std::fs::rename(&tmp, path);
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+    }
+
     pub fn speak(text: &str, sid: i32, speed: f32, wav_out: Option<&str>) -> Result<(), String> {
         let text = text.trim();
         if text.is_empty() {
@@ -261,6 +401,22 @@ mod imp {
                 dir.display()
             ));
         }
+        // Only read/write the static cue WAV cache when explicitly opted in by the caller (`ZORA_TTS_CACHE=1`),
+        // so private talk answers and dynamic job results are never written to disk.
+        let use_cache = std::env::var_os("ZORA_TTS_CACHE").is_some_and(|v| v == "1");
+        let cache_path = if use_cache && wav_out.is_none() && text.chars().count() <= CACHE_MAX_CHARS
+        {
+            Some(cache_dir().join(format!("{}.wav", cache_key(&dir, sid, speed, text))))
+        } else {
+            None
+        };
+        if let Some(ref p) = cache_path
+            && let Ok(bytes) = std::fs::read(p)
+            && let Some((samples, rate)) = decode_wav_pcm16(&bytes)
+        {
+            return play_audio(&samples, rate);
+        }
+
         let config = OfflineTtsConfig {
             model: OfflineTtsModelConfig {
                 kokoro: OfflineTtsKokoroModelConfig {
@@ -285,13 +441,48 @@ mod imp {
         let audio = tts
             .generate_with_config(text, &gen_cfg, None::<fn(&[f32], f32) -> bool>)
             .ok_or("TTS synthesis produced no audio")?;
+        let rate = audio.sample_rate().max(1) as u32;
         if let Some(path) = wav_out {
             if !audio.save(path) {
                 return Err(format!("failed to write WAV to {path}"));
             }
             return Ok(());
         }
-        play_audio(audio.samples(), audio.sample_rate().max(1) as u32)
+        if let Some(ref p) = cache_path {
+            write_cache_atomic(p, &encode_wav_pcm16(audio.samples(), rate));
+        }
+        // On a cache miss, synthesis may have taken >1s: re-check active playback right before opening CPAL
+        // so we never interrupt music/calls that started while synthesizing.
+        if std::env::var_os("ZORA_SKIP_IF_PLAYING").is_some_and(|v| v == "1")
+            && playback_active_via_platform()
+        {
+            std::process::exit(75);
+        }
+        play_audio(audio.samples(), rate)
+    }
+
+    fn playback_active_via_platform() -> bool {
+        let Some(platform) = std::env::var_os("ZORA_PLATFORM")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::current_exe()
+                    .ok()
+                    .map(|p| {
+                        p.with_file_name(format!("zora-platform{}", std::env::consts::EXE_SUFFIX))
+                    })
+                    .filter(|p| p.is_file())
+            })
+        else {
+            return false;
+        };
+        Command::new(platform)
+            .arg("playing")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
     }
 
     pub fn run() -> Result<(), String> {
@@ -380,6 +571,18 @@ mod imp {
             std::fs::write(dir.join(LEXICON_FILE), b"x").unwrap();
             assert!(ready(&dir));
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn wav_cache_round_trip() {
+            let input = vec![-1.0, -0.5, 0.0, 0.5, 1.0];
+            let wav = encode_wav_pcm16(&input, 24_000);
+            let (decoded, rate) = decode_wav_pcm16(&wav).unwrap();
+            assert_eq!(rate, 24_000);
+            assert_eq!(decoded.len(), input.len());
+            for (a, b) in input.iter().zip(decoded.iter()) {
+                assert!((a - b).abs() < 1e-4, "{a} vs {b}");
+            }
         }
     }
 }
