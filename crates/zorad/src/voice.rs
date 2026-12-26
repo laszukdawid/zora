@@ -32,7 +32,6 @@ pub enum Kind {
     /// A worker's final result.
     Job { job_id: String },
     /// Background periodic progress or heartbeat (lowest priority, never waives QUIET, 10s TTL).
-    #[allow(dead_code)]
     Progress { job_id: String },
 }
 
@@ -275,6 +274,12 @@ impl Voice {
     /// Forgets everything waiting to be said (speech was turned off).
     pub fn clear(&mut self) {
         self.queue.clear();
+    }
+
+    /// Drops all queued `Progress` utterances (e.g. when `progressUpdates.enabled` is turned off).
+    pub fn drop_progress(&mut self) {
+        self.queue
+            .retain(|u| !matches!(u.kind, Kind::Progress { .. }));
     }
 
     /// Drops queued talk replies (all, or only turn `n`'s); returns how many.

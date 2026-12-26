@@ -19,6 +19,16 @@ pub struct Notify {
     pub harness: Option<String>,
     /// Whether this event is routed as a banner notification; defaults to true when omitted.
     pub banner: bool,
+    /// Machine-readable reason (e.g. `"cancelled"`), decoupled from human display text.
+    pub reason: Option<String>,
+}
+
+/// Coalescible daemon state snapshot sent to `status`-capable plugins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaemonState {
+    pub speak_replies: bool,
+    pub speech_available: bool,
+    pub active_step: Option<String>,
 }
 
 /// A message from the core. Unknown or malformed ones become `Other` and are ignored, as the protocol asks.
@@ -49,6 +59,7 @@ pub enum CoreMsg {
         cutoff_ns: Ns,
     },
     Notify(Notify),
+    State(DaemonState),
     Clock {
         id: u64,
     },
@@ -99,9 +110,15 @@ pub fn parse(line: &str) -> CoreMsg {
                 job: s("job"),
                 harness: s("harness"),
                 banner: v["banner"].as_bool().unwrap_or(true),
+                reason: s("reason"),
             }),
             None => CoreMsg::Other,
         },
+        Some("state") => CoreMsg::State(DaemonState {
+            speak_replies: v["speakReplies"].as_bool().unwrap_or(false),
+            speech_available: v["speechAvailable"].as_bool().unwrap_or(false),
+            active_step: s("activeStep"),
+        }),
         Some("clock") => match v["id"].as_u64() {
             Some(id) => CoreMsg::Clock { id },
             None => CoreMsg::Other,

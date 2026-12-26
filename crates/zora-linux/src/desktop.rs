@@ -118,6 +118,9 @@ impl StatusWriter {
                 "pauseLabel": v.pause_label,
                 "pauseEnabled": v.pause_enabled,
                 "showPauseHour": v.show_pause_hour,
+                "speakReplies": v.speak_replies,
+                "speechAvailable": v.speech_available,
+                "activeStep": v.active_step,
                 "history": v.history,
             }),
             None => json!({
@@ -129,6 +132,9 @@ impl StatusWriter {
                 "pauseLabel": "Resume Listening",
                 "pauseEnabled": false,
                 "showPauseHour": false,
+                "speakReplies": null,
+                "speechAvailable": null,
+                "activeStep": null,
                 "history": [],
             }),
         };
@@ -449,7 +455,8 @@ impl Notifier {
 
     /// Mirrors the macOS app: a voice cancel withdraws the listening banner and shows nothing.
     async fn notify(&mut self, n: &Notify, show: bool) -> Result<(), String> {
-        if n.kind == "captureDiscarded" && n.body == "cancelled" {
+        let cancelled = n.reason.as_deref() == Some("cancelled") || n.body == "cancelled";
+        if n.kind == "captureDiscarded" && cancelled {
             let id = std::mem::take(&mut self.listening_id);
             return self.close(id).await;
         }
@@ -962,15 +969,24 @@ pub async fn run(config: Value, out: Arc<Out>, mut core_rx: UnboundedReceiver<Co
                     .set_core_listening(listening, until, epoch, confirmed);
             }
             Ev::Core(CoreMsg::Notify(n)) => {
-                let show = model
-                    .lock()
-                    .unwrap()
-                    .handle(&n.kind, &n.title, &n.body, Instant::now())
-                    && n.banner;
+                let show = model.lock().unwrap().handle_with_reason(
+                    &n.kind,
+                    &n.title,
+                    &n.body,
+                    n.reason.as_deref(),
+                    Instant::now(),
+                ) && n.banner;
                 let id = n.id;
                 if notify_tx.try_send((n, show)).is_err() {
                     out.send(ack(id, Err("too many notifications waiting".into())));
                 }
+            }
+            Ev::Core(CoreMsg::State(st)) => {
+                model.lock().unwrap().set_daemon_state(
+                    st.speak_replies,
+                    st.speech_available,
+                    st.active_step,
+                );
             }
             Ev::Core(CoreMsg::Clock { id }) => {
                 out.send(clock_reply(id));

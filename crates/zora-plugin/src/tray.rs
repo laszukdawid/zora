@@ -109,6 +109,12 @@ pub struct View {
     pub pause_enabled: bool,
     /// Newest first, already shortened.
     pub history: Vec<String>,
+    /// Applied daemon speech toggle (`speakReplies`), if reported by the core.
+    pub speak_replies: Option<bool>,
+    /// Whether this platform can speak (`zora-platform info` advertises `say`).
+    pub speech_available: Option<bool>,
+    /// Latest allowlisted tool step of a running worker job (e.g. `"ran the tests"`).
+    pub active_step: Option<String>,
 }
 
 /// The pause action the tray asks `zorad` for.
@@ -144,6 +150,9 @@ pub struct TrayModel {
     in_flight: bool,
     /// After a saved change, when to stop waiting for the core to confirm it.
     pending_until: Option<Instant>,
+    speak_replies: Option<bool>,
+    speech_available: Option<bool>,
+    active_step: Option<String>,
 }
 
 impl Default for TrayModel {
@@ -164,7 +173,22 @@ impl TrayModel {
             reset_at: None,
             in_flight: false,
             pending_until: None,
+            speak_replies: None,
+            speech_available: None,
+            active_step: None,
         }
+    }
+
+    /// Coalescible daemon state snapshot (`state` protocol message).
+    pub fn set_daemon_state(
+        &mut self,
+        speak_replies: bool,
+        speech_available: bool,
+        active_step: Option<String>,
+    ) {
+        self.speak_replies = Some(speak_replies);
+        self.speech_available = Some(speech_available);
+        self.active_step = active_step;
     }
 
     pub fn state(&self) -> State {
@@ -205,6 +229,18 @@ impl TrayModel {
 
     /// A `notify` from the core. Returns whether it should also be shown as a desktop notification.
     pub fn handle(&mut self, kind: &str, title: &str, body: &str, now: Instant) -> bool {
+        self.handle_with_reason(kind, title, body, None, now)
+    }
+
+    /// A `notify` from the core with an optional machine-readable `reason` (decoupled from display text).
+    pub fn handle_with_reason(
+        &mut self,
+        kind: &str,
+        title: &str,
+        body: &str,
+        reason: Option<&str>,
+        now: Instant,
+    ) -> bool {
         let next = match kind {
             "captureStarted" => State::Listening,
             "commandQueued" | "jobStarted" => State::Running,
@@ -213,7 +249,8 @@ impl TrayModel {
             "degraded" => State::Degraded,
             _ => return true,
         };
-        if kind == "captureDiscarded" && (body == "cancelled" || self.listening == Some(false)) {
+        let cancelled = reason == Some("cancelled") || body == "cancelled";
+        if kind == "captureDiscarded" && (cancelled || self.listening == Some(false)) {
             // Cancelled by voice, or cut off by a pause: back to idle, silently.
             self.state = State::Idle;
             self.reset_at = None;
@@ -314,6 +351,9 @@ impl TrayModel {
             show_pause_hour: !paused,
             pause_enabled: !self.in_flight,
             history: self.history.iter().cloned().collect(),
+            speak_replies: self.speak_replies,
+            speech_available: self.speech_available,
+            active_step: self.active_step.clone(),
         }
     }
 

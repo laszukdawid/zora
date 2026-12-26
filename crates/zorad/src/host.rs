@@ -165,6 +165,19 @@ pub enum ToPlugin {
         harness: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         banner: Option<bool>,
+        /// Machine-readable reason (e.g. `"cancelled"`) so trays don't rely on human display text.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Coalescible daemon state snapshot for `status`-capable plugins (applied speech toggle, capability, live step).
+    #[serde(rename = "state")]
+    State {
+        #[serde(rename = "speakReplies")]
+        speak_replies: bool,
+        #[serde(rename = "speechAvailable")]
+        speech_available: bool,
+        #[serde(rename = "activeStep", skip_serializing_if = "Option::is_none")]
+        active_step: Option<String>,
     },
     Clock {
         id: u64,
@@ -224,6 +237,12 @@ pub enum Item {
     Spoken {
         id: u64,
         outcome: crate::voice::SpokenOutcome,
+    },
+    /// Off-loop progress probe completed for a running worker job.
+    ProgressResult {
+        job_id: String,
+        session_path: Option<std::path::PathBuf>,
+        step: Option<String>,
     },
     Shutdown,
     /// The attached plugin connection failed: stop and exit non-zero so the app restarts the core.

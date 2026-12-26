@@ -13,9 +13,10 @@ use crate::store_thread::StoreHandle;
 use crate::talk::{self, Outcome, Talk};
 use crate::voice::{Kind, SpokenOutcome, Utterance, Voice};
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 use zora_core::clock::{Ns, now_ns};
-use zora_core::config::{Config, DESKTOP_MISS, expand_tilde, seconds};
+use zora_core::config::{Config, DESKTOP_MISS, ProgressUpdates, expand_tilde, seconds};
 use zora_core::harness::{HarnessResult, HarnessSpec, spoken};
 use zora_core::model::{Command, DiscardReason, ZoraEvent};
 use zora_core::route::Router;
@@ -57,6 +58,22 @@ struct Meta {
     /// A desktop try: the command to pass on when the helper says it isn't one of its own, and what it carries.
     command: Option<(Command, Carry)>,
     started: Option<(Instant, SystemTime)>,
+    /// Cached Pi session file path so off-loop progress probes don't rescan the sessions directory.
+    session_path: Option<PathBuf>,
+    /// True while a `spawn_blocking` progress probe is in flight for this job.
+    progress_in_flight: bool,
+    last_step_announced: Option<String>,
+    last_progress_at: Option<Instant>,
+    last_heartbeat_at: Option<Instant>,
+}
+
+/// Work descriptor returned by `Front::due_progress_probes` to run off the policy loop.
+pub struct ProgressProbe {
+    pub job_id: String,
+    pub session: Option<String>,
+    pub workspace: String,
+    pub cached_path: Option<PathBuf>,
+    pub since: SystemTime,
 }
 
 struct Done {
@@ -76,6 +93,10 @@ pub struct Front {
     speak: bool,
     speak_while_playing: bool,
     cues: Cues,
+    progress: ProgressUpdates,
+    last_progress_spoken: Option<Instant>,
+    /// `(job_id, step)` of the latest allowlisted step currently shown in `status.json`.
+    active_step: Option<(String, String)>,
     platform: Option<Platform>,
     talk_on: bool,
     talk_spec: Option<HarnessSpec>,
@@ -99,6 +120,9 @@ impl Front {
             speak: false,
             speak_while_playing: false,
             cues: Cues::default(),
+            progress: ProgressUpdates::default(),
+            last_progress_spoken: None,
+            active_step: None,
             platform: None,
             talk_on: false,
             talk_spec: None,
@@ -140,9 +164,176 @@ impl Front {
         self.speak_while_playing
     }
 
-    #[allow(dead_code)]
     pub fn speech_available(&self) -> bool {
         self.platform.as_ref().is_some_and(|p| p.can("say"))
+    }
+
+    pub fn active_step(&self) -> Option<&str> {
+        self.active_step.as_ref().map(|(_, s)| s.as_str())
+    }
+
+    fn clear_active_step_for(&mut self, job_id: &str) {
+        if self
+            .active_step
+            .as_ref()
+            .is_some_and(|(jid, _)| jid == job_id)
+            || !self
+                .meta
+                .values()
+                .any(|m| m.lane == Lane::Worker && m.started.is_some())
+        {
+            self.active_step = self
+                .meta
+                .iter()
+                .find_map(|(id, m)| {
+                    (m.lane == Lane::Worker && m.started.is_some())
+                        .then(|| m.last_step_announced.as_ref().map(|s| (id.clone(), s.clone())))
+                        .flatten()
+                });
+        }
+    }
+
+    /// Returns started worker jobs whose monotonic progress deadline has arrived (at most one in-flight probe
+    /// per job). Actual file I/O runs off the policy loop via `spawn_blocking`.
+    pub fn due_progress_probes(&mut self, now: Instant) -> Vec<ProgressProbe> {
+        if !self.progress.enabled {
+            return vec![];
+        }
+        let first = seconds(self.progress.first_seconds).unwrap_or(Duration::from_secs(12));
+        let interval = seconds(self.progress.interval_seconds).unwrap_or(Duration::from_secs(25));
+        let mut out = Vec::new();
+        for (id, m) in self.meta.iter_mut() {
+            if m.lane != Lane::Worker || m.progress_in_flight {
+                continue;
+            }
+            let Some((started_at, started_wall)) = m.started else {
+                continue;
+            };
+            if now.saturating_duration_since(started_at) < first {
+                continue;
+            }
+            if m.last_progress_at
+                .is_some_and(|t| now.saturating_duration_since(t) < interval)
+            {
+                continue;
+            }
+            m.progress_in_flight = true;
+            out.push(ProgressProbe {
+                job_id: id.clone(),
+                session: m.session.clone(),
+                workspace: m.workspace.clone(),
+                cached_path: m.session_path.clone(),
+                since: started_wall,
+            });
+        }
+        out
+    }
+
+    /// Handles an off-loop progress probe result: verifies the job is still active, caches its session path,
+    /// updates `active_step`, and enqueues a `jobProgress` or `jobHeartbeat` cue respecting global cadence.
+    pub fn on_progress_result(
+        &mut self,
+        job_id: &str,
+        session_path: Option<PathBuf>,
+        step: Option<String>,
+        now: Instant,
+    ) {
+        let Some(m) = self.meta.get_mut(job_id) else {
+            // Job already finished or was cancelled while the probe ran.
+            return;
+        };
+        m.progress_in_flight = false;
+        if !self.progress.enabled {
+            return;
+        }
+        let Some((started_at, _)) = m.started else {
+            return;
+        };
+        if session_path.is_some() {
+            m.session_path = session_path;
+        }
+        let running_for = now.saturating_duration_since(started_at);
+        let interval = seconds(self.progress.interval_seconds).unwrap_or(Duration::from_secs(25));
+        let heartbeat = seconds(self.progress.heartbeat_seconds).unwrap_or(Duration::from_secs(60));
+        let agent = cues::capitalize(&self.router.display(&m.harness));
+        let duration = status::spoken_duration(running_for);
+
+        let global_ok = self
+            .last_progress_spoken
+            .is_none_or(|t| now.saturating_duration_since(t) >= interval);
+
+        if let Some(ref s) = step {
+            self.active_step = Some((job_id.to_string(), s.clone()));
+            if m.last_step_announced.as_deref() != Some(s.as_str()) {
+                if !self.speak {
+                    m.last_step_announced = Some(s.clone());
+                    m.last_progress_at = Some(now);
+                    m.last_heartbeat_at = Some(now);
+                    return;
+                }
+                if !global_ok {
+                    // Defer announcement until global cadence allows speech; don't mark announced yet.
+                    return;
+                }
+                m.last_step_announced = Some(s.clone());
+                m.last_progress_at = Some(now);
+                m.last_heartbeat_at = Some(now);
+                if let Some(text) = self.cues.voice(
+                    "jobProgress",
+                    &Slots {
+                        agent: Some(&agent),
+                        step: Some(s),
+                        duration: Some(&duration),
+                        ..Default::default()
+                    },
+                ) {
+                    self.last_progress_spoken = Some(now);
+                    self.voice.say_deduped(
+                        text,
+                        Kind::Progress {
+                            job_id: job_id.to_string(),
+                        },
+                        None,
+                        Some(format!("progress:{job_id}:{s}")),
+                        interval,
+                    );
+                }
+                return;
+            }
+        }
+
+        // No new step: check heartbeat deadline.
+        let last_hb = m.last_heartbeat_at.unwrap_or(started_at);
+        if now.saturating_duration_since(last_hb) >= heartbeat {
+            if self.speak && !global_ok {
+                return;
+            }
+            m.last_heartbeat_at = Some(now);
+            m.last_progress_at = Some(now);
+            if self.speak
+                && let Some(text) = self.cues.voice(
+                    "jobHeartbeat",
+                    &Slots {
+                        agent: Some(&agent),
+                        duration: Some(&duration),
+                        ..Default::default()
+                    },
+                )
+            {
+                self.last_progress_spoken = Some(now);
+                self.voice.say_deduped(
+                    text,
+                    Kind::Progress {
+                        job_id: job_id.to_string(),
+                    },
+                    None,
+                    Some(format!("heartbeat:{job_id}")),
+                    heartbeat,
+                );
+            }
+        } else {
+            m.last_progress_at = Some(now);
+        }
     }
 
     /// Returns a talk turn to cancel: talk (or speech) was turned off mid-turn.
@@ -150,6 +341,11 @@ impl Front {
         self.speak = config.speak_replies;
         self.speak_while_playing = config.speak_while_playing;
         self.cues = Cues::from_config(config);
+        self.progress = config.progress_updates.clone();
+        if !self.progress.enabled {
+            self.voice.drop_progress();
+            self.active_step = None;
+        }
         self.talk_spec = config
             .harnesses
             .get(&config.talk.harness)
@@ -443,6 +639,11 @@ impl Front {
                         workspace,
                         command: Some((cmd.clone(), carry.clone())),
                         started: None,
+                        session_path: None,
+                        progress_in_flight: false,
+                        last_step_announced: None,
+                        last_progress_at: None,
+                        last_heartbeat_at: None,
                     },
                 );
             }
@@ -519,6 +720,11 @@ impl Front {
                         workspace,
                         command: None,
                         started: None,
+                        session_path: None,
+                        progress_in_flight: false,
+                        last_step_announced: None,
+                        last_progress_at: None,
+                        last_heartbeat_at: None,
                     },
                 );
                 let agent_cap = cues::capitalize(&self.router.display(&routed.harness));
@@ -611,6 +817,11 @@ impl Front {
                         workspace,
                         command: None,
                         started: None,
+                        session_path: None,
+                        progress_in_flight: false,
+                        last_step_announced: None,
+                        last_progress_at: None,
+                        last_heartbeat_at: None,
                     },
                 );
             }
@@ -824,6 +1035,8 @@ impl Front {
             }
             JobEvent::Expired { id } => {
                 let meta = self.meta.remove(&id);
+                self.voice.cancel_job(&id);
+                self.clear_active_step_for(&id);
                 self.context.job_done(&id);
                 let sid = id.clone();
                 store.send_terminal(move |s| {
@@ -968,6 +1181,7 @@ impl Front {
         notify: Notify,
     ) -> Option<String> {
         self.voice.cancel_job(&id);
+        self.clear_active_step_for(&id);
         self.context.job_done(&id);
         record(store, &id, &result, clean);
         let agent = self.router.display(&harness);

@@ -206,6 +206,19 @@ pub fn last_step(session: &str, workspace: &str, since: SystemTime) -> Option<St
     last_step_in(&pi_session(session, workspace)?, since)
 }
 
+/// Off-loop progress probe for a running job: reuses `cached_path` when present, otherwise resolves the Pi
+/// session file once, and reads the latest allowlisted step since `since`. Returns `(resolved_path, step)`.
+pub fn probe_step(
+    session: &str,
+    workspace: &str,
+    cached_path: Option<PathBuf>,
+    since: SystemTime,
+) -> (Option<PathBuf>, Option<String>) {
+    let path = cached_path.or_else(|| pi_session(session, workspace));
+    let step = path.as_deref().and_then(|p| last_step_in(p, since));
+    (path, step)
+}
+
 /// How much of the end of a session file is read.
 const TAIL_BYTES: u64 = 256 * 1024;
 

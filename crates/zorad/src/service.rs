@@ -137,6 +137,13 @@ impl Notifier {
                 continue;
             }
             self.next_id += 1;
+            let reason = match event {
+                ZoraEvent::CaptureDiscarded { reason } => Some(reason.as_str().to_string()),
+                ZoraEvent::JobFailed { reason, .. } if reason == "cancelled" => {
+                    Some("cancelled".into())
+                }
+                _ => None,
+            };
             let line = ToPlugin::Notify {
                 id: self.next_id,
                 kind: event.kind().as_str().into(),
@@ -145,6 +152,7 @@ impl Notifier {
                 job: event.job_id().map(String::from),
                 harness: event.harness().map(String::from),
                 banner,
+                reason,
             }
             .line();
             if p.tx.try_send(line).is_ok() {
@@ -346,6 +354,8 @@ pub async fn run(config: Config, opts: Options) -> i32 {
     let mut config_mtime = None;
     let mut last_config_check = Instant::now();
     let mut last_pause_check = Instant::now();
+    let mut last_progress_check = Instant::now();
+    let mut last_pushed_state: Option<(bool, bool, Option<String>)> = None;
     let failure_check = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut notices: HashMap<String, Instant> = HashMap::new();
     let mut shutting_down: Option<(Instant, HashSet<String>)> = None;
@@ -456,6 +466,14 @@ pub async fn run(config: Config, opts: Options) -> i32 {
                     None => vec![],
                 }
             }
+            Item::ProgressResult {
+                job_id,
+                session_path,
+                step,
+            } => {
+                front.on_progress_result(&job_id, session_path, step, Instant::now());
+                vec![]
+            }
             Item::Core(Input::Segment(s)) => {
                 front.heard_now();
                 coordinator.handle(Input::Segment(s), now)
@@ -473,6 +491,15 @@ pub async fn run(config: Config, opts: Options) -> i32 {
             } => {
                 if capabilities.iter().any(|c| c == "transcript") {
                     tracker.up(&id, Instant::now() + PAUSE_CONFIRM);
+                }
+                if capabilities.iter().any(|c| c == "status") {
+                    let state_line = ToPlugin::State {
+                        speak_replies: front.speak_enabled(),
+                        speech_available: front.speech_available(),
+                        active_step: front.active_step().map(String::from),
+                    }
+                    .line();
+                    let _ = tx.try_send(state_line);
                 }
                 plugins.insert(
                     id,
@@ -630,6 +657,57 @@ pub async fn run(config: Config, opts: Options) -> i32 {
                         &mut plugins,
                     ),
                 }
+            }
+        }
+        // Off-loop periodic progress probes for started worker jobs (rate-limited to once per second so
+        // hold-back/sync wake ticks never trigger extra filesystem scans).
+        if shutting_down.is_none() && last_progress_check.elapsed() >= Duration::from_secs(1) {
+            last_progress_check = Instant::now();
+            for probe in front.due_progress_probes(last_progress_check) {
+                let q = queue.clone();
+                tokio::spawn(async move {
+                    let (session_path, step) = if let Some(session) = probe.session {
+                        let ws = probe.workspace;
+                        let cached = probe.cached_path;
+                        let since = probe.since;
+                        tokio::task::spawn_blocking(move || {
+                            crate::status::probe_step(&session, &ws, cached, since)
+                        })
+                        .await
+                        .unwrap_or((None, None))
+                    } else {
+                        (None, None)
+                    };
+                    q.force(Item::ProgressResult {
+                        job_id: probe.job_id,
+                        session_path,
+                        step,
+                    });
+                });
+            }
+        }
+        // Push coalescible daemon state snapshot to `status`-capable plugins whenever applied speech state
+        // or the active step changes.
+        let current_state = (
+            front.speak_enabled(),
+            front.speech_available(),
+            front.active_step().map(String::from),
+        );
+        if shutting_down.is_none() && last_pushed_state.as_ref() != Some(&current_state) {
+            let line = ToPlugin::State {
+                speak_replies: current_state.0,
+                speech_available: current_state.1,
+                active_step: current_state.2.clone(),
+            }
+            .line();
+            let mut all_sent = true;
+            for p in plugins.values() {
+                if p.capabilities.iter().any(|c| c == "status") && p.tx.try_send(line.clone()).is_err() {
+                    all_sent = false;
+                }
+            }
+            if all_sent {
+                last_pushed_state = Some(current_state);
             }
         }
         // One voice, after any config reload so new settings apply first: say the next thing once nobody is
