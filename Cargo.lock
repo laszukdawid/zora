@@ -2788,7 +2788,7 @@ dependencies = [
 
 [[package]]
 name = "zora-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
  "rusqlite",
@@ -2802,7 +2802,7 @@ dependencies = [
 
 [[package]]
 name = "zora-linux"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "futures-util",
  "ksni",
@@ -2817,7 +2817,7 @@ dependencies = [
 
 [[package]]
 name = "zora-listen"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cpal",
  "hound",
@@ -2831,7 +2831,7 @@ dependencies = [
 
 [[package]]
 name = "zora-plugin"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "hound",
  "libc",
@@ -2842,7 +2842,7 @@ dependencies = [
 
 [[package]]
 name = "zora-windows"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde_json",
  "windows",
@@ -2853,7 +2853,7 @@ dependencies = [
 
 [[package]]
 name = "zorad"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "futures-util",
  "libc",
