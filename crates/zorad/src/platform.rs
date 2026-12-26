@@ -89,6 +89,13 @@ impl Platform {
         }
     }
 
+    /// Whether external media/video is actively playing on this machine (`zora-platform playing`).
+    pub fn is_playing(&self) -> bool {
+        self.command("playing")
+            .and_then(|mut c| run(&mut c, Duration::from_millis(350)))
+            .is_ok_and(|out| out.status.success())
+    }
+
     /// (app, title) of the windows on screen, the one in front first; none when they can't be had. Asked from the service loop, so it is given
     /// up on quickly.
     pub fn windows(&self) -> Vec<(String, String)> {

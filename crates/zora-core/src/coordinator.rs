@@ -207,9 +207,9 @@ impl Coordinator {
         let speaker = Speaker::of(seg.voice, self.voice.threshold);
         // A line too short to score can still finish the owner's own open command ("Do it, Zora").
         let unscored_in_command = speaker == Speaker::Unknown && self.detector.is_capturing();
-        let not_owner = self.voice.commands == "owner"
-            && ((speaker != Speaker::Me && !unscored_in_command)
-                || (self.voice.block_while_playing && seg.playback));
+        let playback_blocked = self.voice.block_while_playing && seg.playback;
+        let not_owner = playback_blocked
+            || (self.voice.commands == "owner" && speaker != Speaker::Me && !unscored_in_command);
         let mut outputs = match blocked {
             Some(reason) => self.detector.abort(reason),
             // Someone else talking over an open command is left out of it; while idle, their words also clear

@@ -16,6 +16,7 @@ fn main() {
                 (&[], "")
             };
             let mut commands: Vec<&str> = base_commands.to_vec();
+            commands.push("playing");
             if linux::say_ready() {
                 commands.push("say");
             }
@@ -149,9 +150,10 @@ mod linux {
     const EXIT_SKIPPED_PLAYING: i32 = 75;
 
     pub fn is_media_playing() -> bool {
-        runtime()
+        let mpris = runtime()
             .map(|rt| rt.block_on(zora_linux::mpris::is_media_playing()))
-            .unwrap_or(false)
+            .unwrap_or(false);
+        mpris || zora_linux::pw::is_standalone_player_running()
     }
 
     /// Becomes zora-speak, so stopping this program stops speech immediately.

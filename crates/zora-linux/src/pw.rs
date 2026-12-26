@@ -405,6 +405,137 @@ pub fn run(
     Ok(())
 }
 
+/// Standalone local media players that may not register an MPRIS2 D-Bus service (e.g. plain `mpv`/`ffplay`).
+/// Browsers are intentionally excluded here because they keep uncorked PipeWire streams open on silent tabs;
+/// browser playback is detected accurately via MPRIS2 (`mpris::is_media_playing`).
+const STANDALONE_PLAYERS: [&str; 7] = [
+    "mpv",
+    "ffplay",
+    "vlc",
+    "totem",
+    "celluloid",
+    "clapper",
+    "showtime",
+];
+
+/// Returns `true` if a standalone media player (`mpv`, `ffplay`, `vlc`, etc.) has a `Running` PipeWire
+/// `Stream/Output/Audio` node. Bounded to 200 ms.
+pub fn is_standalone_player_running() -> bool {
+    pw::init();
+    let Ok(mainloop) = pw::main_loop::MainLoopRc::new(None) else {
+        return false;
+    };
+    let Ok(context) = pw::context::ContextRc::new(&mainloop, None) else {
+        return false;
+    };
+    let Ok(core) = context.connect_rc(None) else {
+        return false;
+    };
+    let Ok(registry) = core.get_registry_rc() else {
+        return false;
+    };
+
+    let playing = Rc::new(std::cell::Cell::new(false));
+    let nodes: Rc<RefCell<HashMap<u32, (Node, NodeListener)>>> = Rc::default();
+    let phase = Rc::new(std::cell::Cell::new(0u8));
+    let target_seq = Rc::new(std::cell::Cell::new(0i32));
+
+    let _registry_listener = {
+        let reg = registry.clone();
+        let nodes = nodes.clone();
+        let playing = playing.clone();
+        let weak_loop = Rc::new(mainloop.downgrade());
+        registry
+            .add_listener_local()
+            .global(move |g| {
+                if g.type_ != ObjectType::Node {
+                    return;
+                }
+                let Some(props) = g.props else {
+                    return;
+                };
+                if props.get("media.class") != Some("Stream/Output/Audio") {
+                    return;
+                }
+                let bin = props
+                    .get("application.process.binary")
+                    .or_else(|| props.get("application.name"))
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let is_player = STANDALONE_PLAYERS.iter().any(|p| bin == *p)
+                    || matches!(props.get("media.role"), Some("Movie" | "Video" | "Music"));
+                if !is_player {
+                    return;
+                }
+                let Ok(node) = reg.bind::<Node, _>(g) else {
+                    return;
+                };
+                let playing = playing.clone();
+                let weak_loop = weak_loop.clone();
+                let listener = node
+                    .add_listener_local()
+                    .info(move |info| {
+                        if matches!(info.state(), NodeState::Running) {
+                            playing.set(true);
+                            if let Some(l) = weak_loop.upgrade() {
+                                l.quit();
+                            }
+                        }
+                    })
+                    .register();
+                nodes.borrow_mut().insert(g.id, (node, listener));
+            })
+            .register()
+    };
+
+    let _core_listener = {
+        let core_ref = core.clone();
+        let phase = phase.clone();
+        let target_seq = target_seq.clone();
+        let nodes = nodes.clone();
+        let weak_done = mainloop.downgrade();
+        let weak_err = mainloop.downgrade();
+        core.add_listener_local()
+            .done(move |_, seq| {
+                if seq.seq() != target_seq.get() {
+                    return;
+                }
+                if phase.get() == 0 && !nodes.borrow().is_empty() {
+                    phase.set(1);
+                    if let Ok(next) = core_ref.sync(0) {
+                        target_seq.set(next.seq());
+                        return;
+                    }
+                }
+                if let Some(l) = weak_done.upgrade() {
+                    l.quit();
+                }
+            })
+            .error(move |_, _, _, _| {
+                if let Some(l) = weak_err.upgrade() {
+                    l.quit();
+                }
+            })
+            .register()
+    };
+
+    let timer = {
+        let weak_loop = mainloop.downgrade();
+        mainloop.loop_().add_timer(move |_| {
+            if let Some(l) = weak_loop.upgrade() {
+                l.quit();
+            }
+        })
+    };
+    let _ = timer.update_timer(Some(Duration::from_millis(200)), None);
+
+    if let Ok(seq) = core.sync(0) {
+        target_seq.set(seq.seq());
+        mainloop.run();
+    }
+    playing.get()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
