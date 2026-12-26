@@ -1,9 +1,10 @@
 //! End-to-end tests against the real `zorad` binary with the scripted reference plugin.
 
 use serde_json::{Value, json};
-use std::io::Read;
+use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use zora_core::store::Store;
 
@@ -70,6 +71,22 @@ impl Env {
 
     fn start(&self, config: &Path) -> Child {
         self.start_with(config, &[])
+    }
+
+    fn start_daemon(&self, config: &Path) -> Daemon {
+        Daemon::new(self.start(config))
+    }
+
+    fn start_daemon_with(&self, config: &Path, vars: &[(&str, &str)]) -> Daemon {
+        Daemon::new(self.start_with(config, vars))
+    }
+
+    fn gate(&self, name: &str) -> PathBuf {
+        self.home.join(format!("gate-{name}"))
+    }
+
+    fn release(&self, name: &str) {
+        std::fs::write(self.gate(name), b"").unwrap();
     }
 
     fn start_with(&self, config: &Path, vars: &[(&str, &str)]) -> Child {
@@ -250,6 +267,85 @@ mod sys {
 
 use sys::alive;
 
+/// A running `zorad` whose stderr is drained live so tests can synchronize on plugin/core state
+/// instead of sleeping for fixed durations.
+struct Daemon {
+    child: Child,
+    log: Arc<(Mutex<String>, Condvar)>,
+    reader: Option<std::thread::JoinHandle<()>>,
+    stopped: bool,
+}
+
+impl Daemon {
+    fn new(mut child: Child) -> Daemon {
+        let log = Arc::new((Mutex::new(String::new()), Condvar::new()));
+        let stderr = child.stderr.take().expect("stderr piped");
+        let log_bg = log.clone();
+        let reader = std::thread::spawn(move || {
+            let mut r = std::io::BufReader::new(stderr);
+            let mut line = String::new();
+            while r.read_line(&mut line).unwrap_or(0) > 0 {
+                let (m, cv) = &*log_bg;
+                m.lock().unwrap().push_str(&line);
+                cv.notify_all();
+                line.clear();
+            }
+        });
+        Daemon {
+            child,
+            log,
+            reader: Some(reader),
+            stopped: false,
+        }
+    }
+
+    fn wait_log(&self, needle: &str, limit: Duration) {
+        self.wait_log_count(needle, 1, limit);
+    }
+
+    fn wait_log_count(&self, needle: &str, count: usize, limit: Duration) {
+        let (m, cv) = &*self.log;
+        let deadline = Instant::now() + limit;
+        let mut guard = m.lock().unwrap();
+        while guard.matches(needle).count() < count {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                panic!("timed out waiting for {count}x {needle:?} in stderr:\n{guard}");
+            };
+            let (g, res) = cv.wait_timeout(guard, rem).unwrap();
+            guard = g;
+            if res.timed_out() && guard.matches(needle).count() < count {
+                panic!("timed out waiting for {count}x {needle:?} in stderr:\n{guard}");
+            }
+        }
+    }
+
+    fn stop(mut self) -> (Option<i32>, String) {
+        self.stopped = true;
+        sys::stop(self.child.id());
+        let status = wait_for(Duration::from_secs(15), || {
+            self.child.try_wait().ok().flatten()
+        });
+        if status.is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        if let Some(r) = self.reader.take() {
+            let _ = r.join();
+        }
+        let err = self.log.0.lock().unwrap().clone();
+        (status.and_then(|s| s.code()), err)
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        if !self.stopped {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
 fn term_and_collect(mut child: Child) -> (Option<i32>, String) {
     sys::stop(child.id());
     let status = wait_for(Duration::from_secs(15), || child.try_wait().ok().flatten());
@@ -329,7 +425,7 @@ fn an_agent_on_the_login_shells_path_is_found() {
     let done = wait_for(Duration::from_secs(20), || {
         env.commands()
             .into_iter()
-            .find(|c| c.2 != "queued" && c.2 != "running")
+            .find(|c| c.2 == "succeeded" || c.2 == "failed")
     });
     let (_, err) = term_and_collect(child);
     let (_, _, state, summary) =
@@ -355,21 +451,27 @@ impl Env {
 fn nothing_is_heard_while_paused_and_resume_listens_again() {
     let env = Env::new();
     env.zorad(&["pause"]);
+    let g_secret = env.gate("secret").display().to_string();
+    let g_hi = env.gate("hi").display().to_string();
     let cfg = env.config(
         json!([
-            {"delayMs": 3500, "say": "Hey Zora, secret. Do it, Zora.", "durMs": 300},
-            {"delayMs": 5500, "say": "Hey Zora, say hi. Do it, Zora.", "durMs": 300}
+            {"waitFile": g_secret, "say": "Hey Zora, secret. Do it, Zora.", "durMs": 300, "tag": "secret"},
+            {"waitFile": g_hi, "delayMs": 2500, "say": "Hey Zora, say hi. Do it, Zora.", "durMs": 300}
         ]),
         sh("echo \"ran: $1\"", &["ran"]),
     );
-    let child = env.start(&cfg);
-    // Resume between the two sentences.
-    std::thread::sleep(Duration::from_millis(4500));
+    let daemon = env.start_daemon(&cfg);
+    daemon.wait_log("listening=false", Duration::from_secs(15));
+    daemon.wait_log("pause confirmed=true", Duration::from_secs(15));
+    env.release("secret");
+    daemon.wait_log("step=secret", Duration::from_secs(15));
     env.zorad(&["resume"]);
+    daemon.wait_log("listening=true", Duration::from_secs(15));
+    env.release("hi");
     let done = wait_for(Duration::from_secs(20), || {
         env.commands().into_iter().find(|c| c.2 == "succeeded")
     });
-    let (_, err) = term_and_collect(child);
+    let (_, err) = daemon.stop();
     assert!(
         err.contains("listening=false") && err.contains("listening=true"),
         "plugin was not told about the pause; stderr:\n{err}"
@@ -398,22 +500,28 @@ fn nothing_is_heard_while_paused_and_resume_listens_again() {
 fn dictated_command_never_runs() {
     let env = Env::new();
     let cfg = env.config(
-        json!([{"delayMs": 3500, "began": true}, {"delayMs": 300, "say": "Hey Zora delete it. Do it Zora.", "durMs": 200}, {"delayMs": 300, "ended": true}]),
+        json!([
+            {"delayMs": 2500, "began": true},
+            {"delayMs": 300, "say": "Hey Zora delete it. Do it Zora.", "durMs": 200},
+            {"delayMs": 300, "ended": true, "tag": "done"}
+        ]),
         sh("echo ran", &["print", "ran"]),
     );
-    let child = env.start(&cfg);
-    std::thread::sleep(Duration::from_secs(7));
-    let (_, err) = term_and_collect(child);
+    let daemon = env.start_daemon(&cfg);
+    daemon.wait_log("step=done", Duration::from_secs(15));
+    let stored = wait_for(Duration::from_secs(10), || {
+        let mut s = Store::open(&env.db(), true).ok()?;
+        let segs = s.segments_since(0.0);
+        (!segs.is_empty()).then_some(segs)
+    });
+    let (_, err) = daemon.stop();
     assert!(
         env.commands().is_empty(),
         "a dictated command was recorded; stderr:\n{err}"
     );
-    let mut s = Store::open(&env.db(), true).unwrap();
+    let segs = stored.unwrap_or_else(|| panic!("segment was never stored; stderr:\n{err}"));
     assert_eq!(
-        s.segments_since(0.0)
-            .iter()
-            .map(|x| x.kind.as_str())
-            .collect::<Vec<_>>(),
+        segs.iter().map(|x| x.kind.as_str()).collect::<Vec<_>>(),
         ["dictation"]
     );
 }
@@ -499,14 +607,14 @@ fn guard_killed_mid_job_is_cleaned_by_the_core() {
 fn protocol_violation_restarts_the_plugin() {
     let env = Env::new();
     let cfg = env.config(
-        json!([{"delayMs": 300, "raw": "{not json"}]),
+        json!([{"delayMs": 200, "raw": "{not json"}]),
         sh("echo ok", &["print", "ok"]),
     );
-    let child = env.start(&cfg);
-    std::thread::sleep(Duration::from_secs(4));
-    let (code, err) = term_and_collect(child);
-    assert!(err.contains("malformed message"), "{err}");
+    let daemon = env.start_daemon(&cfg);
     // Restarted at least once with a new generation (1 s backoff).
+    daemon.wait_log_count("failed: malformed message", 2, Duration::from_secs(15));
+    let (code, err) = daemon.stop();
+    assert!(err.contains("malformed message"), "{err}");
     assert!(
         err.matches("failed: malformed message").count() >= 2,
         "{err}"
@@ -522,13 +630,24 @@ fn protocol_violation_restarts_the_plugin() {
 fn dictation_already_running_at_connect_is_suppressed() {
     let env = Env::new();
     let cfg = env.config_with(
-        json!([{"delayMs": 3500, "say": "Hey Zora delete it. Do it Zora.", "durMs": 500}, {"delayMs": 100, "quietEnd": true}]),
+        json!([
+            {"delayMs": 2500, "say": "Hey Zora delete it. Do it Zora.", "durMs": 500},
+            {"delayMs": 100, "quietEnd": true, "tag": "done"}
+        ]),
         sh("echo ran", &["print", "ran"]),
         json!({"capturingAtStart": true}),
     );
-    let child = env.start(&cfg);
-    std::thread::sleep(Duration::from_secs(8));
-    let (_, err) = term_and_collect(child);
+    let daemon = env.start_daemon(&cfg);
+    daemon.wait_log("step=done", Duration::from_secs(15));
+    let stored = wait_for(Duration::from_secs(10), || {
+        let mut s = Store::open(&env.db(), true).ok()?;
+        let segs = s.segments_since(0.0);
+        segs.iter()
+            .any(|x| x.text.contains("delete it"))
+            .then_some(segs)
+    });
+    let (_, err) = daemon.stop();
+    assert!(stored.is_some(), "segment was never stored:\n{err}");
     assert!(
         env.commands().is_empty(),
         "command ran during a dictation that predates the connection:\n{err}"
@@ -538,10 +657,16 @@ fn dictation_already_running_at_connect_is_suppressed() {
 #[test]
 fn sequence_gap_drops_the_connection() {
     let env = Env::new();
-    let cfg = env.config(json!([{"delayMs": 3000, "skipSeq": true}, {"delayMs": 500, "say": "Hey Zora x. Do it Zora.", "durMs": 300}]), sh("echo ran", &["print", "ran"]));
-    let child = env.start(&cfg);
-    std::thread::sleep(Duration::from_secs(6));
-    let (_, err) = term_and_collect(child);
+    let cfg = env.config(
+        json!([
+            {"delayMs": 500, "skipSeq": true},
+            {"delayMs": 200, "say": "Hey Zora x. Do it Zora.", "durMs": 300}
+        ]),
+        sh("echo ran", &["print", "ran"]),
+    );
+    let daemon = env.start_daemon(&cfg);
+    daemon.wait_log("sequence violation", Duration::from_secs(15));
+    let (_, err) = daemon.stop();
     assert!(err.contains("sequence violation"), "{err}");
     assert!(env.commands().is_empty(), "{err}");
 }
@@ -609,17 +734,25 @@ fn dictation_survives_a_monitor_health_flap() {
     let env = Env::new();
     let cfg = env.config_with(
         json!([
-            {"delayMs": 3000, "healthNow": false},
+            {"delayMs": 2500, "healthNow": false},
             {"delayMs": 500, "healthNow": true},
-            {"delayMs": 3500, "say": "Hey Zora delete it. Do it Zora.", "durMs": 500},
-            {"delayMs": 100, "quietEnd": true}
+            {"delayMs": 2500, "say": "Hey Zora delete it. Do it Zora.", "durMs": 500},
+            {"delayMs": 100, "quietEnd": true, "tag": "done"}
         ]),
         sh("echo ran", &["print", "ran"]),
         json!({"capturingAtStart": true}),
     );
-    let child = env.start(&cfg);
-    std::thread::sleep(Duration::from_secs(10));
-    let (_, err) = term_and_collect(child);
+    let daemon = env.start_daemon(&cfg);
+    daemon.wait_log("step=done", Duration::from_secs(15));
+    let stored = wait_for(Duration::from_secs(10), || {
+        let mut s = Store::open(&env.db(), true).ok()?;
+        let segs = s.segments_since(0.0);
+        segs.iter()
+            .any(|x| x.text.contains("delete it"))
+            .then_some(segs)
+    });
+    let (_, err) = daemon.stop();
+    assert!(stored.is_some(), "segment was never stored:\n{err}");
     assert!(
         env.commands().is_empty(),
         "dictated command ran after a health flap:\n{err}"
@@ -775,12 +908,13 @@ fn shutdown_is_prompt_while_the_store_is_stalled() {
 #[test]
 fn a_name_added_while_running_works_without_restart() {
     let env = Env::new();
+    let gate = env.gate("say").display().to_string();
     let cfg = env.config(
-        json!([{"delayMs": 6000, "say": "Hey Jarvis, say hi. Do it, Jarvis.", "durMs": 800}]),
+        json!([{"waitFile": gate, "delayMs": 2500, "say": "Hey Jarvis, say hi. Do it, Jarvis.", "durMs": 800}]),
         sh("echo \"ran: $1\"", &["ran"]),
     );
-    let child = env.start(&cfg);
-    std::thread::sleep(Duration::from_secs(2));
+    let daemon = env.start_daemon(&cfg);
+    daemon.wait_log("listening=true", Duration::from_secs(15));
     let out = env
         .cmd()
         .args(["names", "add", "Jarvis", "--config"])
@@ -792,10 +926,12 @@ fn a_name_added_while_running_works_without_restart() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    daemon.wait_log("config reloaded", Duration::from_secs(15));
+    env.release("say");
     let done = wait_for(Duration::from_secs(20), || {
         env.commands().into_iter().find(|c| c.2 == "succeeded")
     });
-    let (_, err) = term_and_collect(child);
+    let (_, err) = daemon.stop();
     assert!(err.contains("config reloaded"), "{err}");
     assert_eq!(done.map(|c| c.1).as_deref(), Some("say hi"), "{err}");
 }
@@ -851,11 +987,13 @@ fn stop_it_by_voice_cancels_the_running_job() {
 fn jobs_cancel_stops_the_harness_gracefully_and_records_it() {
     let env = Env::new();
     let marker = env.home.join("stopped");
+    let ready = env.home.join("ready");
     let m = marker.display().to_string();
+    let r = ready.display().to_string();
     let cfg = env.config(
         json!([{"delayMs": 3500, "say": "Hey Zora, long job. Do it, Zora.", "durMs": 500}]),
         sh(
-            &format!("trap 'echo stopped > {m}; exit 0' TERM; sleep 60 & wait"),
+            &format!("trap 'echo stopped > {m}; exit 0' TERM; echo ready > {r}; sleep 60 & wait"),
             &["graceful", &m],
         ),
     );
@@ -864,8 +1002,15 @@ fn jobs_cancel_stops_the_harness_gracefully_and_records_it() {
         let j = env.jobs().into_iter().next()?;
         (j.status == "running").then_some(j.id)
     });
-    // The harness needs a moment to set up its handler after it starts.
-    std::thread::sleep(Duration::from_millis(1500));
+    // Wait until the harness has installed its signal handler.
+    if cfg!(unix) {
+        assert!(
+            wait_for(Duration::from_secs(10), || ready.exists().then_some(())).is_some(),
+            "harness never signalled readiness"
+        );
+    } else {
+        std::thread::sleep(Duration::from_millis(1500));
+    }
     let out = id
         .as_ref()
         .map(|id| env.cmd().args(["jobs", "cancel", id]).output().unwrap());
@@ -894,12 +1039,13 @@ fn jobs_cancel_stops_the_harness_gracefully_and_records_it() {
 #[test]
 fn a_new_project_folder_applies_without_restart() {
     let env = Env::new();
+    let gate = env.gate("say").display().to_string();
     let cfg = env.config(
-        json!([{"delayMs": 6000, "say": "Hey Zora, where. Do it, Zora.", "durMs": 800}]),
+        json!([{"waitFile": gate, "delayMs": 2500, "say": "Hey Zora, where. Do it, Zora.", "durMs": 800}]),
         sh("pwd", &["pwd"]),
     );
-    let child = env.start(&cfg);
-    std::thread::sleep(Duration::from_secs(2));
+    let daemon = env.start_daemon(&cfg);
+    daemon.wait_log("listening=true", Duration::from_secs(15));
     let other = env.home.join("other");
     std::fs::create_dir_all(&other).unwrap();
     let change = json!({"workspace": other}).to_string();
@@ -914,10 +1060,12 @@ fn a_new_project_folder_applies_without_restart() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    daemon.wait_log("config reloaded", Duration::from_secs(15));
+    env.release("say");
     let done = wait_for(Duration::from_secs(20), || {
         env.commands().into_iter().find(|c| c.2 == "succeeded")
     });
-    let (_, err) = term_and_collect(child);
+    let (_, err) = daemon.stop();
     let summary = done.and_then(|c| c.3).unwrap_or_default();
     let ran_in = std::fs::canonicalize(summary.trim()).unwrap_or_default();
     assert_eq!(ran_in, std::fs::canonicalize(&other).unwrap(), "{err}");
@@ -926,12 +1074,13 @@ fn a_new_project_folder_applies_without_restart() {
 #[test]
 fn a_custom_agent_chosen_in_settings_applies_without_restart() {
     let env = Env::new();
+    let gate = env.gate("say").display().to_string();
     let cfg = env.config(
-        json!([{"delayMs": 6000, "say": "Hey Zora, say hi. Do it, Zora.", "durMs": 800}]),
+        json!([{"waitFile": gate, "delayMs": 2500, "say": "Hey Zora, say hi. Do it, Zora.", "durMs": 800}]),
         sh("echo old", &["print", "old"]),
     );
-    let child = env.start(&cfg);
-    std::thread::sleep(Duration::from_secs(2));
+    let daemon = env.start_daemon(&cfg);
+    daemon.wait_log("listening=true", Duration::from_secs(15));
     let (exe, args) = sh("echo \"ran: $1\"", &["ran"]).command();
     // The settings place the prompt themselves when the command leaves it out.
     let args: Vec<String> = args.into_iter().filter(|a| a != "{prompt}").collect();
@@ -948,10 +1097,12 @@ fn a_custom_agent_chosen_in_settings_applies_without_restart() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    daemon.wait_log("config reloaded", Duration::from_secs(15));
+    env.release("say");
     let done = wait_for(Duration::from_secs(20), || {
         env.commands().into_iter().find(|c| c.2 == "succeeded")
     });
-    let (_, err) = term_and_collect(child);
+    let (_, err) = daemon.stop();
     let summary = done.and_then(|c| c.3).unwrap_or_default();
     assert!(summary.starts_with("ran: "), "{summary:?}\n{err}");
 }
@@ -960,22 +1111,24 @@ fn a_custom_agent_chosen_in_settings_applies_without_restart() {
 fn speech_from_the_pause_that_arrives_after_resume_is_dropped() {
     let env = Env::new();
     env.zorad(&["pause"]);
+    let gate = env.gate("resumed").display().to_string();
     let cfg = env.config(
         json!([
-            // Spoken at about 2.7-3 s after the plugin starts, while paused (resume comes at 6 s, leaving room for a
-            // slow start under load); delivered at 10 s, after the resume.
-            {"delayMs": 10000, "say": "Hey Zora, secret. Do it, Zora.", "durMs": 300, "agoMs": 7000},
-            {"delayMs": 1000, "say": "Hey Zora, say hi. Do it, Zora.", "durMs": 300}
+            // Spoken 5 s ago (while paused), delivered right after resume.
+            {"waitFile": gate, "say": "Hey Zora, secret. Do it, Zora.", "durMs": 300, "agoMs": 5000},
+            {"delayMs": 2500, "say": "Hey Zora, say hi. Do it, Zora.", "durMs": 300}
         ]),
         sh("echo \"ran: $1\"", &["ran"]),
     );
-    let child = env.start(&cfg);
-    std::thread::sleep(Duration::from_millis(3500));
+    let daemon = env.start_daemon(&cfg);
+    daemon.wait_log("pause confirmed=true", Duration::from_secs(15));
     env.zorad(&["resume"]);
+    daemon.wait_log("listening=true", Duration::from_secs(15));
+    env.release("resumed");
     let done = wait_for(Duration::from_secs(20), || {
         env.commands().into_iter().find(|c| c.2 == "succeeded")
     });
-    let (_, err) = term_and_collect(child);
+    let (_, err) = daemon.stop();
     let commands = env.commands();
     assert!(
         done.is_some(),
@@ -1140,18 +1293,21 @@ fn a_workspace_edit_for_another_harness_is_refused() {
 #[test]
 fn live_text_from_before_a_pause_does_not_notify_after_resume() {
     let env = Env::new();
+    let gate = env.gate("partial").display().to_string();
     let cfg = env.config(
         // Tagged with epoch 1 (before the pause), delivered after the resume (epoch 3).
-        json!([{"delayMs": 7000, "partial": "Hey Nova", "epoch": 1}]),
+        json!([{"waitFile": gate, "partial": "Hey Nova", "epoch": 1, "tag": "sent_partial"}]),
         sh("echo ran", &["print", "ran"]),
     );
-    let child = env.start(&cfg);
-    std::thread::sleep(Duration::from_millis(1500));
+    let daemon = env.start_daemon(&cfg);
+    daemon.wait_log("listening=true epoch=1", Duration::from_secs(15));
     env.zorad(&["pause"]);
-    std::thread::sleep(Duration::from_millis(2000));
+    daemon.wait_log("pause confirmed=true", Duration::from_secs(15));
     env.zorad(&["resume"]);
-    std::thread::sleep(Duration::from_millis(6000));
-    let (_, err) = term_and_collect(child);
+    daemon.wait_log("listening=true epoch=3", Duration::from_secs(15));
+    env.release("partial");
+    daemon.wait_log("step=sent_partial", Duration::from_secs(15));
+    let (_, err) = daemon.stop();
     assert!(err.contains("listening=true epoch=3"), "{err}");
     assert!(err.contains("pause confirmed=true"), "{err}");
     assert!(!err.contains("notify kind=captureStarted"), "{err}");
@@ -1160,21 +1316,29 @@ fn live_text_from_before_a_pause_does_not_notify_after_resume() {
 #[test]
 fn a_plugin_without_pause_support_is_stopped_while_paused_and_restarted_on_resume() {
     let env = Env::new();
+    let gate = env.gate("say").display().to_string();
     let cfg = env.config_with(
-        // Each connection replays the script: the first is stopped before speaking, the restarted one speaks.
-        json!([{"delayMs": 6000, "say": "Hey Zora, say hi. Do it, Zora.", "durMs": 800}]),
+        // Each connection replays the script: the first is stopped before the gate opens, the restarted one speaks
+        // once its dictation coverage window (pad 1 s + 1 s) has elapsed past start_ns (3.2 s - 0.8 s = 2.4 s).
+        json!([{"waitFile": gate, "delayMs": 3200, "say": "Hey Zora, say hi. Do it, Zora.", "durMs": 800}]),
         sh("echo \"ran: $1\"", &["ran"]),
         json!({"listeningCapability": false}),
     );
-    let child = env.start(&cfg);
-    std::thread::sleep(Duration::from_millis(1000));
+    let daemon = env.start_daemon(&cfg);
+    daemon.wait_log("listening=true epoch=1 ", Duration::from_secs(15));
     env.zorad(&["pause"]);
-    std::thread::sleep(Duration::from_millis(5000));
+    daemon.wait_log(
+        "plugin script can't confirm its microphone is off",
+        Duration::from_secs(15),
+    );
+    daemon.wait_log("pause confirmed=true", Duration::from_secs(15));
     env.zorad(&["resume"]);
+    daemon.wait_log_count("listening=true epoch=1 ", 2, Duration::from_secs(15));
+    env.release("say");
     let done = wait_for(Duration::from_secs(25), || {
         env.commands().into_iter().find(|c| c.2 == "succeeded")
     });
-    let (_, err) = term_and_collect(child);
+    let (_, err) = daemon.stop();
     assert!(
         err.contains("plugin script can't confirm its microphone is off"),
         "{err}"
@@ -1204,13 +1368,13 @@ fn a_late_confirmation_clears_pause_not_confirmed() {
         sh("true", &["print", "ok"]),
         json!({"confirmDelayMs": 6500}),
     );
-    let child = env.start(&cfg);
-    std::thread::sleep(Duration::from_millis(1500));
+    let daemon = env.start_daemon(&cfg);
+    daemon.wait_log("listening=true epoch=1 ", Duration::from_secs(15));
     env.zorad(&["pause"]);
-    std::thread::sleep(Duration::from_millis(9000));
+    daemon.wait_log("pause confirmed=true", Duration::from_secs(15));
     env.zorad(&["resume"]);
-    std::thread::sleep(Duration::from_millis(2000));
-    let (_, err) = term_and_collect(child);
+    daemon.wait_log("listening=true epoch=3 ", Duration::from_secs(15));
+    let (_, err) = daemon.stop();
     in_order(
         &err,
         &[
@@ -1232,16 +1396,19 @@ fn a_late_confirmation_clears_pause_not_confirmed() {
 #[test]
 fn a_microphone_reopened_while_paused_unconfirms_the_pause() {
     let env = Env::new();
+    let gate = env.gate("reopen").display().to_string();
     let cfg = env.config(
-        json!([{"delayMs": 6000, "mic": true}]),
+        json!([{"waitFile": gate, "mic": true}]),
         sh("true", &["print", "ok"]),
     );
-    let child = env.start(&cfg);
-    std::thread::sleep(Duration::from_millis(1500));
+    let daemon = env.start_daemon(&cfg);
+    daemon.wait_log("listening=true epoch=1 ", Duration::from_secs(15));
     env.zorad(&["pause"]);
-    std::thread::sleep(Duration::from_millis(7000));
-    let (_, err) = term_and_collect(child);
+    daemon.wait_log("pause confirmed=true", Duration::from_secs(15));
+    env.release("reopen");
     // Confirmed, reopened (reported at once), then closed again when the plugin is stopped and reaped.
+    daemon.wait_log_count("pause confirmed=true", 2, Duration::from_secs(15));
+    let (_, err) = daemon.stop();
     in_order(
         &err,
         &[
@@ -1261,15 +1428,14 @@ fn a_plugin_that_never_confirms_a_pause_is_stopped_and_reported() {
         sh("true", &["print", "ok"]),
         json!({"confirmPause": false}),
     );
-    let child = env.start(&cfg);
-    std::thread::sleep(Duration::from_millis(1500));
+    let daemon = env.start_daemon(&cfg);
+    daemon.wait_log("listening=true epoch=1 ", Duration::from_secs(15));
     env.zorad(&["pause"]);
-    // The 8 s stop deadline, plus up to a second to notice the pause and time to reap.
-    std::thread::sleep(Duration::from_millis(11000));
+    // Reported at 5 s; stopped on the plugin's own 8 s deadline, and the verified reap confirms the pause.
+    daemon.wait_log("pause confirmed=true", Duration::from_secs(20));
     env.zorad(&["resume"]);
-    std::thread::sleep(Duration::from_millis(3000));
-    let (_, err) = term_and_collect(child);
-    // Reported at 5 s; stopped on the plugin's own deadline, and the verified reap confirms the pause.
+    daemon.wait_log_count("listening=true epoch=1 ", 2, Duration::from_secs(15));
+    let (_, err) = daemon.stop();
     in_order(
         &err,
         &[
@@ -1822,14 +1988,14 @@ fn status_is_answered_without_a_model_and_zoras_own_voice_is_ignored() {
         sh("sleep 9; echo reviewed", &[]),
     );
     edit_config(&cfg, |doc| doc["speakReplies"] = json!(true));
-    let child = env.start_with(&cfg, &[("ZORA_PLATFORM", say.to_str().unwrap())]);
+    let daemon = env.start_daemon_with(&cfg, &[("ZORA_PLATFORM", say.to_str().unwrap())]);
     let answered = wait_for(Duration::from_secs(30), || {
         std::fs::read_to_string(&said)
             .ok()
             .filter(|s| s.contains("has been on"))
     });
-    std::thread::sleep(Duration::from_secs(3));
-    let (_, err) = term_and_collect(child);
+    daemon.wait_log("own voice dropped", Duration::from_secs(15));
+    let (_, err) = daemon.stop();
     let text = answered.unwrap_or_else(|| panic!("nothing said; stderr:\n{err}"));
     assert!(
         text.contains("has been on \"review the code\" for"),
@@ -2088,7 +2254,7 @@ fn a_full_desktop_lane_rejects_instead_of_using_a_worker() {
         doc["desktopLane"] =
             json!({"command": ["/bin/sh", "-c", "sleep 6; echo shown", "zora", "{prompt}"]});
     });
-    let child = env.start(&cfg);
+    let daemon = env.start_daemon(&cfg);
     let full = wait_for(Duration::from_secs(30), || {
         let rows = env.commands();
         (rows
@@ -2098,8 +2264,8 @@ fn a_full_desktop_lane_rejects_instead_of_using_a_worker() {
             >= 1)
             .then_some(rows)
     });
-    std::thread::sleep(Duration::from_secs(1));
-    let (_, err) = term_and_collect(child);
+    daemon.wait_log("desktop lane full or closed", Duration::from_secs(15));
+    let (_, err) = daemon.stop();
     let rows = full.unwrap_or_else(|| panic!("commands: {:?}; stderr:\n{err}", env.commands()));
     assert!(err.contains("desktop lane full or closed"), "{err}");
     let workers: Vec<_> = rows.iter().filter(|c| !c.0.starts_with("desk-")).collect();
@@ -2126,15 +2292,18 @@ fn stop_everything_also_stops_a_command_still_with_the_desktop_helper() {
         doc["desktopLane"] =
             json!({"command": ["/bin/sh", "-c", "sleep 4; exit 3", "zora", "{prompt}"]});
     });
-    let child = env.start(&cfg);
+    let daemon = env.start_daemon(&cfg);
     let passed = wait_for(Duration::from_secs(30), || {
         let rows = env.commands();
         rows.iter()
             .any(|c| c.0.starts_with("desk-") && c.2 == "passed")
             .then_some(())
     });
-    std::thread::sleep(Duration::from_secs(2));
-    let (_, err) = term_and_collect(child);
+    daemon.wait_log(
+        "a desktop try won't go on to a worker",
+        Duration::from_secs(15),
+    );
+    let (_, err) = daemon.stop();
     let rows = env.commands();
     assert!(passed.is_some(), "commands: {rows:?}; stderr:\n{err}");
     assert!(

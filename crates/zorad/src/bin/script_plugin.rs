@@ -107,6 +107,7 @@ fn main() {
         return;
     }
     out.raw(&json!({"t": "ready", "protocol": 1, "generation": generation, "capabilities": caps, "clock": CLOCK_DOMAIN, "now_ns": now_ns()}).to_string());
+    eprintln!("plugin ready generation={generation}");
     // "capturingAtStart": a dictation already running when this connection starts (no `began` is sent).
     let capturing = Arc::new(Mutex::new(
         config["capturingAtStart"].as_bool().unwrap_or(false),
@@ -135,7 +136,16 @@ fn main() {
         let steps = config["steps"].as_array().cloned().unwrap_or_default();
         std::thread::spawn(move || {
             for step in steps {
-                std::thread::sleep(Duration::from_millis(step["delayMs"].as_u64().unwrap_or(0)));
+                if let Some(gate) = step["waitFile"].as_str() {
+                    let path = std::path::Path::new(gate);
+                    while !path.exists() {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+                let delay = step["delayMs"].as_u64().unwrap_or(0);
+                if delay > 0 {
+                    std::thread::sleep(Duration::from_millis(delay));
+                }
                 if let Some(text) = step["say"].as_str() {
                     let end = now_ns() - step["agoMs"].as_i64().unwrap_or(0) * MILLI;
                     let start = end - step["durMs"].as_i64().unwrap_or(1000) * MILLI;
@@ -171,6 +181,9 @@ fn main() {
                     out.seq.fetch_add(1, Ordering::SeqCst);
                 } else if let Some(code) = step["exit"].as_i64() {
                     std::process::exit(code as i32);
+                }
+                if let Some(tag) = step["tag"].as_str() {
+                    eprintln!("step={tag}");
                 }
             }
         });
