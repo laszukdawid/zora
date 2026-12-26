@@ -1,0 +1,399 @@
+//! Offline neural text-to-speech (`zora-speak`) using sherpa-onnx Kokoro int8 and cpal playback.
+//! Reads UTF-8 text from stdin, synthesizes locally, and plays through the default audio output.
+//! `zora-speak setup` downloads and verifies the Kokoro int8 model and English lexicon.
+
+#[cfg(any(target_os = "linux", windows))]
+mod imp {
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    use cpal::{FromSample, SampleFormat, SizedSample};
+    use sha2::{Digest, Sha256};
+    use sherpa_onnx::{
+        GenerationConfig, OfflineTts, OfflineTtsConfig, OfflineTtsKokoroModelConfig,
+        OfflineTtsModelConfig,
+    };
+    use std::io::Read;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    pub const MODEL: &str = "kokoro-int8-en-v0_19";
+    const ARCHIVE_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-en-v0_19.tar.bz2";
+    const ARCHIVE_SHA256: &str = "c9f0dd393615805b0bab050c340834d5e684e732aec91c0e860cd30e982c08bd";
+    const LEXICON_URL: &str =
+        "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/lexicon-en-us.txt";
+    const LEXICON_SHA256: &str = "8b67ae549a465eee78f92ecb74644ad90c3c58ce65f19c68baf85878a10ef73a";
+    const MODEL_FILES: [&str; 3] = ["model.int8.onnx", "voices.bin", "tokens.txt"];
+    const LEXICON_FILE: &str = "lexicon-en-us.txt";
+
+    pub fn model_dir() -> PathBuf {
+        if let Some(p) = std::env::var_os("ZORA_TTS_MODEL")
+            && !p.is_empty()
+        {
+            return PathBuf::from(p);
+        }
+        #[cfg(not(windows))]
+        let base = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home().join(".local/share"))
+            .join("zora/models");
+        #[cfg(windows)]
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home().join("AppData").join("Local"))
+            .join("Zora")
+            .join("models");
+        base.join(MODEL)
+    }
+
+    fn home() -> PathBuf {
+        #[cfg(windows)]
+        if let Some(p) = std::env::var_os("USERPROFILE") {
+            return PathBuf::from(p);
+        }
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    pub fn ready(dir: &Path) -> bool {
+        MODEL_FILES
+            .iter()
+            .chain(std::iter::once(&LEXICON_FILE))
+            .all(|f| dir.join(f).is_file())
+    }
+
+    fn sha256_file(path: &Path) -> Result<String, String> {
+        let mut f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut h = Sha256::new();
+        let mut buf = [0u8; 65536];
+        loop {
+            let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            h.update(&buf[..n]);
+        }
+        Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    }
+
+    fn download(url: &str, dest: &Path, expected_sha256: &str) -> Result<(), String> {
+        let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
+        let status = Command::new(curl)
+            .args(["-fsSL", "--retry", "3", "-o"])
+            .arg(dest)
+            .arg(url)
+            .status()
+            .map_err(|e| format!("cannot run {curl}: {e}"))?;
+        if !status.success() {
+            return Err(format!("download failed for {url} ({status})"));
+        }
+        let got = sha256_file(dest)?;
+        if got != expected_sha256 {
+            return Err(format!(
+                "SHA-256 mismatch for {}: expected {expected_sha256}, got {got}",
+                dest.display()
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn setup(force: bool) -> Result<(), String> {
+        let dest = model_dir();
+        if !force && ready(&dest) {
+            println!("TTS model already installed at {}", dest.display());
+            return Ok(());
+        }
+        let parent = dest
+            .parent()
+            .ok_or_else(|| format!("invalid model path: {}", dest.display()))?;
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+
+        let tmp = parent.join(format!(".{MODEL}.setup.{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+
+        let res = (|| -> Result<(), String> {
+            let archive = tmp.join(format!("{MODEL}.tar.bz2"));
+            let lexicon = tmp.join(LEXICON_FILE);
+            eprintln!("Downloading {MODEL} (~99 MB)...");
+            download(ARCHIVE_URL, &archive, ARCHIVE_SHA256)?;
+            eprintln!("Downloading {LEXICON_FILE} (~6 MB)...");
+            download(LEXICON_URL, &lexicon, LEXICON_SHA256)?;
+
+            let tar = if cfg!(windows) { "tar.exe" } else { "tar" };
+            let mut cmd = Command::new(tar);
+            cmd.arg("-xjf").arg(&archive).arg("-C").arg(&tmp);
+            for f in MODEL_FILES {
+                cmd.arg(format!("{MODEL}/{f}"));
+            }
+            let status = cmd.status().map_err(|e| format!("cannot run {tar}: {e}"))?;
+            if !status.success() {
+                return Err(format!("failed to extract {MODEL} ({status})"));
+            }
+
+            let extracted = tmp.join(MODEL);
+            std::fs::rename(&lexicon, extracted.join(LEXICON_FILE))
+                .map_err(|e| format!("cannot place {LEXICON_FILE}: {e}"))?;
+            if !ready(&extracted) {
+                return Err("extracted archive is missing required model files".into());
+            }
+
+            if dest.exists() {
+                std::fs::remove_dir_all(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+            }
+            std::fs::rename(&extracted, &dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+            Ok(())
+        })();
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        res?;
+        println!("Installed TTS model at {}", dest.display());
+        Ok(())
+    }
+
+    fn resample_linear(samples: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
+        if samples.is_empty() || from_rate == to_rate || from_rate == 0 || to_rate == 0 {
+            return samples.to_vec();
+        }
+        let ratio = from_rate as f64 / to_rate as f64;
+        let out_len = ((samples.len() as f64) / ratio).ceil() as usize;
+        let mut out = Vec::with_capacity(out_len);
+        for i in 0..out_len {
+            let pos = i as f64 * ratio;
+            let idx = pos.floor() as usize;
+            let frac = (pos - idx as f64) as f32;
+            let a = samples[idx.min(samples.len() - 1)];
+            let b = samples[(idx + 1).min(samples.len() - 1)];
+            out.push(a + (b - a) * frac);
+        }
+        out
+    }
+
+    fn play_stream<T>(
+        device: &cpal::Device,
+        config: &cpal::StreamConfig,
+        mono: Vec<f32>,
+    ) -> Result<(), String>
+    where
+        T: SizedSample + FromSample<f32> + Send + 'static,
+    {
+        let channels = config.channels.max(1) as usize;
+        let total = mono.len();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_cb = done.clone();
+        let mut pos = 0usize;
+        let mut tail_frames = 0usize;
+        // Pad ~150 ms of silence after the last sample so the audio server drains cleanly.
+        let drain_frames = (config.sample_rate as usize * 15) / 100;
+
+        let stream = device
+            .build_output_stream(
+                *config,
+                move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+                    for frame in data.chunks_mut(channels) {
+                        let s = if pos < total {
+                            let v = mono[pos].clamp(-1.0, 1.0);
+                            pos += 1;
+                            v
+                        } else {
+                            tail_frames += 1;
+                            if tail_frames >= drain_frames {
+                                done_cb.store(true, Ordering::Release);
+                            }
+                            0.0
+                        };
+                        let sample = T::from_sample(s);
+                        for ch in frame.iter_mut() {
+                            *ch = sample;
+                        }
+                    }
+                },
+                move |err| eprintln!("zora-speak: audio output error: {err}"),
+                None,
+            )
+            .map_err(|e| format!("cannot open audio output stream: {e}"))?;
+
+        stream
+            .play()
+            .map_err(|e| format!("cannot start audio output: {e}"))?;
+        while !done.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(stream);
+        Ok(())
+    }
+
+    fn play_audio(samples: &[f32], sample_rate: u32) -> Result<(), String> {
+        if samples.is_empty() {
+            return Ok(());
+        }
+        let host = cpal::default_host();
+        let device = host
+            .default_output_device()
+            .ok_or("no default audio output device")?;
+        let supported = device
+            .default_output_config()
+            .map_err(|e| format!("cannot query default audio output: {e}"))?;
+        let config = supported.config();
+        let mono = resample_linear(samples, sample_rate, config.sample_rate);
+        match supported.sample_format() {
+            SampleFormat::F32 => play_stream::<f32>(&device, &config, mono),
+            SampleFormat::I16 => play_stream::<i16>(&device, &config, mono),
+            SampleFormat::U16 => play_stream::<u16>(&device, &config, mono),
+            SampleFormat::I32 => play_stream::<i32>(&device, &config, mono),
+            other => Err(format!("unsupported audio output format: {other:?}")),
+        }
+    }
+
+    pub fn speak(text: &str, sid: i32, speed: f32, wav_out: Option<&str>) -> Result<(), String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(());
+        }
+        let dir = model_dir();
+        if !ready(&dir) {
+            return Err(format!(
+                "TTS model not found at {}; run `zora-speak setup`",
+                dir.display()
+            ));
+        }
+        let config = OfflineTtsConfig {
+            model: OfflineTtsModelConfig {
+                kokoro: OfflineTtsKokoroModelConfig {
+                    model: Some(dir.join("model.int8.onnx").to_string_lossy().into_owned()),
+                    voices: Some(dir.join("voices.bin").to_string_lossy().into_owned()),
+                    tokens: Some(dir.join("tokens.txt").to_string_lossy().into_owned()),
+                    lexicon: Some(dir.join(LEXICON_FILE).to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+                num_threads: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let tts = OfflineTts::create(&config)
+            .ok_or_else(|| format!("failed to load Kokoro TTS model from {}", dir.display()))?;
+        let gen_cfg = GenerationConfig {
+            sid,
+            speed,
+            ..Default::default()
+        };
+        let audio = tts
+            .generate_with_config(text, &gen_cfg, None::<fn(&[f32], f32) -> bool>)
+            .ok_or("TTS synthesis produced no audio")?;
+        if let Some(path) = wav_out {
+            if !audio.save(path) {
+                return Err(format!("failed to write WAV to {path}"));
+            }
+            return Ok(());
+        }
+        play_audio(audio.samples(), audio.sample_rate().max(1) as u32)
+    }
+
+    pub fn run() -> Result<(), String> {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let mut sid = 0i32;
+        let mut speed = 1.0f32;
+        let mut wav_out: Option<String> = None;
+
+        let mut i = 0;
+        while i < args.len() {
+            match args[i].as_str() {
+                "setup" => {
+                    let force = args.get(i + 1).is_some_and(|a| a == "--force");
+                    return setup(force);
+                }
+                "ready" => {
+                    if ready(&model_dir()) {
+                        return Ok(());
+                    }
+                    std::process::exit(1);
+                }
+                "--sid" => {
+                    i += 1;
+                    sid = args
+                        .get(i)
+                        .ok_or("--sid requires a speaker id")?
+                        .parse()
+                        .map_err(|_| "invalid --sid")?;
+                }
+                "--speed" => {
+                    i += 1;
+                    speed = args
+                        .get(i)
+                        .ok_or("--speed requires a number")?
+                        .parse::<f32>()
+                        .map_err(|_| "invalid --speed")?
+                        .clamp(0.5, 2.0);
+                }
+                "--wav" => {
+                    i += 1;
+                    wav_out = Some(args.get(i).ok_or("--wav requires a path")?.clone());
+                }
+                "-h" | "--help" => {
+                    println!(
+                        "Usage:\n  zora-speak [--sid N] [--speed F] [--wav PATH] < text\n  zora-speak setup [--force]\n  zora-speak ready"
+                    );
+                    return Ok(());
+                }
+                other => return Err(format!("unknown argument: {other}")),
+            }
+            i += 1;
+        }
+
+        let mut text = String::new();
+        std::io::stdin()
+            .read_to_string(&mut text)
+            .map_err(|e| format!("cannot read stdin: {e}"))?;
+        speak(&text, sid, speed, wav_out.as_deref())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn resample_preserves_endpoints_and_length() {
+            let input = vec![0.0, 0.5, 1.0, 0.5, 0.0];
+            let same = resample_linear(&input, 24000, 24000);
+            assert_eq!(same, input);
+            let up = resample_linear(&input, 24000, 48000);
+            assert_eq!(up.len(), 10);
+            assert!((up[0] - 0.0).abs() < 1e-6);
+            assert!((up[4] - 1.0).abs() < 1e-6);
+        }
+
+        #[test]
+        fn ready_requires_all_four_files() {
+            let dir = std::env::temp_dir().join(format!("zora-speak-test-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            assert!(!ready(&dir));
+            for f in MODEL_FILES {
+                std::fs::write(dir.join(f), b"x").unwrap();
+            }
+            assert!(!ready(&dir));
+            std::fs::write(dir.join(LEXICON_FILE), b"x").unwrap();
+            assert!(ready(&dir));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn main() {
+    if let Err(e) = imp::run() {
+        eprintln!("zora-speak: {e}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn main() {
+    eprintln!("zora-speak is supported on Linux and Windows only");
+    std::process::exit(1);
+}

@@ -8,13 +8,17 @@ fn main() {
     let hyprland = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some();
     let done = match args[..] {
         ["info"] => {
-            let (commands, ext): (&[&str], _) = if hyprland {
+            let (base_commands, ext): (&[&str], _) = if hyprland {
                 (&["windows", "screenshot", "record"], "mp4")
             } else if zora_linux::portal::available() {
                 (&["screenshot", "record"], "webm")
             } else {
                 (&[], "")
             };
+            let mut commands: Vec<&str> = base_commands.to_vec();
+            if linux::say_ready() {
+                commands.push("say");
+            }
             println!(
                 "{}",
                 serde_json::json!({
@@ -35,8 +39,10 @@ fn main() {
             Ok(secs) => linux::record_portal(path, secs),
             Err(_) => Err(format!("not a number of seconds: {secs}")),
         },
+        ["say"] => linux::say(),
         _ => Err(
-            "usage: zora-platform info|windows|screenshot <path>|record <path> <seconds>".into(),
+            "usage: zora-platform info|windows|screenshot <path>|record <path> <seconds>|say"
+                .into(),
         ),
     };
     if let Err(e) = done {
@@ -85,6 +91,60 @@ mod linux {
             "grim",
             "the `grim` package",
             Command::new("grim").arg(path).exec(),
+        ))
+    }
+
+    fn find_zora_speak() -> Option<std::path::PathBuf> {
+        if let Ok(exe) = std::env::current_exe() {
+            let sibling = exe.with_file_name("zora-speak");
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+        std::env::var_os("PATH").and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|dir| dir.join("zora-speak"))
+                .find(|p| p.is_file())
+        })
+    }
+
+    fn tts_model_ready() -> bool {
+        let dir = std::env::var_os("ZORA_TTS_MODEL")
+            .filter(|p| !p.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                let base = std::env::var_os("XDG_DATA_HOME")
+                    .map(std::path::PathBuf::from)
+                    .filter(|p| p.is_absolute())
+                    .unwrap_or_else(|| {
+                        std::env::var_os("HOME")
+                            .map(std::path::PathBuf::from)
+                            .unwrap_or_else(|| std::path::PathBuf::from("."))
+                            .join(".local/share")
+                    });
+                base.join("zora/models/kokoro-int8-en-v0_19")
+            });
+        [
+            "model.int8.onnx",
+            "voices.bin",
+            "tokens.txt",
+            "lexicon-en-us.txt",
+        ]
+        .iter()
+        .all(|f| dir.join(f).is_file())
+    }
+
+    pub fn say_ready() -> bool {
+        find_zora_speak().is_some() && tts_model_ready()
+    }
+
+    /// Becomes zora-speak, so stopping this program stops speech immediately.
+    pub fn say() -> Result<(), String> {
+        let program = find_zora_speak().unwrap_or_else(|| std::path::PathBuf::from("zora-speak"));
+        Err(missing(
+            "zora-speak",
+            "zora-speak (`zora-speak setup`)",
+            Command::new(program).exec(),
         ))
     }
 
