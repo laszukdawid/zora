@@ -51,24 +51,18 @@ struct ZoradCLI: Sendable {
                 }
                 DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timer)
                 // Drain both pipes while it runs, so neither can fill up and block the child.
-                let group = DispatchGroup()
-                let errData = DataBox()
-                group.enter()
-                DispatchQueue.global().async {
-                    errData.value = err.fileHandleForReading.readDataToEndOfFile()
-                    group.leave()
-                }
-                let o = out.fileHandleForReading.readDataToEndOfFile()
-                group.wait()
+                let o = PipeDrain(out), e = PipeDrain(err)
                 process.waitUntilExit()
+                // The child's own output is already in the pipes. EOF never comes if another process inherited them.
+                let outData = o.finish(), errData = e.finish()
                 timer.cancel()
                 let late = timedOut.withLock { $0 }
                 cont.resume(returning: Result(
                     code: process.terminationStatus,
-                    out: String(decoding: o, as: UTF8.self),
+                    out: String(decoding: outData, as: UTF8.self),
                     err: late
                         ? "zorad did not answer within \(Int(timeout)) s; the change may or may not have been saved"
-                        : String(decoding: errData.value, as: UTF8.self),
+                        : String(decoding: errData, as: UTF8.self),
                     timedOut: late))
             }
         }
@@ -115,7 +109,52 @@ struct SettingsError: Error, CustomStringConvertible {
     var description: String { message }
 }
 
-/// Written by one reader thread, read only after `DispatchGroup.wait()`.
-private final class DataBox: @unchecked Sendable {
-    var value = Data()
+/// Collects what a pipe delivers until EOF or `finish()`, then closes the read end. State is confined to `queue`.
+private final class PipeDrain: @unchecked Sendable {
+    /// `FIONREAD`, `_IOR('f', 127, int)`: a macro Swift does not import.
+    private static let fionread: UInt = 0x4004_667F
+    private let fd: Int32
+    private let queue = DispatchQueue(label: "zorad-pipe", qos: .userInitiated)
+    private let source: DispatchSourceRead
+    private var data = Data()
+
+    init(_ pipe: Pipe) {
+        let handle = pipe.fileHandleForReading
+        fd = handle.fileDescriptor
+        source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        source.setEventHandler { [weak self] in
+            guard let self else { return }
+            // Readable with nothing to read means EOF.
+            if !readAvailable() { source.cancel() }
+        }
+        source.setCancelHandler { try? handle.close() }
+        source.activate()
+    }
+
+    /// What has arrived so far, without waiting for EOF.
+    func finish() -> Data {
+        queue.sync {
+            if !source.isCancelled {
+                _ = readAvailable()
+                source.cancel()
+            }
+            return data
+        }
+    }
+
+    /// Reads only the bytes already in the pipe, so it neither blocks nor follows a process that keeps writing.
+    private func readAvailable() -> Bool {
+        var count: Int32 = 0
+        guard ioctl(fd, Self.fionread, &count) == 0, count > 0 else { return false }
+        var chunk = [UInt8](repeating: 0, count: Int(count))
+        var got = 0
+        while got < chunk.count {
+            let n = chunk.withUnsafeMutableBytes { read(fd, $0.baseAddress! + got, $0.count - got) }
+            if n < 0 && errno == EINTR { continue }
+            guard n > 0 else { break }
+            got += n
+        }
+        data.append(contentsOf: chunk[..<got])
+        return got > 0
+    }
 }
