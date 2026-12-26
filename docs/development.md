@@ -180,7 +180,9 @@ GNOME and KDE Plasma let programs capture the screen only through the desktop po
 
 ### Omarchy
 
-Checked against Omarchy 4.6's scripts, not yet run on it.
+Running on real hardware (Arch / Omarchy, Hyprland, PipeWire): `systemd --user` service, PipeWire microphone capture
+and pause/resume release, desktop notifications, spoken replies (`zora-speak`), and the Sonic Dawn bar widget are
+verified (~0.1% idle CPU, ~9 MB RSS).
 
 - **Dictation.** `omarchy default dictation` names the backend (Superwhisper, Voxtype or Hex). Run `zora-dictation
   watch`, dictate, and put the name it shows into `dictation.linuxApps`. If that stream also runs while you aren't
@@ -436,7 +438,7 @@ answers, on that job's agent. Naming another agent in the window starts a new se
 | `agy` | a new `agy -p` | a new `agy -p` |
 | `argv` | `ZORA_SESSION=<id>` | `ZORA_SESSION=<id>`, `ZORA_FOLLOW_UP=1` |
 
-**Speaking.** `speakReplies: true` (only macOS can speak so far) has Zora say the reply and tells Claude and Pi that it will be
+**Speaking.** `speakReplies: true` (macOS, and Linux via `zora-speak`) has Zora say the reply and tells Claude and Pi that it will be
 read aloud (`ZORA_SPEAKS=1` for a custom harness). Failures are always said. A success that took under a second
 isn't: it shows on screen (an app in front, a window moved), and that's the reply. Markdown, links and file paths
 are left out of what's said. Everything Zora says goes through one queue; see [One voice](#one-voice).
