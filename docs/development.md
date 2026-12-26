@@ -31,7 +31,13 @@ docker run --rm --init --platform linux/arm64 -v "$PWD":/src:ro -w /src rust:1.9
   'apt-get update && apt-get install -y pkg-config clang libclang-dev libasound2-dev libpipewire-0.3-dev \
    && cp -r /src /w && cd /w && cargo test --workspace'        # the Rust suite on Linux, with the Linux plugins
 packaging/macos/bundle.sh --install                            # build, sign and install Zora.app
+task install                                                   # auto-detect OS (Linux, macOS, Windows) and install
+task uninstall                                                 # auto-detect OS and uninstall (keeps config/models/state)
+task uninstall:purge                                           # uninstall and remove config, models and state
 ```
+
+`Taskfile.yml` provides `task install`, `task uninstall`, and `task uninstall:purge` wrappers that detect the
+current OS and run the platform scripts under `packaging/{linux,macos,windows}/`.
 
 A source build needs Xcode 26, Rust 1.89 or later, and an "Apple Development" signing certificate (Xcode creates
 one for free with any Apple ID under Xcode → Settings → Accounts). `bundle.sh --install` installs to
@@ -129,7 +135,7 @@ do the OS work; `zorad` starts them from the config's `"plugins"` map:
 
 | Plugin | Capability | How |
 |---|---|---|
-| `zora-listen` | transcript | Microphone through cpal (PipeWire, or ALSA as a fallback); speech to text with sherpa-onnx's streaming Zipformer (`sherpa-onnx-streaming-zipformer-en-20M-2023-02-17`, int8, one thread, its own endpointing). English only. Audio stays in the process and is never written anywhere. |
+| `zora-listen` | transcript | Microphone through cpal (PipeWire, or ALSA as a fallback); speech to text with sherpa-onnx's streaming Zipformer (`sherpa-onnx-streaming-zipformer-en-20M-2023-02-17`, int8, one thread, its own endpointing) by default, or any OpenAI-compatible `POST /v1/audio/transcriptions` server (such as Voxtype's local API or `whisper.cpp` server). Audio stays in memory and is never written to disk. |
 | `zora-dictation` | dictation | Binds PipeWire nodes and watches capture streams (`Stream/Input/Audio`) whose `application.process.binary`, `application.name` or `application.id` equals a name in `dictation.linuxApps`. A stream in the running state means the app is dictating. |
 | `zora-desktop` | notify | Desktop notifications (`org.freedesktop.Notifications` on the session bus) and the tray icon (StatusNotifierItem). |
 
@@ -202,9 +208,15 @@ or turn the monitor off (below).
 - The plugin named `desktop` gets the events listed under `notifications.desktop` (by default the same ones the
   macOS app shows). Its config takes `tray` and `notifications` (both default `true`), `zorad` (path to `zorad`,
   default: next to the plugin, then `PATH`) and `zoradConfig` (a `--config` path for the tray's `zorad` calls).
-- `zora-listen` takes `model` (a model directory; default `$XDG_DATA_HOME/zora/models/<model>`), `threads` (default
+- `zora-listen` takes `backend` (`"sherpa"` by default, or `"openai"` — also auto-selected when `url` is set).
+  For `"sherpa"`: `model` (a model directory; default `$XDG_DATA_HOME/zora/models/<model>`), `threads` (default
   1), `endpointSeconds` (silence that ends an utterance, default 1.0) and `partials` (live text for the early
   "listening" notice, default `true`).
+  For `"openai"` (any server implementing `POST /v1/audio/transcriptions`, such as Voxtype's local API at
+  `http://127.0.0.1:8573/v1/audio/transcriptions`, `whisper.cpp` server, or hosted OpenAI-compatible APIs):
+  `url`, `model` (default `"whisper-1"`), optional `language`, optional `apiKeyEnv` or `apiKeyFile`,
+  `endpointSeconds` (default 1.0), `vadThreshold` (default 0.015), `maxUtteranceSeconds` (default 30), and
+  `timeoutSeconds` (default 15).
 - `linuxApps` names the program that actually records for your dictation tool, by process binary, application name
   or id. That is often not the tool itself: Nerd Dictation, for one, records through a helper such as `parec` by
   default. Run `zora-dictation watch`, dictate, and use the name it shows for the stream that turns running (a
@@ -391,7 +403,7 @@ the window; its job's result opens it again. Speech from before the job finished
 **Asking instead of acting.** Ending with `phrases.answerEnd` ("answer me", "answer me Zora") instead of "do it"
 asks for a reply, not an action: "Hey Zora, what's on my calendar? Answer me." or, in the window, "Zora, why that
 one? Answer me." The turn is read-only: Claude runs in `plan` permission mode, Pi with only the `read` tool, Codex
-with the `read-only` sandbox. A custom harness gets `ZORA_ANSWER=1` and must keep to it itself. With `talk` on, an
+with the `read-only` sandbox, and Antigravity (`agy`) in `plan` mode. A custom harness gets `ZORA_ANSWER=1` and must keep to it itself. With `talk` on, an
 answer turn that doesn't name an agent goes to the talk agent instead (see [Active listening](#active-listening)).
 
 ## Choosing the agent
@@ -400,7 +412,7 @@ Zora is the interface; the agents do the work with their own tools and accounts.
 `defaultHarness`, unless it names another harness: "Hey Zora, ask Claude to tell Arlo I'm late, do it Zora",
 "use Pi to …", or "Claude, …" (the name opens the command and has a comma after it). The name is taken off the
 command. Each harness answers to `names`; by default `claude` to "Claude", `codex` to "Codex" (and "codecs"), `pi`
-to "Pi" (and "pie"), and an `argv` harness to none.
+to "Pi" (and "pie"), `agy` to "Antigravity" (and "agy", "agi"), and an `argv` harness to none.
 
 Every command runs in a session. A new command starts one; a follow-up continues the session of the job it
 answers, on that job's agent. Naming another agent in the window starts a new session there.
@@ -410,6 +422,7 @@ answers, on that job's agent. Naming another agent in the window starts a new se
 | `claude` | `--session-id <id>` | `--resume <id>` |
 | `pi` | `--session-id <id>` | `--session-id <id>` |
 | `codex` | a new `exec` | a new `exec` (no resume yet) |
+| `agy` | a new `agy -p` | a new `agy -p` |
 | `argv` | `ZORA_SESSION=<id>` | `ZORA_SESSION=<id>`, `ZORA_FOLLOW_UP=1` |
 
 **Speaking.** `speakReplies: true` (only macOS can speak so far) has Zora say the reply and tells Claude and Pi that it will be
@@ -452,6 +465,7 @@ harnesses:
   claude: {type: claude, workspace: ~/projects/some-repo, permissionMode: acceptEdits}
   codex: {type: codex, workspace: ~/projects/some-repo}
   pi: {type: pi, workspace: ~/projects/some-repo, extraArgs: [--model, sonnet], names: [pi, pie]}
+  agy: {type: agy, workspace: ~/projects/some-repo, extraArgs: [--mode, accept-edits]}
   custom: {type: argv, workspace: ~/projects/some-repo, executable: opencode, args: [run, "{prompt}"]}
 capabilities:
   screenshot: {enabled: true, dir: ~/Pictures/Zora}
@@ -466,13 +480,13 @@ notifications:
   log: ["*"]
 ```
 
-- `type` is `claude`, `codex`, `pi` or `argv`. The first three build their own command line (`claude -p … --output-format
-  text`, `codex exec --sandbox workspace-write … -- <prompt>`, `pi -p …`) and put `extraArgs` before the prompt (after
+- `type` is `claude`, `codex`, `pi`, `agy` or `argv`. The first four build their own command line (`claude -p … --output-format
+  text`, `codex exec --sandbox workspace-write … -- <prompt>`, `pi -p …`, `agy --output-format text … -p <prompt>`) and put `extraArgs` before the prompt (after
   it for Claude); `executable` overrides the program. `argv` runs `executable` (`claude` when it's left out) with
   `args` exactly as given.
 - Codex refuses to run outside a Git repository, so its project folder must be inside one unless its `extraArgs`
   include `--skip-git-repo-check`.
-- Settings (and `zorad settings set '{"harness": "codex"}'`) switch `defaultHarness` between `claude`, `codex`, `pi` and
+- Settings (and `zorad settings set '{"harness": "codex"}'`) switch `defaultHarness` between `claude`, `codex`, `pi`, `agy` and
   `custom`, adding the entry the first time with the current project folder. An entry you already defined under one
   of those ids is used as it is, so a hand-written `codex` entry keeps its own command line. `customCommand` sets the
   `custom` harness from a command line such as `opencode run {prompt}`: there is no shell, and `{prompt}` goes last
@@ -489,8 +503,8 @@ notifications:
 - Zora won't start if any harness setting contains a permission-bypass flag (`bypassPermissions`,
   `--dangerously-skip-permissions`, Codex's `--dangerously-bypass-approvals-and-sandbox`, `danger-full-access`,
   `--yolo`, `--ignore-rules`, `--trust`, and `--cd`/`-C`/`--add-dir`/`--worktree`, which move or widen where it may write; Pi's
-  `--approve`/`-a`). The Codex and Pi flags are also checked when a custom command
-  starts `codex` or `pi`; any other program gets only the generic checks.
+  `--approve`/`-a`; Antigravity's `--add-dir`). The Codex, Pi and Antigravity flags are also checked when a custom command
+  starts `codex`, `pi` or `agy`; any other program gets only the generic checks.
 - Jobs on the same workspace run one at a time. The desktop helper and the talk agent each have a slot of their own
   beside them.
 - `plugins.macos.config.sounds: false` turns the menu-bar sounds off.
@@ -541,7 +555,7 @@ of looking around (each look costs a model round trip, about 2 s):
   voice there is none. During a conversation with the talk agent, a worker command also gets what was said there;
   see [Active listening](#active-listening).
 
-The `claude`, `pi` and `codex` harnesses get it in front of the command in the prompt. Every harness also gets it as
+The `claude`, `pi`, `codex` and `agy` harnesses get it in front of the command in the prompt. Every harness also gets it as
 `ZORA_CONTEXT`; a custom harness passes it on itself. Zora gathers it in the service loop, in well under 0.1 s on macOS.
 `zorad context` prints the screen and capture part of it, which is all the CLI can see.
 

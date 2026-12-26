@@ -133,11 +133,11 @@ impl Default for Voice {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Harness {
-    /// "claude", "codex", "pi" (built-in command lines) or "argv" (`executable` + `args`).
+    /// "claude", "codex", "pi", "agy" (built-in command lines) or "argv" (`executable` + `args`).
     #[serde(rename = "type")]
     pub kind: String,
     pub workspace: String,
-    /// Empty: the type's own program (`claude`, `codex`, `pi`); for `argv`, `claude` as before.
+    /// Empty: the type's own program (`claude`, `codex`, `pi`, `agy`); for `argv`, `claude` as before.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub executable: String,
     pub args: Vec<String>,
@@ -147,7 +147,7 @@ pub struct Harness {
     pub extra_args: Vec<String>,
     pub env: BTreeMap<String, String>,
     /// Spoken names that send a command here: "ask Claude to …", "Claude, …". Empty: the type's own name
-    /// (`claude`, `codex`/`codecs`, `pi`/`pie`), or none for `argv`.
+    /// (`claude`, `codex`/`codecs`, `pi`/`pie`, `antigravity`/`agy`/`agi`), or none for `argv`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub names: Vec<String>,
 }
@@ -162,6 +162,7 @@ impl Harness {
             "claude" => vec!["claude".into()],
             "codex" => vec!["codex".into(), "codecs".into()],
             "pi" => vec!["pi".into(), "pie".into()],
+            "agy" => vec!["antigravity".into(), "agy".into(), "agi".into()],
             _ => vec![],
         }
     }
@@ -184,7 +185,7 @@ impl Default for Harness {
 }
 
 /// Harness types with a built-in command line; the settings offer each one under its own id.
-pub const BUILTIN_HARNESSES: [&str; 3] = ["claude", "codex", "pi"];
+pub const BUILTIN_HARNESSES: [&str; 4] = ["claude", "codex", "pi", "agy"];
 
 /// The harness id the settings use for a user-supplied command line.
 pub const CUSTOM_HARNESS: &str = "custom";
@@ -221,6 +222,7 @@ impl Harness {
                     "claude" => "claude",
                     "codex" => "codex",
                     "pi" => "pi",
+                    "agy" => "agy",
                     _ => "",
                 }
             }
@@ -917,6 +919,7 @@ pub fn policy_problems(name: &str, h: &Harness) -> Vec<String> {
             "--worktree",
         ],
         "pi" => &["--approve", "-a"],
+        "agy" => &["--add-dir"],
         _ => &[],
     };
     let args: Vec<&str> = h
@@ -979,14 +982,14 @@ pub fn policy_problems(name: &str, h: &Harness) -> Vec<String> {
                 ));
             }
         }
-        "codex" | "pi" => {}
+        "codex" | "pi" | "agy" => {}
         "argv" => {
             if !h.args.iter().any(|a| a == "{prompt}") {
                 problems.push(format!("harnesses.{name}.args must contain \"{{prompt}}\""));
             }
         }
         other => problems.push(format!(
-            "harnesses.{name}.type '{other}' must be 'claude', 'codex', 'pi' or 'argv'"
+            "harnesses.{name}.type '{other}' must be 'claude', 'codex', 'pi', 'agy' or 'argv'"
         )),
     }
     problems

@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 zora-plugin = { path = "../zora-plugin" }
 serde_json.workspace = true
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 cpal = { version = "0.18", features = ["pipewire"] }

@@ -2,7 +2,7 @@
 
 Zora lets you hand a task to your coding agent by voice, in the middle of a conversation, without touching the
 keyboard. Say **"Hey Zora"**, say the task, then say **"Do it, Zora"**. Zora passes what you said in between to your
-coding agent (Claude Code, Codex, Pi, or one you set up), and a notification tells you when it's done.
+coding agent (Claude Code, Codex, Pi, Antigravity (`agy`), or another you set up), and a notification tells you when it's done.
 
 > "Hey Zora, add a test for the empty-cart case in the checkout service. Do it, Zora."
 
@@ -37,7 +37,7 @@ into the transcript and nowhere else, unless you turn on a feature that shares i
 
 ## Install
 
-You need a Mac with Apple Silicon running macOS 26, and a coding agent (Claude Code, Codex, Pi or another
+You need a Mac with Apple Silicon running macOS 26, and a coding agent (Claude Code, Codex, Pi, Antigravity (`agy`), or another
 command-line agent) that is installed and signed in.
 
 Zora ships as `Zora-<version>.dmg` on the [latest release](https://github.com/laszukdawid/zora/releases/latest). The
@@ -77,7 +77,7 @@ Click the menu-bar icon and choose **Settings…** to change:
 
 - **Names.** Zora also answers to "Nova" out of the box. Add any one-word name of at least three letters that you
   find easy to say ("Jarvis", "Echo"), and "Hey Jarvis … Do it, Jarvis" works.
-- **Coding agent.** Claude Code, Codex, Pi, or a custom command such as `opencode run {prompt}`. Your words go where
+- **Coding agent.** Claude Code, Codex, Pi, Antigravity (`agy`), or a custom command such as `opencode run {prompt}`. Your words go where
   `{prompt}` is, or at the end.
 - **Project folder.** Where the agent works. It can change files there.
 

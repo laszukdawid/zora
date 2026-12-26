@@ -5,10 +5,11 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 /// The coding agents the trays offer, as `zorad settings` harness ids and labels.
-pub const AGENTS: [(&str, &str); 4] = [
+pub const AGENTS: [(&str, &str); 5] = [
     ("claude", "Claude Code"),
     ("codex", "Codex"),
     ("pi", "Pi"),
+    ("agy", "Antigravity"),
     ("custom", "Custom command"),
 ];
 
@@ -344,7 +345,7 @@ mod tests {
     #[test]
     fn agent_choices_add_a_hand_configured_current_one() {
         let c = agent_choices("codex");
-        assert_eq!(c.len(), 4);
+        assert_eq!(c.len(), 5);
         assert_eq!(c.iter().filter(|x| x.2).count(), 1);
         let c = agent_choices("mine");
         assert_eq!(c.last().unwrap(), &("mine".into(), "mine".into(), true));

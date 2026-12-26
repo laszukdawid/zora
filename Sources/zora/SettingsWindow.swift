@@ -221,7 +221,7 @@ final class SettingsModel {
 
     /// The built-in agents, plus the configured one when it was set up by hand under another id.
     var harnessChoices: [(id: String, label: String)] {
-        var c = [("claude", "Claude Code"), ("codex", "Codex"), ("pi", "Pi"), ("custom", "Custom command")]
+        var c = [("claude", "Claude Code"), ("codex", "Codex"), ("pi", "Pi"), ("agy", "Antigravity"), ("custom", "Custom command")]
         if let id = original?.harness, !c.contains(where: { $0.0 == id }) { c.append((id, id)) }
         return c.map { (id: $0.0, label: $0.1) }
     }
