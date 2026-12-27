@@ -34,6 +34,7 @@ impl Cues {
         let mut base = zora_core::config::default_event_feedback(key).unwrap_or(EventFeedback {
             notify: true,
             voice: false,
+            sound: String::new(),
             phrase: String::new(),
         });
         if let Some(ov) = self.overrides.get(key) {
@@ -43,11 +44,21 @@ impl Cues {
             if let Some(v) = ov.voice {
                 base.voice = v;
             }
+            if let Some(s) = &ov.sound {
+                base.sound = s.clone();
+            }
             if let Some(p) = &ov.phrase {
                 base.phrase = p.clone();
             }
         }
         base
+    }
+
+    /// Returns the built-in sound decoration name for `key` if configured (and not `"none"`/empty).
+    pub fn sound(&self, key: &str) -> Option<String> {
+        let s = self.feedback(key).sound;
+        let trimmed = s.trim();
+        (!trimmed.is_empty() && trimmed != "none").then(|| trimmed.to_string())
     }
 
     /// Renders the spoken cue for `key` if `voice` is enabled and the rendered phrase is non-empty.
@@ -124,10 +135,8 @@ mod tests {
         let mut cfg = Config::default();
         let cues = Cues::from_config(&cfg);
 
-        assert_eq!(
-            cues.voice("commandQueued", &Slots::default()).as_deref(),
-            Some("First light.")
-        );
+        assert_eq!(cues.voice("commandQueued", &Slots::default()), None);
+        assert_eq!(cues.sound("commandQueued").as_deref(), Some("dawn"));
         assert_eq!(
             cues.voice(
                 "commandHandedOff",
@@ -192,15 +201,20 @@ mod tests {
             Some("The sky is clear.")
         );
 
-        // User disables voice on commandQueued only.
+        // User enables voice and disables chime on commandQueued.
         cfg.events.insert(
             "commandQueued".into(),
             EventFeedbackOverride {
-                voice: Some(false),
+                voice: Some(true),
+                sound: Some("none".into()),
                 ..Default::default()
             },
         );
         let cues = Cues::from_config(&cfg);
-        assert_eq!(cues.voice("commandQueued", &Slots::default()), None);
+        assert_eq!(
+            cues.voice("commandQueued", &Slots::default()).as_deref(),
+            Some("First light.")
+        );
+        assert_eq!(cues.sound("commandQueued"), None);
     }
 }

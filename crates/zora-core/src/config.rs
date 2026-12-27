@@ -441,6 +441,9 @@ pub struct EventFeedbackOverride {
     pub notify: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub voice: Option<bool>,
+    /// Optional built-in sound decoration (`"dawn"`, `"clear"`, `"dusk"`, or `"none"`/`""`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sound: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phrase: Option<String>,
 }
@@ -450,8 +453,12 @@ pub struct EventFeedbackOverride {
 pub struct EventFeedback {
     pub notify: bool,
     pub voice: bool,
+    pub sound: String,
     pub phrase: String,
 }
+
+/// Allowed values for `events.<key>.sound`.
+pub const CHIME_SOUNDS: [&str; 5] = ["", "none", "dawn", "clear", "dusk"];
 
 /// Every configurable event key in `config.events`.
 pub const FEEDBACK_EVENTS: [&str; 11] = [
@@ -470,23 +477,24 @@ pub const FEEDBACK_EVENTS: [&str; 11] = [
 
 /// Default Slavic Dawn (Zorya) feedback policy for `key`.
 pub fn default_event_feedback(key: &str) -> Option<EventFeedback> {
-    let (notify, voice, phrase) = match key {
-        "captureStarted" => (true, false, ""),
-        "commandQueued" => (true, true, "First light."),
-        "commandHandedOff" => (true, true, "{agent} takes the watch."),
-        "jobProgress" => (false, true, "Still on watch — {step}."),
-        "jobHeartbeat" => (false, true, "Dawn holds — {duration} in."),
-        "jobSucceeded" => (true, true, "{summary}"),
-        "jobFailed" => (true, true, "The light faltered: {reason}"),
-        "jobStopped" => (true, true, "{agent} stands down."),
-        "captureDiscarded" => (true, false, ""),
-        "degraded" => (true, false, ""),
-        "statusIdle" => (true, true, "The sky is clear."),
+    let (notify, voice, sound, phrase) = match key {
+        "captureStarted" => (true, false, "", ""),
+        "commandQueued" => (true, false, "dawn", "First light."),
+        "commandHandedOff" => (true, true, "", "{agent} takes the watch."),
+        "jobProgress" => (false, true, "", "Still on watch — {step}."),
+        "jobHeartbeat" => (false, true, "", "Dawn holds — {duration} in."),
+        "jobSucceeded" => (true, true, "", "{summary}"),
+        "jobFailed" => (true, true, "", "The light faltered: {reason}"),
+        "jobStopped" => (true, true, "", "{agent} stands down."),
+        "captureDiscarded" => (true, false, "", ""),
+        "degraded" => (true, false, "", ""),
+        "statusIdle" => (true, true, "", "The sky is clear."),
         _ => return None,
     };
     Some(EventFeedback {
         notify,
         voice,
+        sound: sound.to_string(),
         phrase: phrase.to_string(),
     })
 }
@@ -923,6 +931,7 @@ impl Config {
         let mut base = default_event_feedback(key).unwrap_or(EventFeedback {
             notify: true,
             voice: false,
+            sound: String::new(),
             phrase: String::new(),
         });
         if let Some(ov) = self.events.get(key) {
@@ -931,6 +940,9 @@ impl Config {
             }
             if let Some(v) = ov.voice {
                 base.voice = v;
+            }
+            if let Some(s) = &ov.sound {
+                base.sound = s.clone();
             }
             if let Some(p) = &ov.phrase {
                 base.phrase = p.clone();
@@ -1016,6 +1028,13 @@ impl Config {
                     "events.{key} is not a recognized event (expected one of {FEEDBACK_EVENTS:?})"
                 ));
                 continue;
+            }
+            if let Some(sound) = &ov.sound
+                && !CHIME_SOUNDS.contains(&sound.as_str())
+            {
+                problems.push(format!(
+                    "events.{key}.sound '{sound}' is not recognized (expected one of {CHIME_SOUNDS:?})"
+                ));
             }
             if let Some(phrase) = &ov.phrase
                 && let Err(e) = validate_phrase_template(key, phrase)
@@ -1360,7 +1379,8 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(cfg.event_feedback("commandQueued").phrase, "First light.");
-        assert!(cfg.event_feedback("commandQueued").voice);
+        assert!(!cfg.event_feedback("commandQueued").voice);
+        assert_eq!(cfg.event_feedback("commandQueued").sound, "dawn");
         assert!(cfg.event_feedback("commandQueued").notify);
         assert!(!cfg.event_feedback("jobProgress").notify);
         assert!(cfg.event_feedback("jobProgress").voice);

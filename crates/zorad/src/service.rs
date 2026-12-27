@@ -736,18 +736,25 @@ pub async fn run(config: Config, opts: Options) -> i32 {
         if shutting_down.is_none()
             && let Some(u) = front.next_utterance(busy)
         {
-            let (q, id, text) = (queue.clone(), u.id, u.text);
-            let mut command = front.say_command();
+            let (q, id, text, chime) = (queue.clone(), u.id, u.text, u.chime);
+            let mut command = match &chime {
+                Some(name) => front.chime_command(name),
+                None => front.say_command(),
+            };
             if let Some(c) = command.as_mut() {
                 if !front.speak_while_playing() {
                     c.env("ZORA_SKIP_IF_PLAYING", "1");
                 }
                 // Only cache fixed acknowledgment cues; never cache private talk or dynamic worker replies.
-                if matches!(u.kind, crate::voice::Kind::Ack { .. }) {
+                if chime.is_none() && matches!(u.kind, crate::voice::Kind::Ack { .. }) {
                     c.env("ZORA_TTS_CACHE", "1");
                 }
             }
-            eprintln!("[zorad] saying id={id} chars={}", text.chars().count());
+            if let Some(ref name) = chime {
+                eprintln!("[zorad] chiming id={id} sound={name}");
+            } else {
+                eprintln!("[zorad] saying id={id} chars={}", text.chars().count());
+            }
             let task = tokio::spawn(async move {
                 let outcome = match command {
                     Some(c) => say(c, &text).await,

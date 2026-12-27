@@ -66,6 +66,8 @@ impl Kind {
 pub struct Utterance {
     pub id: u64,
     pub text: String,
+    /// When `Some`, plays a built-in sound decoration (`"dawn"`, `"clear"`, `"dusk"`) instead of TTS.
+    pub chime: Option<String>,
     pub kind: Kind,
     /// Opens the follow-up window for this conversation once it has been said.
     pub window: Option<String>,
@@ -108,11 +110,42 @@ impl Voice {
             .unwrap_or(0)
     }
 
+    /// Enqueues a built-in sound decoration (e.g. `"dawn"` chime) through the unified voice queue.
+    pub fn say_chime(
+        &mut self,
+        chime: String,
+        kind: Kind,
+        window: Option<String>,
+        dedupe_key: Option<String>,
+        cooldown: Duration,
+    ) -> Option<u64> {
+        self.enqueue(
+            String::new(),
+            Some(chime),
+            kind,
+            window,
+            dedupe_key,
+            cooldown,
+        )
+    }
+
     /// Enqueues an utterance with optional deduplication & cooldown suppression. Returns `None` if skipped
     /// because an identical cue is already queued or was spoken within `cooldown`.
     pub fn say_deduped(
         &mut self,
         text: String,
+        kind: Kind,
+        window: Option<String>,
+        dedupe_key: Option<String>,
+        cooldown: Duration,
+    ) -> Option<u64> {
+        self.enqueue(text, None, kind, window, dedupe_key, cooldown)
+    }
+
+    fn enqueue(
+        &mut self,
+        text: String,
+        chime: Option<String>,
         kind: Kind,
         window: Option<String>,
         dedupe_key: Option<String>,
@@ -193,6 +226,7 @@ impl Voice {
         self.queue.push_back(Utterance {
             id: self.next,
             text,
+            chime,
             kind,
             window,
             dedupe_key,
