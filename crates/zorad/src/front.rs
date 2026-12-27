@@ -92,6 +92,7 @@ pub struct Front {
     recent: VecDeque<Done>,
     speak: bool,
     speak_while_playing: bool,
+    block_while_playing: bool,
     cues: Cues,
     progress: ProgressUpdates,
     last_progress_spoken: Option<Instant>,
@@ -119,6 +120,7 @@ impl Front {
             recent: VecDeque::new(),
             speak: false,
             speak_while_playing: false,
+            block_while_playing: true,
             cues: Cues::default(),
             progress: ProgressUpdates::default(),
             last_progress_spoken: None,
@@ -341,6 +343,7 @@ impl Front {
     fn apply(&mut self, config: &Config) -> Option<String> {
         self.speak = config.speak_replies;
         self.speak_while_playing = config.speak_while_playing;
+        self.block_while_playing = config.voice.block_while_playing;
         self.cues = Cues::from_config(config);
         self.progress = config.progress_updates.clone();
         if !self.progress.enabled {
@@ -457,6 +460,13 @@ impl Front {
         jobs: &JobManager,
         notify: Notify,
     ) {
+        if self.block_while_playing && self.platform.as_ref().is_some_and(|p| p.is_playing()) {
+            eprintln!("[zorad] discarded id={}: media playing", cmd.id);
+            notify(ZoraEvent::CaptureDiscarded {
+                reason: DiscardReason::NotOwner,
+            });
+            return;
+        }
         let router = &self.router;
         match status::control(&cmd.text, |w| router.harness_for(w).map(String::from)) {
             Some(Control::Status) => {

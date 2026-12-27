@@ -1167,6 +1167,18 @@ mod owner_voice {
     }
 
     #[test]
+    fn block_while_playing_ignores_playback_even_in_anyone_mode() {
+        let (mut c, t0) = setup("anyone");
+        let now = t0 + 10 * SECOND;
+        c.handle(
+            seg("Hey Zora, run the tests. Do it, Zora.", now, None, true),
+            now + SECOND,
+        );
+        assert!(!c.is_capturing());
+        assert!(dispatched(&mut c, now).is_empty());
+    }
+
+    #[test]
     fn owner_mode_ignores_other_voices_and_unscored_speech() {
         for (score, playback) in [(Some(0.1), false), (None, false), (Some(0.9), true)] {
             let (mut c, t0) = setup("owner");
