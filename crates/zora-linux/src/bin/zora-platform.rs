@@ -17,6 +17,9 @@ fn main() {
             };
             let mut commands: Vec<&str> = base_commands.to_vec();
             commands.push("playing");
+            if linux::chime_ready() {
+                commands.push("chime");
+            }
             if linux::say_ready() {
                 commands.push("say");
             }
@@ -41,6 +44,7 @@ fn main() {
             Err(_) => Err(format!("not a number of seconds: {secs}")),
         },
         ["say"] => linux::say(),
+        ["chime", name] => linux::chime(name),
         ["playing"] => {
             if linux::is_media_playing() {
                 Ok(())
@@ -49,7 +53,7 @@ fn main() {
             }
         }
         _ => Err(
-            "usage: zora-platform info|windows|screenshot <path>|record <path> <seconds>|say|playing"
+            "usage: zora-platform info|windows|screenshot <path>|record <path> <seconds>|say|chime <name>|playing"
                 .into(),
         ),
     };
@@ -142,8 +146,26 @@ mod linux {
         .all(|f| dir.join(f).is_file())
     }
 
+    pub fn chime_ready() -> bool {
+        find_zora_speak().is_some()
+    }
+
     pub fn say_ready() -> bool {
         find_zora_speak().is_some() && tts_model_ready()
+    }
+
+    /// Becomes `zora-speak --chime <name>`, playing a built-in sound decoration with zero model load.
+    pub fn chime(name: &str) -> Result<(), String> {
+        if std::env::var_os("ZORA_SKIP_IF_PLAYING").is_some_and(|v| v == "1") && is_media_playing()
+        {
+            std::process::exit(EXIT_SKIPPED_PLAYING);
+        }
+        let program = find_zora_speak().unwrap_or_else(|| std::path::PathBuf::from("zora-speak"));
+        Err(missing(
+            "zora-speak",
+            "zora-speak",
+            Command::new(program).args(["--chime", name]).exec(),
+        ))
     }
 
     /// Exit code returned when `ZORA_SKIP_IF_PLAYING=1` and active media playback is detected.

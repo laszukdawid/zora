@@ -391,6 +391,13 @@ impl Front {
         self.platform.as_ref()?.command("say").ok()
     }
 
+    /// The command that plays a built-in sound decoration (`zora-platform chime <name>`).
+    pub fn chime_command(&self, name: &str) -> Option<std::process::Command> {
+        let mut cmd = self.platform.as_ref()?.command("chime").ok()?;
+        cmd.arg(name);
+        Some(cmd)
+    }
+
     /// The person (or someone) is talking: Zora waits a moment before speaking.
     pub fn heard_now(&mut self) {
         self.heard_at = Some(Instant::now());
@@ -751,24 +758,34 @@ impl Front {
                 } else {
                     ("commandQueued", None)
                 };
-                if self.speak
-                    && let Some(ack_text) = self.cues.voice(
+                if self.speak {
+                    if let Some(ack_text) = self.cues.voice(
                         cue_key,
                         &Slots {
                             agent: Some(&agent_cap),
                             ..Default::default()
                         },
-                    )
-                {
-                    self.voice.say_deduped(
-                        ack_text,
-                        Kind::Ack {
-                            job_id: cmd.id.clone(),
-                        },
-                        window,
-                        Some(format!("ack:{}", cmd.id)),
-                        Duration::ZERO,
-                    );
+                    ) {
+                        self.voice.say_deduped(
+                            ack_text,
+                            Kind::Ack {
+                                job_id: cmd.id.clone(),
+                            },
+                            window,
+                            Some(format!("ack:{}", cmd.id)),
+                            Duration::ZERO,
+                        );
+                    } else if let Some(chime) = self.cues.sound(cue_key) {
+                        self.voice.say_chime(
+                            chime,
+                            Kind::Ack {
+                                job_id: cmd.id.clone(),
+                            },
+                            window,
+                            Some(format!("ack:{}", cmd.id)),
+                            Duration::ZERO,
+                        );
+                    }
                 }
                 notify(ZoraEvent::CommandQueued {
                     id: cmd.id,

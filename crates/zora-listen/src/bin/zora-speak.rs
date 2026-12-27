@@ -493,11 +493,68 @@ mod imp {
             .is_ok_and(|s| s.success())
     }
 
+    /// Synthesizes a short, warm harmonic bell chime in memory (zero ONNX load).
+    fn synthesize_chime(name: &str) -> Result<(Vec<f32>, u32), String> {
+        const RATE: u32 = 48_000;
+        // (start_sec, freq_hz, decay_sec, gain)
+        let notes: &[(f32, f32, f32, f32)] = match name {
+            // Warm rising D major triad (D5 -> F#5 -> A5) — iconic Dawn acknowledgment.
+            "dawn" => &[
+                (0.00, 587.33, 0.24, 0.22),
+                (0.065, 739.99, 0.26, 0.20),
+                (0.130, 880.00, 0.34, 0.22),
+            ],
+            // Bright completion shimmer (D5 -> A5 -> D6).
+            "clear" => &[
+                (0.00, 587.33, 0.26, 0.20),
+                (0.075, 880.00, 0.30, 0.20),
+                (0.150, 1174.66, 0.40, 0.18),
+            ],
+            // Soft descending dusk interval (A4 -> E4).
+            "dusk" => &[(0.00, 440.00, 0.24, 0.20), (0.090, 329.63, 0.32, 0.20)],
+            other => {
+                return Err(format!(
+                    "unknown chime '{other}' (expected dawn, clear, or dusk)"
+                ));
+            }
+        };
+        let dur_sec: f32 = notes
+            .iter()
+            .map(|(s, _, d, _)| s + d * 2.5)
+            .fold(0.45_f32, f32::max);
+        let len = (dur_sec * RATE as f32) as usize;
+        let mut samples = vec![0.0_f32; len];
+        for &(start_s, freq, decay_s, gain) in notes {
+            let start_i = (start_s * RATE as f32) as usize;
+            let note_len = ((decay_s * 2.5) * RATE as f32) as usize;
+            for j in 0..note_len {
+                let idx = start_i + j;
+                if idx >= len {
+                    break;
+                }
+                let t = j as f32 / RATE as f32;
+                let attack = (t / 0.008).min(1.0);
+                let env = attack * (-t / (decay_s * 0.55)).exp();
+                let w = 2.0 * std::f32::consts::PI * freq * t;
+                // Fundamental + gentle 2nd & 3rd bell partials for warmth.
+                let tone = w.sin() + 0.22 * (2.0 * w).sin() + 0.06 * (3.0 * w).sin();
+                samples[idx] += tone * env * gain;
+            }
+        }
+        Ok((samples, RATE))
+    }
+
+    pub fn play_chime(name: &str) -> Result<(), String> {
+        let (samples, rate) = synthesize_chime(name)?;
+        play_audio(&samples, rate)
+    }
+
     pub fn run() -> Result<(), String> {
         let args: Vec<String> = std::env::args().skip(1).collect();
         let mut sid = 0i32;
         let mut speed = 1.0f32;
         let mut wav_out: Option<String> = None;
+        let mut chime: Option<String> = None;
 
         let mut i = 0;
         while i < args.len() {
@@ -511,6 +568,10 @@ mod imp {
                         return Ok(());
                     }
                     std::process::exit(1);
+                }
+                "--chime" => {
+                    i += 1;
+                    chime = Some(args.get(i).ok_or("--chime requires a name")?.clone());
                 }
                 "--sid" => {
                     i += 1;
@@ -535,13 +596,17 @@ mod imp {
                 }
                 "-h" | "--help" => {
                     println!(
-                        "Usage:\n  zora-speak [--sid N] [--speed F] [--wav PATH] < text\n  zora-speak setup [--force]\n  zora-speak ready"
+                        "Usage:\n  zora-speak [--sid N] [--speed F] [--wav PATH] < text\n  zora-speak --chime dawn|clear|dusk\n  zora-speak setup [--force]\n  zora-speak ready"
                     );
                     return Ok(());
                 }
                 other => return Err(format!("unknown argument: {other}")),
             }
             i += 1;
+        }
+
+        if let Some(name) = chime {
+            return play_chime(&name);
         }
 
         let mut text = String::new();
