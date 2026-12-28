@@ -190,14 +190,17 @@ verified (~0.1% idle CPU, ~9 MB RSS).
   with `superwhisper audio set keepMicrophoneReady false`.
 - **Screen.** Screenshots, recordings and the windows in the [context](#context) work through Hyprland; Omarchy
   already ships the programs they need.
-- **Bar widget (Sonic Dawn).** A native Omarchy shell plugin lives in
-  `packaging/linux/omarchy-plugin/laszukdawid.zora/`. Copy (or symlink) it to
-  `~/.config/omarchy/plugins/laszukdawid.zora` and run `omarchy bar put laszukdawid.zora --section right`.
+- **Bar widget (Sonic Dawn).** Install the standalone Omarchy shell plugin from
+  [laszukdawid/omarchy-zora](https://github.com/laszukdawid/omarchy-zora) with
+  `omarchy plugin add https://github.com/laszukdawid/omarchy-zora.git --enable` (and update with
+  `omarchy plugin update laszukdawid.zora`). A synced copy also lives in
+  `packaging/linux/omarchy-plugin/laszukdawid.zora/` for local development.
   It watches `zora-desktop`'s `status.json` live: the sun sets below the horizon when paused, rises when listening,
   and ripples/sweeps the wave bars while capturing or running a command. Left-click opens a popup with a green/yellow
-  **On/Paused** toggle, **Pause for 1 Hour**, live **Executions** and **Transcript** tabs, and **Restart Zora**;
-  right-click toggles Pause/Resume. Set `"tray": false` under `plugins.desktop.config` to hide the duplicate
-  system tray icon while keeping desktop notifications.
+  **On/Paused** toggle, **Speak Replies** toggle, **Pause for 1 Hour**, live **Executions** and **Transcript** tabs,
+  and **Restart Zora**; right-click toggles Pause/Resume, and `omarchy-shell laszukdawid.zora <action>` exposes IPC
+  controls. Set `"tray": false` under `plugins.desktop.config` to hide the duplicate system tray icon while keeping
+  desktop notifications.
 - **Spoken replies.** Run `zora-speak setup` to download the local Kokoro int8 voice model (`~/.local/share/zora/models/kokoro-int8-en-v0_19`)
   and set `"speakReplies": true` in `~/.config/zora/config.json`. `zora-platform info` advertises `"say"` automatically once the model is installed.
 

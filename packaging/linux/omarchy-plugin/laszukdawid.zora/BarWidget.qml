@@ -4,6 +4,7 @@ import Quickshell.Io
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
+import "Model.js" as Model
 
 BarWidget {
   id: root
@@ -12,10 +13,11 @@ BarWidget {
   implicitHeight: button.implicitHeight
 
   // Live state from zora-desktop's status.json; can also be overridden via
-  // `omarchy agent look plugin --set previewState=paused` for visual inspection.
+  // `omarchy agent look plugin --set previewState=listening` for visual inspection.
   property string zoraState: "stopped"
   property string previewState: ""
-  readonly property string activeState: previewState !== "" ? previewState : zoraState
+  readonly property bool isPreview: previewState !== ""
+  readonly property string activeState: isPreview ? previewState : zoraState
   property bool zoraRunning: false
   property bool zoraPaused: false
   property string stateLine: ""
@@ -32,32 +34,51 @@ BarWidget {
   property string activeTab: "responses"
   property string lastError: ""
   property bool popupOpen: false
+  readonly property bool opened: popupOpen
 
   readonly property string homeDir: Quickshell.env("HOME") || ""
   readonly property string stateDir: Quickshell.env("XDG_STATE_HOME") || (homeDir + "/.local/state")
-  readonly property string statusPath: String(root.setting("statusFile", stateDir + "/zora/status.json"))
-  readonly property string zoradBin: String(root.setting("zorad", homeDir + "/.local/bin/zorad"))
-  readonly property string zoradConfig: String(root.setting("zoradConfig", ""))
+  readonly property string configuredStatusPath: String(root.setting("statusFile", "") || "").trim()
+  readonly property string statusPath: configuredStatusPath !== "" ? configuredStatusPath : (stateDir + "/zora/status.json")
+  readonly property string configuredZoradBin: String(root.setting("zorad", "") || "").trim()
+  property string resolvedZoradBin: ""
+  readonly property string zoradBin: configuredZoradBin !== ""
+    ? configuredZoradBin
+    : (resolvedZoradBin !== "" ? resolvedZoradBin : (homeDir + "/.local/bin/zorad"))
+  readonly property string zoradConfig: String(root.setting("zoradConfig", "") || "").trim()
 
-  readonly property bool isPaused: previewState !== "" ? previewState === "paused" : zoraPaused
+  readonly property bool isPaused: isPreview ? previewState === "paused" : zoraPaused
   readonly property bool isUrgent: activeState === "failed" || activeState === "degraded"
   readonly property bool reducedMotion: Style.reduceMotion || root.underFullscreen
+
+  function open() {
+    popupOpen = true
+  }
 
   function close() {
     popupOpen = false
   }
 
-  onPopupOpenChanged: {
-    if (popupOpen) refreshHistory()
+  function toggle() {
+    popupOpen = !popupOpen
   }
 
-  // Neutralize markup before passing dynamic text to Omarchy-owned sinks (e.g. tooltip).
-  function plainText(value) {
-    return String(value || "")
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .slice(0, 240)
+  Component.onCompleted: resolveZorad()
+  onConfiguredZoradBinChanged: resolveZorad()
+
+  onPopupOpenChanged: {
+    if (popupOpen && !isPreview) refreshHistory()
+  }
+
+  function resolveZorad() {
+    if (configuredZoradBin !== "" || resolveProc.running) return
+    resolveProc.command = [
+      "bash", "-c",
+      'for c in "$HOME/.local/bin/zorad" "$(command -v zorad 2>/dev/null)"; do ' +
+        '[ -n "$c" ] && [ -x "$c" ] && { printf "%s\\n" "$c"; exit 0; }; ' +
+      'done'
+    ]
+    resolveProc.running = true
   }
 
   function formatTime(unixSeconds) {
@@ -68,86 +89,40 @@ BarWidget {
   }
 
   function zoradCmd(args) {
-    var cmd = [root.zoradBin]
-    if (root.zoradConfig !== "") cmd.push("--config", root.zoradConfig)
-    return cmd.concat(args)
+    return Model.buildZoradCommand(root.zoradBin, root.zoradConfig, args)
   }
 
   function applyStatus(raw) {
-    if (!raw || raw.length > 65536) return
-    try {
-      var data = JSON.parse(raw)
-      if (!data || typeof data !== "object") return
-      var allowed = {
-        idle: true, paused: true, listening: true, running: true,
-        done: true, failed: true, degraded: true, stopped: true
-      }
-      var nextIcon = String(data.icon || "stopped")
-      if (allowed[nextIcon]) root.zoraState = nextIcon
-      root.zoraRunning = data.running === true
-      root.zoraPaused = typeof data.paused === "boolean" ? data.paused : (nextIcon === "paused")
-      root.stateLine = String(data.stateLine || "").slice(0, 160)
-      root.statusTooltip = String(data.tooltip || "").slice(0, 240)
-      root.pauseEnabled = data.pauseEnabled === true
-      root.showPauseHour = data.showPauseHour === true
-      if (typeof data.speakReplies === "boolean") {
-        root.speakReplies = data.speakReplies
-        root.speechKnown = true
-        root.speakPending = false
-      } else {
-        root.speechKnown = false
-      }
-      root.speechAvailable = data.speechAvailable !== false
-      root.activeStep = typeof data.activeStep === "string" ? data.activeStep.slice(0, 120) : ""
-      root.lastError = ""
-      retryTimer.stop()
-    } catch (e) {
-      // Ignore partial writes; FileView re-fires once the atomic rename lands.
+    var parsed = Model.parseStatus(raw)
+    if (!parsed.ok) return
+    root.zoraState = parsed.icon
+    root.zoraRunning = parsed.running
+    root.zoraPaused = parsed.paused
+    root.stateLine = parsed.stateLine
+    root.statusTooltip = parsed.tooltip
+    root.pauseEnabled = parsed.pauseEnabled
+    root.showPauseHour = parsed.showPauseHour
+    if (parsed.speechKnown) {
+      root.speakReplies = parsed.speakReplies
+      root.speechKnown = true
+      root.speakPending = false
+    } else {
+      root.speechKnown = false
     }
+    root.speechAvailable = parsed.speechAvailable
+    root.activeStep = parsed.activeStep
+    root.lastError = ""
+    retryTimer.stop()
   }
 
   function applyCommands(raw) {
-    if (!raw || raw.length > 524288) return
-    try {
-      var data = JSON.parse(raw)
-      var list = Array.isArray(data && data.commands) ? data.commands : []
-      var out = []
-      var start = Math.max(0, list.length - 10)
-      for (var i = list.length - 1; i >= start; i--) {
-        var c = list[i]
-        if (!c || typeof c !== "object") continue
-        out.push({
-          time: formatTime(c.finished_at || c.captured_at),
-          harness: String(c.harness || "").slice(0, 24),
-          prompt: String(c.text || "").trim().slice(0, 120),
-          status: String(c.status || "").slice(0, 24),
-          summary: String(c.summary || c.error || "").trim().slice(0, 320)
-        })
-      }
-      root.recentResponses = out
-    } catch (e) {
-    }
+    var parsed = Model.parseCommands(raw, formatTime)
+    if (parsed.ok) root.recentResponses = parsed.items
   }
 
   function applyTranscript(raw) {
-    if (!raw || raw.length > 262144) return
-    try {
-      var data = JSON.parse(raw)
-      var segs = Array.isArray(data && data.segments) ? data.segments : []
-      var out = []
-      for (var i = segs.length - 1; i >= 0 && out.length < 15; i--) {
-        var s = segs[i]
-        if (!s || typeof s !== "object") continue
-        var text = String(s.text || "").trim().slice(0, 200)
-        if (text.length === 0) continue
-        out.push({
-          time: formatTime(s.start),
-          text: text
-        })
-      }
-      root.recentTranscript = out
-    } catch (e) {
-    }
+    var parsed = Model.parseTranscript(raw, formatTime)
+    if (parsed.ok) root.recentTranscript = parsed.items
   }
 
   function refreshHistory() {
@@ -162,35 +137,48 @@ BarWidget {
   }
 
   function runZorad(args) {
-    if (cmdProc.running) return
+    if (cmdProc.running) return false
     root.lastError = ""
     cmdProc.command = zoradCmd(args)
     cmdProc.running = true
+    return true
+  }
+
+  function pauseListening() {
+    if (!root.zoraRunning || !root.pauseEnabled) return false
+    return runZorad(["pause"])
+  }
+
+  function resumeListening() {
+    if (!root.zoraRunning || !root.pauseEnabled) return false
+    return runZorad(["resume"])
   }
 
   function togglePause() {
-    if (!root.zoraRunning || !root.pauseEnabled) return
-    runZorad(root.isPaused ? ["resume"] : ["pause"])
+    if (!root.zoraRunning || !root.pauseEnabled) return false
+    return runZorad(root.isPaused ? ["resume"] : ["pause"])
   }
 
   function pauseOneHour() {
-    if (!root.zoraRunning || !root.pauseEnabled) return
-    runZorad(["pause", "1h"])
+    if (!root.zoraRunning || !root.pauseEnabled) return false
+    return runZorad(["pause", "1h"])
   }
 
   function toggleSpeak() {
-    if (!root.zoraRunning || !root.speechAvailable || root.speakPending || speakProc.running) return
+    if (!root.zoraRunning || !root.speechAvailable || root.speakPending || speakProc.running) return false
     root.lastError = ""
     root.speakPending = true
     var next = !root.speakReplies
     speakProc.command = zoradCmd(["settings", "set", JSON.stringify({ speakReplies: next })])
     speakProc.running = true
+    return true
   }
 
   function restartService() {
-    if (restartProc.running) return
+    if (restartProc.running) return false
     root.lastError = ""
     restartProc.running = true
+    return true
   }
 
   Commons.Translations {
@@ -198,12 +186,39 @@ BarWidget {
     directory: Qt.resolvedUrl("i18n")
   }
 
+  ShellIpc {
+    target: "laszukdawid.zora"
+
+    function open(): void { root.open() }
+    function close(): void { root.close() }
+    function show(): void { root.open() }
+    function hide(): void { root.close() }
+    function toggle(): void { root.toggle() }
+    function pause(): string { return root.pauseListening() ? "ok" : "unavailable" }
+    function resume(): string { return root.resumeListening() ? "ok" : "unavailable" }
+    function togglePause(): string { return root.togglePause() ? "ok" : "unavailable" }
+    function pauseHour(): string { return root.pauseOneHour() ? "ok" : "unavailable" }
+    function toggleSpeak(): string { return root.toggleSpeak() ? "ok" : "unavailable" }
+    function restart(): string { return root.restartService() ? "ok" : "unavailable" }
+    function status(): string {
+      return JSON.stringify({
+        state: root.activeState,
+        running: root.zoraRunning,
+        paused: root.isPaused,
+        speakReplies: root.speakReplies,
+        speechAvailable: root.speechAvailable,
+        activeStep: root.activeStep,
+        stateLine: root.stateLine
+      })
+    }
+  }
+
   // Live refresh only while the popup is open (zero polling when closed).
   Timer {
     id: liveHistoryTimer
     interval: 2000
     repeat: true
-    running: root.popupOpen
+    running: root.popupOpen && !root.isPreview
     onTriggered: root.refreshHistory()
   }
 
@@ -236,6 +251,18 @@ BarWidget {
   }
 
   Process {
+    id: resolveProc
+    running: false
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var resolved = String(text || "").trim()
+        if (resolved.length > 0) root.resolvedZoradBin = resolved
+      }
+    }
+  }
+
+  Process {
     id: cmdProc
     running: false
     onExited: function(code) {
@@ -249,13 +276,10 @@ BarWidget {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        try {
-          var data = JSON.parse(text)
-          if (data && Array.isArray(data.problems) && data.problems.length > 0) {
-            root.speakPending = false
-            root.lastError = "Saved, but not applied: " + data.problems.join("; ")
-          }
-        } catch (e) {
+        var problems = Model.parseSettingsProblems(text)
+        if (problems.length > 0) {
+          root.speakPending = false
+          root.lastError = strings.t("error.notApplied").arg(problems.join("; "))
         }
       }
     }
@@ -305,9 +329,11 @@ BarWidget {
     anchors.fill: parent
     bar: root.bar
     active: root.isUrgent || root.activeState === "listening" || root.activeState === "running"
-    tooltipText: root.statusTooltip !== ""
-      ? root.plainText(root.statusTooltip)
-      : strings.t("title") + ": " + root.localizedStatus
+    tooltipText: Model.tooltipText(
+      root.isPreview ? "" : root.statusTooltip,
+      strings.t("title"),
+      root.localizedStatus
+    )
 
     iconComponent: Component {
       SonicDawnIcon {
@@ -468,7 +494,7 @@ BarWidget {
         opacity: 0.6
       }
 
-      // Tab bar: Responses / Transcript
+      // Tab bar: Executions / Transcript
       Row {
         width: parent.width
         spacing: Style.space(6)
@@ -521,7 +547,7 @@ BarWidget {
           width: historyFlick.width
           spacing: Style.space(8)
 
-          // Responses view
+          // Executions view
           Text {
             visible: root.activeTab === "responses" && root.recentResponses.length === 0
             width: parent.width
@@ -543,15 +569,11 @@ BarWidget {
                 width: parent.width
                 textFormat: Text.PlainText
                 text: {
-                  var parts = []
-                  if (modelData.time !== "") parts.push(modelData.time)
-                  if (modelData.harness !== "") parts.push(modelData.harness)
                   var statusLabel = modelData.status === "succeeded" ? strings.t("exec.done")
                     : (modelData.status === "running" ? strings.t("exec.running")
                     : (modelData.status === "queued" ? strings.t("exec.queued")
                     : (modelData.status === "failed" ? strings.t("exec.failed") : modelData.status)))
-                  if (statusLabel !== "") parts.push(statusLabel)
-                  return parts.join(" · ")
+                  return Model.formatExecutionMeta(modelData, statusLabel)
                 }
                 color: modelData.status === "failed" ? Commons.Color.urgent
                   : ((modelData.status === "running" || modelData.status === "queued") ? Commons.Color.accent : Commons.Color.muted)

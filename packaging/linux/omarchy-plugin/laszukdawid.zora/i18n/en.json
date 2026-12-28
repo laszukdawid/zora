@@ -24,5 +24,6 @@
   "exec.done": "done",
   "exec.failed": "failed",
   "error.command": "Command failed (exit %1)",
+  "error.notApplied": "Saved, but not applied: %1",
   "hint.rightClick": "Right-click icon to pause or resume"
 }
