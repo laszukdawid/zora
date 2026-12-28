@@ -12,9 +12,8 @@ permissions:
 
 jobs:
   build:
-    # No secrets here: this job compiles the tagged code.
-    # macos-15 (arm64) ships Xcode 26 and avoids macos-26/macos-latest runner contention.
-    runs-on: ${{ vars.MACOS_RELEASE_RUNNER || vars.MACOS_RUNNER || 'macos-15' }}
+    # No secrets here: this job compiles the tagged code (arm64 Apple Silicon binary).
+    runs-on: ${{ vars.MACOS_RELEASE_RUNNER || 'macos-15' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -36,7 +35,7 @@ jobs:
 
   sign:
     needs: build
-    runs-on: ${{ vars.MACOS_RELEASE_RUNNER || vars.MACOS_RUNNER || 'macos-15' }}
+    runs-on: ${{ vars.MACOS_RELEASE_RUNNER || 'macos-15' }}
     timeout-minutes: 60
     # Holds the secrets; protect it with required reviewers (docs/development.md#releases).
     environment: release

@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       macos_runner:
-        description: "Optional macOS runner override (default: vars.MACOS_RUNNER or macos-15)"
+        description: "Optional macOS runner override (default: vars.MACOS_RUNNER or macos-15-intel)"
         required: false
         type: string
 
@@ -82,8 +82,8 @@ jobs:
   macos:
     needs: changes
     if: needs.changes.outputs.macos == 'true'
-    # Any macOS runner with Xcode 26 works (macos-15 avoids macos-26/macos-latest queue contention).
-    runs-on: ${{ inputs.macos_runner || vars.MACOS_RUNNER || 'macos-15' }}
+    # Any macOS runner with Xcode 26 works; macos-15-intel avoids the congested macOS arm64 pool.
+    runs-on: ${{ inputs.macos_runner || vars.MACOS_RUNNER || 'macos-15-intel' }}
     steps:
       - uses: actions/checkout@v5
       - name: Select Xcode 26
