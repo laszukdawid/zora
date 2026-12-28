@@ -34,6 +34,10 @@ BarWidget {
   property var stoppingJobs: ({})
   property var pendingCancels: []
   property string activeCancelId: ""
+  property bool supportsTrace: false
+  property bool supportsQueuedCancel: false
+  readonly property bool traceAvailable: isPreview || supportsTrace
+  readonly property bool queuedCancelAvailable: isPreview || supportsQueuedCancel
   property string activeTab: "responses"
   property string lastError: ""
   property bool popupOpen: false
@@ -41,14 +45,18 @@ BarWidget {
 
   readonly property string homeDir: Quickshell.env("HOME") || ""
   readonly property string stateDir: Quickshell.env("XDG_STATE_HOME") || (homeDir + "/.local/state")
+  property string shellCwd: ""
   readonly property string configuredStatusPath: String(root.setting("statusFile", "") || "").trim()
   readonly property string statusPath: configuredStatusPath !== "" ? configuredStatusPath : (stateDir + "/zora/status.json")
   readonly property string configuredZoradBin: String(root.setting("zorad", "") || "").trim()
   property string resolvedZoradBin: ""
-  readonly property string zoradBin: configuredZoradBin !== ""
-    ? configuredZoradBin
-    : (resolvedZoradBin !== "" ? resolvedZoradBin : (homeDir + "/.local/bin/zorad"))
+  readonly property string zoradBin: resolvedZoradBin !== ""
+    ? resolvedZoradBin
+    : (configuredZoradBin !== ""
+      ? Model.resolveLocalPath(configuredZoradBin, root.homeDir, root.shellCwd, false)
+      : (homeDir + "/.local/bin/zorad"))
   readonly property string zoradConfig: String(root.setting("zoradConfig", "") || "").trim()
+  readonly property string resolvedZoradConfig: Model.resolveLocalPath(zoradConfig, root.homeDir, root.shellCwd, true)
 
   readonly property bool isPaused: isPreview ? previewState === "paused" : zoraPaused
   readonly property bool isUrgent: activeState === "failed" || activeState === "degraded"
@@ -66,22 +74,47 @@ BarWidget {
     popupOpen = !popupOpen
   }
 
-  Component.onCompleted: resolveZorad()
-  onConfiguredZoradBinChanged: resolveZorad()
+  Component.onCompleted: {
+    syncExecutionsModel(root.recentResponses)
+    resolveZorad()
+  }
+  onConfiguredZoradBinChanged: {
+    root.resolvedZoradBin = ""
+    root.supportsTrace = false
+    root.supportsQueuedCancel = false
+    resolveZorad()
+  }
+  onRecentResponsesChanged: syncExecutionsModel(root.recentResponses)
 
   onPopupOpenChanged: {
     if (popupOpen && !isPreview) refreshHistory()
   }
 
   function resolveZorad() {
-    if (configuredZoradBin !== "" || resolveProc.running) return
+    if (resolveProc.running) return
     resolveProc.command = [
       "bash", "-c",
+      'pwd -P; ' +
+      'if [ -n "$1" ]; then ' +
+        'p="$1"; ' +
+        'case "$p" in "~") p="$HOME";; "~/"*) p="$HOME/${p#\\~/}";; esac; ' +
+        'if [[ "$p" == */* ]]; then realpath -m -- "$p" 2>/dev/null || printf "%s\\n" "$p"; ' +
+        'else command -v "$p" 2>/dev/null || printf "%s\\n" "$p"; fi; ' +
+        'exit 0; ' +
+      'fi; ' +
       'for c in "$HOME/.local/bin/zorad" "$(command -v zorad 2>/dev/null)"; do ' +
-        '[ -n "$c" ] && [ -x "$c" ] && { printf "%s\\n" "$c"; exit 0; }; ' +
-      'done'
+        '[ -n "$c" ] && [ -x "$c" ] && { realpath -m -- "$c" 2>/dev/null || printf "%s\\n" "$c"; exit 0; }; ' +
+      'done',
+      "resolve-zorad",
+      configuredZoradBin
     ]
     resolveProc.running = true
+  }
+
+  function probeCapabilities() {
+    if (isPreview || probeProc.running || root.zoradBin === "") return
+    probeProc.command = [root.zoradBin, "--help"]
+    probeProc.running = true
   }
 
   function formatTime(unixSeconds) {
@@ -92,7 +125,7 @@ BarWidget {
   }
 
   function zoradCmd(args) {
-    return Model.buildZoradCommand(root.zoradBin, root.zoradConfig, args)
+    return Model.buildZoradCommand(root.zoradBin, root.resolvedZoradConfig, args)
   }
 
   function applyStatus(raw) {
@@ -118,9 +151,66 @@ BarWidget {
     retryTimer.stop()
   }
 
+  ListModel {
+    id: executionsModel
+  }
+
+  function executionRowObject(item) {
+    return {
+      execId: String(item.id || ""),
+      time: String(item.time || ""),
+      harness: String(item.harness || ""),
+      prompt: String(item.prompt || ""),
+      status: String(item.status || ""),
+      summary: String(item.summary || ""),
+      sessionId: String(item.sessionId || ""),
+      workspace: String(item.workspace || "")
+    }
+  }
+
+  // Update ListModel in place by stable execution id so 2s refreshes never recreate
+  // unchanged row delegates or drop in-flight Trace/Stop clicks.
+  function syncExecutionsModel(items) {
+    var list = (items && typeof items.length === "number") ? items : []
+    var fields = ["execId", "time", "harness", "prompt", "status", "summary", "sessionId", "workspace"]
+    for (var i = 0; i < list.length; i++) {
+      var target = executionRowObject(list[i])
+      var found = -1
+      if (target.execId !== "") {
+        for (var j = i; j < executionsModel.count; j++) {
+          if (executionsModel.get(j).execId === target.execId) {
+            found = j
+            break
+          }
+        }
+      } else if (i < executionsModel.count && executionsModel.get(i).execId === "") {
+        found = i
+      }
+      if (found === -1) {
+        executionsModel.insert(i, target)
+      } else {
+        if (found !== i) executionsModel.move(found, i, 1)
+        var cur = executionsModel.get(i)
+        for (var k = 0; k < fields.length; k++) {
+          var key = fields[k]
+          if (cur[key] !== target[key]) {
+            executionsModel.setProperty(i, key, target[key])
+          }
+        }
+      }
+    }
+    while (executionsModel.count > list.length) {
+      executionsModel.remove(executionsModel.count - 1)
+    }
+  }
+
   function applyCommands(raw) {
     var parsed = Model.parseCommands(raw, formatTime)
     if (!parsed.ok) return
+    if (parsed.capabilities && parsed.capabilities.known) {
+      root.supportsTrace = parsed.capabilities.trace
+      root.supportsQueuedCancel = parsed.capabilities.queuedCancel
+    }
     root.recentResponses = parsed.items
     // Clear stopping flags once a job leaves active state or disappears from recent results.
     var activeIds = {}
@@ -216,20 +306,19 @@ BarWidget {
     if (cancelProc.running || root.pendingCancels.length === 0) return
     var nextId = root.pendingCancels[0]
     root.pendingCancels = root.pendingCancels.slice(1)
-    var cmd = Model.buildCancelJobCommand(root.zoradBin, root.zoradConfig, nextId)
+    var cmd = Model.buildCancelJobCommand(root.zoradBin, root.resolvedZoradConfig, nextId)
     if (cmd.length === 0) {
       setJobStopping(nextId, false)
       pumpCancelQueue()
       return
     }
     root.activeCancelId = nextId
+    cancelProc.errText = ""
     cancelProc.command = cmd
     cancelProc.running = true
   }
 
-  function cancelJobById(jobId) {
-    var id = String(jobId || "").trim()
-    if (!Model.validJobId(id)) return false
+  function enqueueCancel(id) {
     if (root.stoppingJobs[id]) return true
     root.lastError = ""
     setJobStopping(id, true)
@@ -238,24 +327,56 @@ BarWidget {
     return true
   }
 
+  function cancelJobById(jobId) {
+    var resolved = Model.resolveUniqueJobId(jobId, root.recentResponses, true)
+    if (!resolved.ok) return resolved.reason
+    for (var i = 0; i < root.recentResponses.length; i++) {
+      var item = root.recentResponses[i]
+      if (item && item.id === resolved.id && item.status === "queued" && !root.queuedCancelAvailable) {
+        return "unsupported"
+      }
+    }
+    enqueueCancel(resolved.id)
+    return "ok"
+  }
+
   function cancelJob(item) {
-    if (!Model.canStopExecution(item)) return false
-    return cancelJobById(item.id)
+    if (!Model.canStopExecution(item, root.queuedCancelAvailable)) return false
+    return enqueueCancel(item.id)
   }
 
   function openTraceById(jobId) {
-    var id = String(jobId || "").trim()
-    var cmd = Model.buildTraceLaunchCommand(root.zoradBin, root.zoradConfig, id)
+    if (!root.traceAvailable) return "unsupported"
+    var resolved = Model.resolveUniqueJobId(jobId, root.recentResponses, false)
+    if (!resolved.ok) return resolved.reason
+    var cmd = Model.buildTraceLaunchCommand(
+      root.zoradBin,
+      root.resolvedZoradConfig,
+      resolved.id,
+      root.homeDir,
+      root.shellCwd
+    )
+    if (cmd.length === 0) return "invalid"
+    root.lastError = ""
+    root.popupOpen = false
+    Commons.Util.execArgv(cmd)
+    return "ok"
+  }
+
+  function openTrace(item) {
+    if (!Model.canInspectExecution(item, root.traceAvailable)) return false
+    var cmd = Model.buildTraceLaunchCommand(
+      root.zoradBin,
+      root.resolvedZoradConfig,
+      item.id,
+      root.homeDir,
+      root.shellCwd
+    )
     if (cmd.length === 0) return false
     root.lastError = ""
     root.popupOpen = false
     Commons.Util.execArgv(cmd)
     return true
-  }
-
-  function openTrace(item) {
-    if (!Model.canInspectExecution(item)) return false
-    return openTraceById(item.id)
   }
 
   function executionStatusLabel(item) {
@@ -291,8 +412,8 @@ BarWidget {
     function pauseHour(): string { return root.pauseOneHour() ? "ok" : "unavailable" }
     function toggleSpeak(): string { return root.toggleSpeak() ? "ok" : "unavailable" }
     function restart(): string { return root.restartService() ? "ok" : "unavailable" }
-    function cancel(jobId: string): string { return root.cancelJobById(jobId) ? "ok" : "invalid" }
-    function trace(jobId: string): string { return root.openTraceById(jobId) ? "ok" : "invalid" }
+    function cancel(jobId: string): string { return root.cancelJobById(jobId) }
+    function trace(jobId: string): string { return root.openTraceById(jobId) }
     function status(): string {
       return JSON.stringify({
         state: root.activeState,
@@ -359,8 +480,29 @@ BarWidget {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        var resolved = String(text || "").trim()
-        if (resolved.length > 0) root.resolvedZoradBin = resolved
+        var lines = String(text || "").trim().split("\n")
+        if (lines.length > 0 && lines[0].trim().length > 0) {
+          root.shellCwd = lines[0].trim()
+        }
+        if (lines.length > 1 && lines[1].trim().length > 0) {
+          root.resolvedZoradBin = lines[1].trim()
+        }
+        root.probeCapabilities()
+      }
+    }
+  }
+
+  Process {
+    id: probeProc
+    running: false
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var caps = Model.parseZoradHelpCapabilities(text)
+        if (caps.known) {
+          root.supportsTrace = caps.trace
+          root.supportsQueuedCancel = caps.queuedCancel
+        }
       }
     }
   }
@@ -428,6 +570,18 @@ BarWidget {
         }
       }
       root.pumpCancelQueue()
+    }
+    onRunningChanged: {
+      // If the binary is missing or not executable, Process flips running=false
+      // without emitting exited; clear the stuck stopping state and drain the queue.
+      if (!running && root.activeCancelId !== "") {
+        var failedId = root.activeCancelId
+        root.activeCancelId = ""
+        cancelProc.errText = ""
+        root.setJobStopping(failedId, false)
+        root.lastError = strings.t("error.cancelStart")
+        root.pumpCancelQueue()
+      }
     }
   }
 
@@ -680,7 +834,7 @@ BarWidget {
 
           // Executions view
           Text {
-            visible: root.activeTab === "responses" && root.recentResponses.length === 0
+            visible: root.activeTab === "responses" && executionsModel.count === 0
             width: parent.width
             textFormat: Text.PlainText
             text: strings.t("empty.responses")
@@ -690,14 +844,31 @@ BarWidget {
           }
 
           Repeater {
-            model: root.activeTab === "responses" ? root.recentResponses : []
+            model: root.activeTab === "responses" ? executionsModel : null
             delegate: Rectangle {
-              required property var modelData
-              readonly property bool isActive: Model.isActiveStatus(modelData.status)
-              readonly property bool isStopped: Model.isCancelledExecution(modelData)
-              readonly property bool canStop: Model.canStopExecution(modelData)
-              readonly property bool isStopping: Boolean(root.stoppingJobs[modelData.id])
-              readonly property bool canInspect: Model.canInspectExecution(modelData)
+              required property string execId
+              required property string time
+              required property string harness
+              required property string prompt
+              required property string status
+              required property string summary
+              required property string sessionId
+              required property string workspace
+              readonly property var itemData: ({
+                id: execId,
+                time: time,
+                harness: harness,
+                prompt: prompt,
+                status: status,
+                summary: summary,
+                sessionId: sessionId,
+                workspace: workspace
+              })
+              readonly property bool isActive: Model.isActiveStatus(status)
+              readonly property bool isStopped: Model.isCancelledExecution(itemData)
+              readonly property bool canStop: Model.canStopExecution(itemData, root.queuedCancelAvailable)
+              readonly property bool isStopping: Boolean(root.stoppingJobs[execId])
+              readonly property bool canInspect: Model.canInspectExecution(itemData, root.traceAvailable)
 
               width: historyContent.width
               height: execCol.implicitHeight + Style.space(12)
@@ -728,9 +899,9 @@ BarWidget {
                     anchors.verticalCenter: parent.verticalCenter
                     textFormat: Text.PlainText
                     elide: Text.ElideRight
-                    text: Model.formatExecutionMeta(modelData, root.executionStatusLabel(modelData))
+                    text: Model.formatExecutionMeta(itemData, root.executionStatusLabel(itemData))
                     color: isStopped ? Commons.Color.muted
-                      : (modelData.status === "failed" || modelData.status === "ambiguous" ? Commons.Color.urgent
+                      : (status === "failed" || status === "ambiguous" ? Commons.Color.urgent
                       : (isActive ? Commons.Color.accent : Commons.Color.muted))
                     font.family: Style.font.family
                     font.pixelSize: Style.font.caption
@@ -785,7 +956,7 @@ BarWidget {
                         anchors.fill: parent
                         hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
-                        onClicked: root.openTrace(modelData)
+                        onClicked: root.openTrace(itemData)
                       }
                     }
 
@@ -834,7 +1005,7 @@ BarWidget {
                         hoverEnabled: true
                         enabled: !isStopping
                         cursorShape: isStopping ? Qt.ArrowCursor : Qt.PointingHandCursor
-                        onClicked: root.cancelJob(modelData)
+                        onClicked: root.cancelJob(itemData)
                       }
                     }
                   }
@@ -843,7 +1014,7 @@ BarWidget {
                 Text {
                   width: parent.width
                   textFormat: Text.PlainText
-                  text: modelData.prompt
+                  text: prompt
                   color: Commons.Color.popups.text
                   font.family: Style.font.family
                   font.pixelSize: Style.font.caption
@@ -854,10 +1025,10 @@ BarWidget {
                 }
 
                 Text {
-                  visible: modelData.summary !== "" && !isStopped
+                  visible: summary !== "" && !isStopped
                   width: parent.width
                   textFormat: Text.PlainText
-                  text: modelData.summary
+                  text: summary
                   color: Commons.Color.muted
                   font.family: Style.font.family
                   font.pixelSize: Style.font.caption

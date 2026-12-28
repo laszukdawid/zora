@@ -430,26 +430,12 @@ impl Store {
             .map_err(|e| e.to_string())
     }
 
-    /// Looks up a single command by exact id or unambiguous newest prefix match.
-    pub fn command_by_prefix(&self, id_prefix: &str) -> Result<Option<CommandRow>, String> {
-        if id_prefix.is_empty() {
+    /// Looks up a single command by its exact id.
+    pub fn command_by_id(&self, id: &str) -> Result<Option<CommandRow>, String> {
+        if id.is_empty() {
             return Ok(None);
         }
         let (session_col, workspace_col) = self.command_meta_cols();
-        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<CommandRow> {
-            Ok(CommandRow {
-                id: r.get(0)?,
-                captured_at: r.get(1)?,
-                text: r.get(2)?,
-                harness: r.get(3)?,
-                status: r.get(4)?,
-                exit_code: r.get(5)?,
-                finished_at: r.get(6)?,
-                summary: r.get(7)?,
-                session_id: r.get(8)?,
-                workspace: r.get(9)?,
-            })
-        };
         let mut exact = self
             .db
             .prepare(&format!(
@@ -457,28 +443,61 @@ impl Store {
                  FROM commands WHERE id = ?1 LIMIT 1"
             ))
             .map_err(|e| e.to_string())?;
-        if let Some(row) = exact
-            .query_map([id_prefix], map_row)
-            .map_err(|e| e.to_string())?
-            .next()
-        {
-            return row.map(Some).map_err(|e| e.to_string());
-        }
-        let mut prefix = self
-            .db
-            .prepare(&format!(
-                "SELECT id,captured_wall,text,harness,status,exit_code,finished_wall,summary,{session_col},{workspace_col} \
-                 FROM commands WHERE SUBSTR(id, 1, LENGTH(?1)) = ?1 ORDER BY captured_wall DESC LIMIT 1"
-            ))
-            .map_err(|e| e.to_string())?;
-        match prefix
-            .query_map([id_prefix], map_row)
+        match exact
+            .query_map([id], Self::map_command_row)
             .map_err(|e| e.to_string())?
             .next()
         {
             Some(row) => row.map(Some).map_err(|e| e.to_string()),
             None => Ok(None),
         }
+    }
+
+    /// Looks up a single command by exact id or unambiguous prefix match.
+    /// Returns an error if multiple commands share the given prefix.
+    pub fn command_by_prefix(&self, id_prefix: &str) -> Result<Option<CommandRow>, String> {
+        if id_prefix.is_empty() {
+            return Ok(None);
+        }
+        if let Some(exact) = self.command_by_id(id_prefix)? {
+            return Ok(Some(exact));
+        }
+        let (session_col, workspace_col) = self.command_meta_cols();
+        let mut prefix = self
+            .db
+            .prepare(&format!(
+                "SELECT id,captured_wall,text,harness,status,exit_code,finished_wall,summary,{session_col},{workspace_col} \
+                 FROM commands WHERE SUBSTR(id, 1, LENGTH(?1)) = ?1 ORDER BY captured_wall DESC LIMIT 2"
+            ))
+            .map_err(|e| e.to_string())?;
+        let matches: Vec<CommandRow> = prefix
+            .query_map([id_prefix], Self::map_command_row)
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        match matches.as_slice() {
+            [] => Ok(None),
+            [one] => Ok(Some(one.clone())),
+            [a, b, ..] => Err(format!(
+                "ambiguous job id '{id_prefix}': matches {} and {}",
+                a.id, b.id
+            )),
+        }
+    }
+
+    fn map_command_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CommandRow> {
+        Ok(CommandRow {
+            id: r.get(0)?,
+            captured_at: r.get(1)?,
+            text: r.get(2)?,
+            harness: r.get(3)?,
+            status: r.get(4)?,
+            exit_code: r.get(5)?,
+            finished_at: r.get(6)?,
+            summary: r.get(7)?,
+            session_id: r.get(8)?,
+            workspace: r.get(9)?,
+        })
     }
 
     /// All command ids currently retained in the store (used to prune stale trace files).

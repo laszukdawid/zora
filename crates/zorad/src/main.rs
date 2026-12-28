@@ -386,6 +386,7 @@ fn cmd_commands(path: Option<PathBuf>, rest: &[String]) -> i32 {
         let out = serde_json::json!({
             "version": 1,
             "now": now,
+            "capabilities": {"trace": true, "queuedCancel": true},
             "config": {"ok": problems.is_empty(), "problems": problems},
             "commands": commands,
         });
@@ -805,9 +806,24 @@ fn cmd_jobs(config_path: Option<PathBuf>, rest: &[String]) -> i32 {
         let jobs = Store::open(&db, true)
             .and_then(|s| s.non_final_jobs())
             .unwrap_or_default();
-        let Some(job) = jobs.iter().find(|j| j.id.starts_with(id.as_str())) else {
-            eprintln!("no running job {id}");
-            return 1;
+        let job = if let Some(exact) = jobs.iter().find(|j| j.id == id.as_str()) {
+            exact
+        } else {
+            let matches: Vec<_> = jobs
+                .iter()
+                .filter(|j| j.id.starts_with(id.as_str()))
+                .collect();
+            match matches.as_slice() {
+                [] => {
+                    eprintln!("no running job {id}");
+                    return 1;
+                }
+                [one] => *one,
+                [a, b, ..] => {
+                    eprintln!("ambiguous job id '{id}': matches {} and {}", a.id, b.id);
+                    return 2;
+                }
+            }
         };
         // The guard does the signalling and records "cancelled"; nothing here confirms it.
         let Some(marker) = jobs::cancel_marker(&job.id) else {

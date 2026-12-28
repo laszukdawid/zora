@@ -33,6 +33,7 @@
   "exec.ambiguous": "needs check",
   "error.command": "Command failed (exit %1)",
   "error.cancel": "Could not stop execution: %1",
+  "error.cancelStart": "Could not start zorad to stop execution",
   "error.notApplied": "Saved, but not applied: %1",
   "hint.rightClick": "Right-click icon to pause or resume"
 }

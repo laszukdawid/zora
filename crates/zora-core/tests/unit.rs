@@ -523,9 +523,26 @@ fn store_persists_session_workspace_and_looks_up_by_prefix() {
         s.command_by_prefix("abcd1234").unwrap().unwrap().id,
         "abcd1234-5678-4000-8000-000000000001"
     );
-    // Prefix lookup must treat SQL LIKE wildcards literally.
+    // Prefix lookup must treat SQL LIKE wildcards literally and reject ambiguous prefixes.
     assert!(s.command_by_prefix("%").unwrap().is_none());
     assert!(s.command_by_prefix("abcd_234").unwrap().is_none());
+    s.record_command_with_meta(
+        "abcd9999-5678-4000-8000-000000000002",
+        "second",
+        "pi",
+        "queued",
+        None,
+        None,
+    );
+    let err = s.command_by_prefix("abcd").unwrap_err();
+    assert!(err.contains("ambiguous job id"), "{err}");
+    assert_eq!(
+        s.command_by_id("abcd1234-5678-4000-8000-000000000001")
+            .unwrap()
+            .unwrap()
+            .id,
+        "abcd1234-5678-4000-8000-000000000001"
+    );
     assert!(
         s.command_ids()
             .unwrap()

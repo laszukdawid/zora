@@ -267,6 +267,8 @@ pub struct Group {
     console: bool,
     /// Set by `zorad jobs cancel` (guard jobs only).
     cancel: Option<Arc<OwnedHandle>>,
+    /// Cancel marker file created when cancelling a queued job before its guard started.
+    cancel_marker: Option<std::path::PathBuf>,
 }
 
 impl Group {
@@ -319,10 +321,11 @@ impl Group {
 
     /// Whether `zorad jobs cancel` asked for this job to stop.
     pub fn cancel_requested(&self) -> bool {
-        self.cancel.as_ref().is_some_and(|e| {
+        let by_event = self.cancel.as_ref().is_some_and(|e| {
             // SAFETY: valid event handle.
             unsafe { WaitForSingleObject(e.as_raw_handle(), 0) == WAIT_OBJECT_0 }
-        })
+        });
+        by_event || self.cancel_marker.as_deref().is_some_and(marker_present)
     }
 }
 
@@ -622,12 +625,15 @@ pub fn spawn_held(spec: &JobSpec) -> Result<Held, String> {
         CREATE_NEW_PROCESS_GROUP,
     )
     .map_err(|e| format!("cannot execute {}: {e}", spec.argv[0]))?;
+    let cancel_marker =
+        (!spec.cancel_marker.is_empty()).then(|| std::path::PathBuf::from(&spec.cancel_marker));
     Ok(Held {
         group: Group {
             job: Arc::new(job),
             leader: s.pid,
             console: true,
             cancel: Some(Arc::new(cancel)),
+            cancel_marker,
         },
         process: s.process,
         thread: s.thread,
@@ -729,6 +735,7 @@ pub fn spawn_plugin(exe: &str, args: &[String]) -> io::Result<(PluginChild, Grou
             leader: s.pid,
             console: false,
             cancel: None,
+            cancel_marker: None,
         },
     ))
 }
@@ -747,8 +754,30 @@ pub fn reap_job(id: &str, _pgid: i32, _gate_start: i64, grace: Duration) -> bool
     }
 }
 
-/// Whether job `id`'s cancel event is set (the core's own check, independent of the guard).
-pub fn cancel_requested(id: &str, _marker: &std::path::Path) -> bool {
+fn marker_present(marker: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(marker).is_ok_and(|m| m.file_type().is_file())
+}
+
+fn request_cancel_marker(marker: &std::path::Path) -> Result<(), String> {
+    let dir = marker.parent().ok_or("no marker folder")?;
+    zora_core::config::create_private_dir(dir)
+        .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(marker)
+    {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && marker_present(marker) => Ok(()),
+        Err(e) => Err(format!("cannot create {}: {e}", marker.display())),
+    }
+}
+
+/// Whether job `id`'s cancel event or queued cancel marker is set (the core's own check, independent of the guard).
+pub fn cancel_requested(id: &str, marker: &std::path::Path) -> bool {
+    if marker_present(marker) {
+        return true;
+    }
     const SYNCHRONIZE: u32 = 0x0010_0000;
     let name = wide(&cancel_name(id));
     // SAFETY: the name is NUL-terminated; the handle is owned below.
@@ -759,14 +788,35 @@ pub fn cancel_requested(id: &str, _marker: &std::path::Path) -> bool {
     unsafe { WaitForSingleObject(event.as_raw_handle(), 0) == WAIT_OBJECT_0 }
 }
 
-/// Windows keeps no marker files (the cancel event goes away with its guard).
-pub fn prune_cancel_markers(_dir: &std::path::Path, _live: &std::collections::HashSet<String>) {}
+/// Removes stale queued-job cancel markers whose jobs are no longer live.
+pub fn prune_cancel_markers(dir: &std::path::Path, live: &std::collections::HashSet<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let is_uuid = uuid::Uuid::parse_str(name)
+            .is_ok_and(|u| u.get_version_num() == 4 && u.hyphenated().to_string() == name);
+        if is_uuid
+            && !live.contains(name)
+            && std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file())
+        {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
 
-/// Asks the job's guard to cancel it, so the outcome is recorded as cancelled.
+/// Asks the job's guard to cancel it, or marks a queued job for cancellation before its guard starts.
 pub fn cancel_job(
     job: &zora_core::store::JobRecord,
-    _marker: &std::path::Path,
+    marker: &std::path::Path,
 ) -> Result<(), String> {
+    if job.status == "queued" && job.guard_pid.is_none() && job.job_pgid.is_none() {
+        return request_cancel_marker(marker);
+    }
     let name = wide(&cancel_name(&job.id));
     // SAFETY: the name is NUL-terminated; the handle is owned below.
     let event = owned(unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) })

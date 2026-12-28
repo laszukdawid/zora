@@ -26,6 +26,41 @@ function validJobId(id) {
   return /^[A-Za-z0-9_-]{1,80}$/.test(String(id === undefined || id === null ? "" : id))
 }
 
+function isFullJobId(id) {
+  return /^(?:(?:desk|turn)-)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+    String(id === undefined || id === null ? "" : id)
+  )
+}
+
+function resolveUniqueJobId(input, items, activeOnly) {
+  var id = String(input === undefined || input === null ? "" : input).trim()
+  if (!validJobId(id)) return { ok: false, reason: "invalid", id: "" }
+  var list = (items && typeof items.length === "number") ? items : []
+  for (var i = 0; i < list.length; i++) {
+    var row = list[i]
+    if (!row || typeof row !== "object") continue
+    if (row.id === id) {
+      if (activeOnly && !isActiveStatus(row.status)) {
+        return { ok: false, reason: "not_active", id: "" }
+      }
+      return { ok: true, reason: "ok", id: row.id }
+    }
+  }
+  if (isFullJobId(id)) {
+    return { ok: true, reason: "ok", id: id }
+  }
+  var matches = []
+  for (var j = 0; j < list.length; j++) {
+    var item = list[j]
+    if (!item || typeof item !== "object" || !validJobId(item.id)) continue
+    if (activeOnly && !isActiveStatus(item.status)) continue
+    if (item.id.indexOf(id) === 0) matches.push(item.id)
+  }
+  if (matches.length === 1) return { ok: true, reason: "ok", id: matches[0] }
+  if (matches.length > 1) return { ok: false, reason: "ambiguous", id: "" }
+  return { ok: false, reason: "invalid", id: "" }
+}
+
 function isActiveStatus(status) {
   return ACTIVE_JOB_STATUSES[String(status || "")] === true
 }
@@ -35,12 +70,40 @@ function isCancelledExecution(item) {
   return item.status === "failed" && String(item.summary || "").trim().toLowerCase() === "cancelled"
 }
 
-function canStopExecution(item) {
-  return Boolean(item && typeof item === "object" && validJobId(item.id) && isActiveStatus(item.status))
+function canStopExecution(item, allowQueued) {
+  if (!item || typeof item !== "object" || !validJobId(item.id)) return false
+  if (!isActiveStatus(item.status)) return false
+  if (item.status === "queued" && allowQueued === false) return false
+  return true
 }
 
-function canInspectExecution(item) {
+function canInspectExecution(item, supportsTrace) {
+  if (supportsTrace === false) return false
   return Boolean(item && typeof item === "object" && validJobId(item.id))
+}
+
+function parseZoradHelpCapabilities(raw) {
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > MAX_STATUS_BYTES) {
+    return { known: false, trace: false, queuedCancel: false }
+  }
+  var hasTrace = /\bjobs\b[^\n]*\btrace\b/.test(raw)
+  var hasQueuedCancel = hasTrace || /cancel a running or queued/i.test(raw)
+  return { known: true, trace: hasTrace, queuedCancel: hasQueuedCancel }
+}
+
+function resolveLocalPath(rawPath, homeDir, baseDir, treatBareAsRelative) {
+  var p = String(rawPath === undefined || rawPath === null ? "" : rawPath).trim()
+  if (p.length === 0) return ""
+  var home = String(homeDir || "").replace(/\/+$/, "")
+  var base = String(baseDir || home || "").replace(/\/+$/, "")
+  if (p === "~") return home || p
+  if (p.indexOf("~/") === 0) return home ? (home + p.slice(1)) : p
+  if (p.charAt(0) === "/") return p
+  if (p.indexOf("/") >= 0 || treatBareAsRelative === true) {
+    var rel = p.replace(/^\.\//, "")
+    return base ? (base + "/" + rel) : p
+  }
+  return p
 }
 
 function clampString(value, maxLen) {
@@ -113,12 +176,19 @@ function parseStatus(raw) {
 
 function parseCommands(raw, formatTimeFn) {
   if (typeof raw !== "string" || raw.length === 0 || raw.length > MAX_COMMANDS_BYTES) {
-    return { ok: false, items: [] }
+    return { ok: false, items: [], capabilities: { known: false, trace: false, queuedCancel: false } }
   }
   var fmt = typeof formatTimeFn === "function" ? formatTimeFn : function() { return "" }
   try {
     var data = JSON.parse(raw)
     var list = Array.isArray(data && data.commands) ? data.commands : []
+    var caps = data && data.capabilities && typeof data.capabilities === "object" && !Array.isArray(data.capabilities)
+      ? {
+          known: true,
+          trace: data.capabilities.trace === true,
+          queuedCancel: data.capabilities.queuedCancel === true
+        }
+      : { known: false, trace: false, queuedCancel: false }
     var out = []
     var start = Math.max(0, list.length - MAX_COMMANDS)
     for (var i = list.length - 1; i >= start; i--) {
@@ -137,9 +207,9 @@ function parseCommands(raw, formatTimeFn) {
         workspace: clampString(String(c.workspace || "").trim(), 240)
       })
     }
-    return { ok: true, items: out }
+    return { ok: true, items: out, capabilities: caps }
   } catch (e) {
-    return { ok: false, items: [] }
+    return { ok: false, items: [], capabilities: { known: false, trace: false, queuedCancel: false } }
   }
 }
 
@@ -205,9 +275,12 @@ function buildCancelJobCommand(zoradBin, zoradConfig, jobId) {
   return buildZoradCommand(zoradBin, zoradConfig, ["jobs", "cancel", String(jobId)])
 }
 
-function buildTraceLaunchCommand(zoradBin, zoradConfig, jobId) {
+function buildTraceLaunchCommand(zoradBin, zoradConfig, jobId, homeDir, baseDir) {
   if (!validJobId(jobId)) return []
-  var zorad = buildZoradCommand(zoradBin, zoradConfig, ["jobs", "trace", String(jobId), "--wait"])
+  var bin = resolveLocalPath(zoradBin, homeDir, baseDir, false)
+  if (bin.length === 0) return []
+  var cfg = resolveLocalPath(zoradConfig, homeDir, baseDir, true)
+  var zorad = buildZoradCommand(bin, cfg, ["jobs", "trace", String(jobId), "--wait"])
   if (zorad.length === 0 || zorad[0].length === 0) return []
   return ["omarchy-launch-terminal", "--app-id=org.omarchy.zora-trace", "-e"].concat(zorad)
 }
@@ -234,10 +307,14 @@ if (typeof module !== "undefined") {
     ALLOWED_STATES: ALLOWED_STATES,
     ACTIVE_JOB_STATUSES: ACTIVE_JOB_STATUSES,
     validJobId: validJobId,
+    isFullJobId: isFullJobId,
+    resolveUniqueJobId: resolveUniqueJobId,
     isActiveStatus: isActiveStatus,
     isCancelledExecution: isCancelledExecution,
     canStopExecution: canStopExecution,
     canInspectExecution: canInspectExecution,
+    parseZoradHelpCapabilities: parseZoradHelpCapabilities,
+    resolveLocalPath: resolveLocalPath,
     clampString: clampString,
     plainText: plainText,
     defaultStatus: defaultStatus,

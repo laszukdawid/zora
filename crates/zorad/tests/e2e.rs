@@ -2512,3 +2512,125 @@ fn jobs_trace_renders_pi_session_jsonl_with_no_open() {
     assert!(stdout.contains("One file modified."), "{stdout}");
     assert!(stdout.contains("Finished (succeeded)"), "{stdout}");
 }
+
+#[cfg(unix)]
+#[test]
+fn jobs_cancel_and_trace_reject_ambiguous_prefixes() {
+    let env = Env::new();
+    let cfg = env.config(json!([]), sh("echo ok", &[]));
+    let mut store = zora_core::store::Store::open(&env.db(), false).unwrap();
+    store.record_command("desk-aaaa1111", "first", "desktop", "queued");
+    store.record_command("desk-aaaa2222", "second", "desktop", "queued");
+    drop(store);
+
+    let cancel = env
+        .cmd()
+        .args(["jobs", "cancel", "desk-aaaa"])
+        .output()
+        .unwrap();
+    assert_eq!(cancel.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&cancel.stderr).contains("ambiguous job id"),
+        "{}",
+        String::from_utf8_lossy(&cancel.stderr)
+    );
+
+    let trace = env
+        .cmd()
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "jobs",
+            "trace",
+            "desk-aaaa",
+            "--no-open",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(trace.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&trace.stderr).contains("ambiguous job id"),
+        "{}",
+        String::from_utf8_lossy(&trace.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn jobs_trace_shows_failure_reason_even_with_trace_output_and_separates_shared_session_turns() {
+    let env = Env::new();
+    let cfg = env.config(json!([]), sh("echo ok", &[]));
+    let custom_sessions = env.home.join("custom-pi-sessions");
+    std::fs::create_dir_all(&custom_sessions).unwrap();
+    let ws = env.home.join("ws-shared");
+    std::fs::create_dir_all(&ws).unwrap();
+    edit_config(&cfg, |doc| {
+        doc["harnesses"]["pi"] = json!({
+            "type": "pi",
+            "workspace": ws.to_str().unwrap(),
+            "extraArgs": ["--session-dir", custom_sessions.to_str().unwrap()]
+        });
+    });
+
+    let sess_id = "22222222-3333-4444-8555-666666666666";
+    let sess_file = custom_sessions.join(format!("2026-12-28T23-00-00-000Z_{sess_id}.jsonl"));
+    // Turn 1 happened at 2020-01-01T00:00:00Z, turn 2 (the selected job) happens "now",
+    // and turn 3 happens far in the future.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let jsonl = [
+        json!({"type":"message","timestamp":"2020-01-01T00:00:00.000Z","message":{"role":"assistant","content":[{"type":"text","text":"OLD_TURN_SECRET"}]}}),
+        json!({"type":"message","message":{"role":"assistant","timestamp":(now * 1000.0) as i64,"content":[{"type":"text","text":"CURRENT_TURN_OUTPUT"}]}}),
+        json!({"type":"message","timestamp":"2099-01-01T00:00:00.000Z","message":{"role":"assistant","content":[{"type":"text","text":"FUTURE_TURN_SECRET"}]}}),
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n";
+    std::fs::write(&sess_file, jsonl).unwrap();
+
+    let mut store = zora_core::store::Store::open(&env.db(), false).unwrap();
+    store.record_command_with_meta(
+        "77777777-aaaa-4bbb-8ccc-dddddddddddd",
+        "second turn prompt",
+        "pi",
+        "running",
+        Some(sess_id),
+        Some(ws.to_str().unwrap()),
+    );
+    store.finish_command(
+        "77777777-aaaa-4bbb-8ccc-dddddddddddd",
+        "failed",
+        None,
+        "timed out after 900s",
+    );
+    drop(store);
+
+    let out = env
+        .cmd()
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "jobs",
+            "trace",
+            "77777777",
+            "--no-open",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("OLD_TURN_SECRET"), "{stdout}");
+    assert!(!stdout.contains("FUTURE_TURN_SECRET"), "{stdout}");
+    assert!(stdout.contains("CURRENT_TURN_OUTPUT"), "{stdout}");
+    assert!(stdout.contains("1 earlier entry"), "{stdout}");
+    assert!(stdout.contains("1 later follow-up entry"), "{stdout}");
+    assert!(stdout.contains("Reason: timed out after 900s"), "{stdout}");
+}

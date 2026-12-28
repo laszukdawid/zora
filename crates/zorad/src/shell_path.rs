@@ -17,6 +17,23 @@ pub async fn user_path() -> Vec<String> {
     dirs
 }
 
+/// Synchronous wrapper around `user_path` for short-lived CLI subcommands (like `zorad jobs trace`).
+pub fn user_path_blocking() -> Vec<String> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map(|rt| rt.block_on(user_path()))
+        .unwrap_or_else(|_| {
+            std::env::var_os("PATH")
+                .map(|p| {
+                    std::env::split_paths(&p)
+                        .map(|d| d.to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+}
+
 /// `configured` first, then the folders of `extra` it lacks.
 pub fn merge(configured: &[String], extra: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();

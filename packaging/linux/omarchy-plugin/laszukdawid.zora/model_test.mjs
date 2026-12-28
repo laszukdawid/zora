@@ -229,4 +229,95 @@ test("execution action helpers validate job ids and build safe argv arrays", () 
     Model.buildTraceLaunchCommand("/home/u/.local/bin/zorad", "", "../bad"),
     []
   );
+
+  // Relative zorad/config paths resolve against baseDir/homeDir before terminal launch.
+  assert.deepEqual(
+    Model.buildTraceLaunchCommand("./bin/zorad", "config/zora.yaml", "3a609568-b6b8", "/home/u", "/srv/zora"),
+    [
+      "omarchy-launch-terminal",
+      "--app-id=org.omarchy.zora-trace",
+      "-e",
+      "/srv/zora/bin/zorad",
+      "--config",
+      "/srv/zora/config/zora.yaml",
+      "jobs",
+      "trace",
+      "3a609568-b6b8",
+      "--wait",
+    ]
+  );
+  assert.equal(Model.resolveLocalPath("~/bin/zorad", "/home/u", "/tmp", false), "/home/u/bin/zorad");
+  assert.equal(Model.resolveLocalPath("zorad", "/home/u", "/tmp", false), "zorad");
+  assert.equal(Model.resolveLocalPath("zora.yaml", "/home/u", "/srv/app", true), "/srv/app/zora.yaml");
+});
+
+test("capability gating and unique job id resolution prevent unsupported or ambiguous actions", () => {
+  const legacyCaps = Model.parseZoradHelpCapabilities(
+    "jobs [cancel|clear <id>]  List unfinished jobs; cancel a running one; clear one"
+  );
+  assert.equal(legacyCaps.known, true);
+  assert.equal(legacyCaps.trace, false);
+  assert.equal(legacyCaps.queuedCancel, false);
+
+  const modernCaps = Model.parseZoradHelpCapabilities(
+    "jobs [cancel|clear|trace <id>]\n  List unfinished jobs; cancel a running or queued one;"
+  );
+  assert.equal(modernCaps.known, true);
+  assert.equal(modernCaps.trace, true);
+  assert.equal(modernCaps.queuedCancel, true);
+
+  const parsedWithCaps = Model.parseCommands(
+    JSON.stringify({
+      capabilities: { trace: true, queuedCancel: true },
+      commands: [],
+    })
+  );
+  assert.equal(parsedWithCaps.capabilities.known, true);
+  assert.equal(parsedWithCaps.capabilities.trace, true);
+  assert.equal(parsedWithCaps.capabilities.queuedCancel, true);
+
+  const queuedItem = { id: "job-1", status: "queued" };
+  const runningItem = { id: "job-2", status: "running" };
+  assert.equal(Model.canStopExecution(queuedItem, false), false);
+  assert.equal(Model.canStopExecution(queuedItem, true), true);
+  assert.equal(Model.canStopExecution(runningItem, false), true);
+  assert.equal(Model.canInspectExecution(runningItem, false), false);
+  assert.equal(Model.canInspectExecution(runningItem, true), true);
+
+  const items = [
+    { id: "desk-11111111-2222-4333-8444-555555555555", status: "running" },
+    { id: "desk-11119999-2222-4333-8444-555555555555", status: "queued" },
+    { id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", status: "succeeded" },
+  ];
+  assert.deepEqual(Model.resolveUniqueJobId("desk-", items, true), {
+    ok: false,
+    reason: "ambiguous",
+    id: "",
+  });
+  assert.deepEqual(Model.resolveUniqueJobId("desk-11111111", items, true), {
+    ok: true,
+    reason: "ok",
+    id: "desk-11111111-2222-4333-8444-555555555555",
+  });
+  assert.deepEqual(
+    Model.resolveUniqueJobId("3a609568-b6b8-4556-87ec-9496a38d78f4", [], true),
+    {
+      ok: true,
+      reason: "ok",
+      id: "3a609568-b6b8-4556-87ec-9496a38d78f4",
+    }
+  );
+  assert.deepEqual(Model.resolveUniqueJobId("desk-", [], true), {
+    ok: false,
+    reason: "invalid",
+    id: "",
+  });
+  assert.deepEqual(
+    Model.resolveUniqueJobId("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", items, true),
+    {
+      ok: false,
+      reason: "not_active",
+      id: "",
+    }
+  );
 });

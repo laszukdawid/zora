@@ -1,17 +1,17 @@
 //! Live and post-run trace viewer for Zora jobs (`zorad jobs trace <id>`).
 //!
-//! - For a finished Pi or Claude job in an interactive terminal, opens the agent's own interactive TUI directly
-//!   on that session (`pi --session <path>` or `claude --resume <id>` in its workspace) so the user can inspect
-//!   the full workflow and optionally continue it.
+//! - For a finished Pi or Claude job in an interactive terminal whose session file exists on disk, opens the
+//!   agent's own interactive TUI directly on that session (`pi --session <path>` or `claude --resume <id>` in its
+//!   workspace) so the user can inspect the full workflow and optionally continue it.
 //! - For an active job (`queued`, `starting`, `running`) — or when `--no-open` / non-TTY / another harness is
 //!   used — streams the agent's trace live (Pi/Claude session JSONL when available, plus the guard's per-job
 //!   stdout/stderr log) and optionally hands over to the interactive agent TUI once finished.
 
-use crate::{jobs, service, status};
+use crate::{jobs, service, shell_path, status};
 use std::io::{BufRead, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use zora_core::config::{Config, PATH_SEPARATOR, expand_tilde, home_dir};
+use zora_core::config::{Config, Harness, PATH_SEPARATOR, expand_tilde, home_dir};
 use zora_core::harness::resolve_executable;
 use zora_core::store::{CommandRow, Store};
 
@@ -19,6 +19,7 @@ const MAX_TOOL_RESULT_LINES: usize = 30;
 const MAX_TOOL_RESULT_CHARS: usize = 2400;
 const MAX_TOOL_ARGS_CHARS: usize = 500;
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
+const TRUNCATION_MARKER: &str = "[zora: trace truncated at 2 MiB]";
 
 pub fn run(config_path: Option<PathBuf>, rest: &[String]) -> i32 {
     let mut id: Option<&str> = None;
@@ -67,11 +68,15 @@ pub fn run(config_path: Option<PathBuf>, rest: &[String]) -> i32 {
             return 1;
         }
         Err(e) => {
-            eprintln!("zorad: cannot read the store at {}: {e}", db.display());
+            eprintln!("zorad: {e}");
             if wait && is_interactive_tty() {
                 wait_for_close();
             }
-            return 1;
+            return if e.starts_with("ambiguous job id") {
+                2
+            } else {
+                1
+            };
         }
     };
 
@@ -81,27 +86,30 @@ pub fn run(config_path: Option<PathBuf>, rest: &[String]) -> i32 {
     let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
 
     if tty {
-        let short: String = row.id.chars().take(8).collect();
-        print!("\x1b]2;Zora · {} · {}\x07", row.harness, short);
+        let short: String = sanitize_title(&row.id).chars().take(8).collect();
+        let harness = sanitize_title(&row.harness);
+        print!("\x1b]2;Zora · {harness} · {short}\x07");
         let _ = std::io::stdout().flush();
     }
 
     let active = is_active(&row.status);
 
-    // Finished Pi / Claude jobs in a real terminal open straight into the interactive agent workflow.
+    // Finished Pi / Claude jobs in a real terminal open straight into the interactive agent workflow
+    // whenever their session file actually exists on disk.
     if !active
         && !no_open
         && !follow
         && tty
-        && let Some(cmd) = interactive_session_command(&row, &info, &config)
+        && let Some(launch) = interactive_session_launch(&row, &info, &config)
     {
-        return exec_interactive(cmd, info.workspace.as_deref(), wait);
+        return exec_interactive(launch, info.workspace.as_deref(), wait);
     }
 
     print_header(&row, &info, active || follow, color);
 
     let mut state = StreamState::new(row.clone(), info.clone(), color);
     let mut current_row = row;
+    let mut pruned = false;
     let mut last_db_check = Instant::now() - Duration::from_secs(1);
 
     // Initial read of whatever trace exists already.
@@ -114,27 +122,45 @@ pub fn run(config_path: Option<PathBuf>, rest: &[String]) -> i32 {
             state.poll_once();
             if last_db_check.elapsed() >= Duration::from_millis(300) {
                 last_db_check = Instant::now();
-                if let Ok(store) = Store::open(&db, true)
-                    && let Ok(Some(updated)) = store.command_by_prefix(&current_row.id)
-                {
-                    current_row = updated;
-                    if !is_active(&current_row.status) {
-                        if final_drain {
-                            break;
+                if let Ok(store) = Store::open(&db, true) {
+                    match store.command_by_id(&current_row.id) {
+                        Ok(Some(updated)) => {
+                            state.update_turn_bounds(&updated);
+                            current_row = updated;
+                            if !is_active(&current_row.status) {
+                                if final_drain {
+                                    break;
+                                }
+                                final_drain = true;
+                            }
                         }
-                        final_drain = true;
+                        Ok(None) => {
+                            // Retention removed the record after completion; drain once and exit.
+                            pruned = true;
+                            if final_drain {
+                                break;
+                            }
+                            final_drain = true;
+                        }
+                        Err(_) => {}
                     }
                 }
             }
         }
     }
 
-    // For finished jobs with no JSONL output printed yet, also drain raw trace log if anything is there.
-    state.drain_raw_fallback();
-    print_footer(&current_row, state.printed_any(), color);
+    // Drain any remaining bytes and flush partial UTF-8 sequences cleanly.
+    state.finish();
+    print_footer(
+        &current_row,
+        state.printed_any(),
+        state.raw_truncated(),
+        pruned,
+        color,
+    );
 
     if wait && tty {
-        if !no_open && let Some(cmd) = interactive_session_command(&current_row, &info, &config) {
+        if !no_open && let Some(launch) = interactive_session_launch(&current_row, &info, &config) {
             let label = match info.kind.as_str() {
                 "pi" => "Pi",
                 "claude" => "Claude",
@@ -143,7 +169,7 @@ pub fn run(config_path: Option<PathBuf>, rest: &[String]) -> i32 {
             print!(
                 "\n{}Press [Enter] to open interactive {} session, or [q] + Enter to close: {}",
                 if color { "\x1b[2m" } else { "" },
-                label,
+                sanitize_title(label),
                 if color { "\x1b[0m" } else { "" }
             );
             let _ = std::io::stdout().flush();
@@ -151,7 +177,7 @@ pub fn run(config_path: Option<PathBuf>, rest: &[String]) -> i32 {
             if std::io::stdin().lock().read_line(&mut line).is_ok() {
                 let ans = line.trim().to_ascii_lowercase();
                 if ans.is_empty() || ans == "o" || ans == "p" || ans == "y" {
-                    return exec_interactive(cmd, info.workspace.as_deref(), false);
+                    return exec_interactive(launch, info.workspace.as_deref(), false);
                 }
             }
             return 0;
@@ -186,6 +212,10 @@ struct JobContext {
     kind: String,
     executable: String,
     workspace: Option<String>,
+    env: Vec<(String, String)>,
+    pi_session_dir: Option<PathBuf>,
+    pi_agent_dir: Option<PathBuf>,
+    claude_config_dir: Option<PathBuf>,
 }
 
 fn resolve_job_context(row: &CommandRow, config: &Config) -> JobContext {
@@ -198,59 +228,152 @@ fn resolve_job_context(row: &CommandRow, config: &Config) -> JobContext {
                 let expanded = expand_tilde(&h.workspace);
                 (!expanded.trim().is_empty()).then_some(expanded)
             });
+        let (pi_session_dir, pi_agent_dir) = extract_pi_storage_dirs(h, ws.as_deref());
+        let claude_config_dir = extract_claude_config_dir(h, ws.as_deref());
         JobContext {
             kind: h.kind.clone(),
             executable: h.program().to_string(),
             workspace: ws,
+            env: h.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            pi_session_dir,
+            pi_agent_dir,
+            claude_config_dir,
         }
     } else {
         let kind = match row.harness.as_str() {
             "pi" | "claude" | "codex" | "agy" => row.harness.clone(),
             _ => "argv".to_string(),
         };
+        let ws = row.workspace.clone().filter(|w| !w.trim().is_empty());
+        let pi_session_dir = env_dir_override(None, "PI_CODING_AGENT_SESSION_DIR", ws.as_deref());
+        let pi_agent_dir = env_dir_override(None, "PI_CODING_AGENT_DIR", ws.as_deref());
+        let claude_config_dir = env_dir_override(None, "CLAUDE_CONFIG_DIR", ws.as_deref());
         JobContext {
-            kind: kind.clone(),
+            kind,
             executable: row.harness.clone(),
-            workspace: row.workspace.clone().filter(|w| !w.trim().is_empty()),
+            workspace: ws,
+            env: Vec::new(),
+            pi_session_dir,
+            pi_agent_dir,
+            claude_config_dir,
         }
     }
 }
 
-fn combined_search_path(config: &Config) -> Vec<String> {
-    let mut dirs = config.search_path();
-    if let Some(env_path) = std::env::var_os("PATH") {
-        for p in env_path.to_string_lossy().split(PATH_SEPARATOR) {
-            let p = p.trim();
-            if !p.is_empty() && !dirs.iter().any(|d| d == p) {
-                dirs.push(p.to_string());
+fn resolve_dir_value(raw: &str, workspace: Option<&str>) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let expanded = PathBuf::from(expand_tilde(trimmed));
+    if expanded.is_absolute() {
+        Some(expanded)
+    } else if let Some(ws) = workspace {
+        Some(Path::new(ws).join(expanded))
+    } else {
+        Some(expanded)
+    }
+}
+
+fn env_dir_override(h: Option<&Harness>, var: &str, workspace: Option<&str>) -> Option<PathBuf> {
+    if let Some(val) = h.and_then(|h| h.env.get(var)) {
+        return resolve_dir_value(val, workspace);
+    }
+    let val = std::env::var(var).ok()?;
+    resolve_dir_value(&val, workspace)
+}
+
+fn extract_flag_value(args: &[String], flag: &str) -> Option<String> {
+    let mut found = None;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if arg == flag {
+            if let Some(val) = it.next() {
+                found = Some(val.clone());
             }
+        } else if let Some(rest) = arg.strip_prefix(flag)
+            && let Some(val) = rest.strip_prefix('=')
+        {
+            found = Some(val.to_string());
         }
     }
-    dirs
+    found
 }
 
-/// Interactive agent command (`[program, args...]`) for opening a finished session in its native TUI.
-fn interactive_session_command(
+fn extract_pi_storage_dirs(
+    h: &Harness,
+    workspace: Option<&str>,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let session_dir = extract_flag_value(&h.extra_args, "--session-dir")
+        .or_else(|| extract_flag_value(&h.args, "--session-dir"))
+        .and_then(|v| resolve_dir_value(&v, workspace))
+        .or_else(|| env_dir_override(Some(h), "PI_CODING_AGENT_SESSION_DIR", workspace));
+    let agent_dir = extract_flag_value(&h.extra_args, "--agent-dir")
+        .or_else(|| extract_flag_value(&h.args, "--agent-dir"))
+        .and_then(|v| resolve_dir_value(&v, workspace))
+        .or_else(|| env_dir_override(Some(h), "PI_CODING_AGENT_DIR", workspace));
+    (session_dir, agent_dir)
+}
+
+fn extract_claude_config_dir(h: &Harness, workspace: Option<&str>) -> Option<PathBuf> {
+    env_dir_override(Some(h), "CLAUDE_CONFIG_DIR", workspace)
+}
+
+struct InteractiveLaunch {
+    argv: Vec<String>,
+    search_path: Vec<String>,
+    env: Vec<(String, String)>,
+}
+
+fn daemon_search_path(config: &Config) -> Vec<String> {
+    shell_path::merge(&config.search_path(), &shell_path::user_path_blocking())
+}
+
+/// Interactive agent launch spec for opening a finished session in its native TUI.
+fn interactive_session_launch(
     row: &CommandRow,
     info: &JobContext,
     config: &Config,
-) -> Option<Vec<String>> {
+) -> Option<InteractiveLaunch> {
     let session = row.session_id.as_deref().filter(|s| valid_session_id(s))?;
-    let search = combined_search_path(config);
+    let ws = info.workspace.as_deref()?;
     match info.kind.as_str() {
         "pi" => {
-            let ws = info.workspace.as_deref()?;
-            let session_path = status::pi_session(session, ws)?;
-            let exe = resolve_executable(&info.executable, &search)?;
-            Some(vec![
-                exe,
-                "--session".to_string(),
-                session_path.to_string_lossy().into_owned(),
-            ])
+            let session_path = status::pi_session_in(
+                session,
+                ws,
+                info.pi_session_dir.as_deref(),
+                info.pi_agent_dir.as_deref(),
+            )?;
+            let search_path = daemon_search_path(config);
+            let exe = resolve_executable(&info.executable, &search_path)?;
+            let mut argv = vec![exe];
+            if let Some(ref ad) = info.pi_agent_dir {
+                argv.push("--agent-dir".to_string());
+                argv.push(ad.to_string_lossy().into_owned());
+            }
+            if let Some(ref sd) = info.pi_session_dir {
+                argv.push("--session-dir".to_string());
+                argv.push(sd.to_string_lossy().into_owned());
+            }
+            argv.push("--session".to_string());
+            argv.push(session_path.to_string_lossy().into_owned());
+            Some(InteractiveLaunch {
+                argv,
+                search_path,
+                env: info.env.clone(),
+            })
         }
         "claude" => {
-            let exe = resolve_executable(&info.executable, &search)?;
-            Some(vec![exe, "--resume".to_string(), session.to_string()])
+            // Only hand off to `claude --resume` if Claude actually created a session file on disk.
+            let _session_path = claude_session_in(session, ws, info.claude_config_dir.as_deref())?;
+            let search_path = daemon_search_path(config);
+            let exe = resolve_executable(&info.executable, &search_path)?;
+            Some(InteractiveLaunch {
+                argv: vec![exe, "--resume".to_string(), session.to_string()],
+                search_path,
+                env: info.env.clone(),
+            })
         }
         _ => None,
     }
@@ -263,26 +386,44 @@ fn valid_session_id(session: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-/// Claude Code session JSONL path (`~/.claude/projects/<encoded-workspace>/<session>.jsonl`).
-pub fn claude_session(session: &str, workspace: &str) -> Option<PathBuf> {
+/// Claude Code session JSONL path (`<config-dir>/projects/<encoded-workspace>/<session>.jsonl`).
+pub fn claude_session_in(
+    session: &str,
+    workspace: &str,
+    config_dir: Option<&Path>,
+) -> Option<PathBuf> {
     if !valid_session_id(session) || workspace.trim().is_empty() {
         return None;
     }
     let canonical = std::fs::canonicalize(workspace).ok()?;
     let encoded = canonical.to_string_lossy().replace(['/', '\\'], "-");
-    let path = home_dir()?
-        .join(".claude/projects")
+    let root = match config_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => home_dir()?.join(".claude"),
+    };
+    let path = root
+        .join("projects")
         .join(encoded)
         .join(format!("{session}.jsonl"));
     path.is_file().then_some(path)
 }
 
-fn exec_interactive(argv: Vec<String>, workspace: Option<&str>, wait_on_error: bool) -> i32 {
-    let Some((prog, args)) = argv.split_first() else {
+fn exec_interactive(
+    launch: InteractiveLaunch,
+    workspace: Option<&str>,
+    wait_on_error: bool,
+) -> i32 {
+    let Some((prog, args)) = launch.argv.split_first() else {
         return 1;
     };
     let mut cmd = std::process::Command::new(prog);
     cmd.args(args);
+    if !launch.search_path.is_empty() {
+        cmd.env("PATH", launch.search_path.join(PATH_SEPARATOR));
+    }
+    for (k, v) in &launch.env {
+        cmd.env(k, v);
+    }
     if let Some(ws) = workspace
         && Path::new(ws).is_dir()
     {
@@ -314,23 +455,28 @@ fn exec_interactive(argv: Vec<String>, workspace: Option<&str>, wait_on_error: b
 }
 
 fn print_header(row: &CommandRow, info: &JobContext, live: bool, color: bool) {
-    let short: String = row.id.chars().take(8).collect();
+    let short: String = sanitize_title(&row.id).chars().take(8).collect();
     let (bold, dim, accent, reset) = if color {
         ("\x1b[1m", "\x1b[2m", "\x1b[36m", "\x1b[0m")
     } else {
         ("", "", "", "")
     };
-    let status_label = display_status(&row.status, row.summary.as_deref());
+    let status_label = sanitize_title(display_status(&row.status, row.summary.as_deref()));
     println!(
         "{bold}Zora{reset} {dim}·{reset} {accent}{}{reset} {dim}·{reset} {} {dim}· {}{reset}",
-        row.harness, status_label, short
+        sanitize_title(&row.harness),
+        status_label,
+        short
     );
-    println!("{dim}Prompt:{reset}    {}", row.text.trim());
+    println!(
+        "{dim}Prompt:{reset}    {}",
+        sanitize_terminal_text(row.text.trim())
+    );
     if let Some(ws) = &info.workspace {
-        println!("{dim}Workspace:{reset} {ws}");
+        println!("{dim}Workspace:{reset} {}", sanitize_terminal_text(ws));
     }
     if let Some(s) = &row.session_id {
-        println!("{dim}Session:{reset}   {s}");
+        println!("{dim}Session:{reset}   {}", sanitize_terminal_text(s));
     }
     if live {
         println!(
@@ -341,29 +487,46 @@ fn print_header(row: &CommandRow, info: &JobContext, live: bool, color: bool) {
     let _ = std::io::stdout().flush();
 }
 
-fn print_footer(row: &CommandRow, printed_any: bool, color: bool) {
+fn print_footer(
+    row: &CommandRow,
+    printed_any: bool,
+    raw_truncated: bool,
+    pruned: bool,
+    color: bool,
+) {
     let (green, yellow, red, dim, reset) = if color {
         ("\x1b[32m", "\x1b[33m", "\x1b[31m", "\x1b[2m", "\x1b[0m")
     } else {
         ("", "", "", "", "")
     };
     let cancelled = row.status == "failed" && row.summary.as_deref() == Some("cancelled");
+    let summary = row
+        .summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     println!("{dim}{}{reset}", "─".repeat(64));
-    match row.status.as_str() {
-        "succeeded" => println!("{green}✓ Finished (succeeded){reset}"),
-        _ if cancelled => println!("{yellow}■ Stopped (cancelled){reset}"),
-        "failed" => println!("{red}✗ Failed{reset}"),
-        other => println!("{dim}Status: {other}{reset}"),
-    }
-    if !printed_any {
-        if let Some(summary) = row.summary.as_deref()
-            && !summary.trim().is_empty()
-            && !cancelled
-        {
-            println!("\n{}", summary.trim());
-        } else {
-            println!("{dim}(No live trace or session file recorded for this execution.){reset}");
+    if pruned && is_active(&row.status) {
+        println!("{dim}Job record was pruned by retention.{reset}");
+    } else {
+        match row.status.as_str() {
+            "succeeded" => println!("{green}✓ Finished (succeeded){reset}"),
+            _ if cancelled => println!("{yellow}■ Stopped (cancelled){reset}"),
+            "failed" => println!("{red}✗ Failed{reset}"),
+            other => println!("{dim}Status: {}{reset}", sanitize_title(other)),
         }
+    }
+    if row.status == "failed" && !cancelled {
+        if let Some(s) = summary {
+            println!("{red}Reason:{reset} {}", sanitize_terminal_text(s));
+        }
+    } else if (!printed_any || raw_truncated)
+        && let Some(s) = summary
+        && !cancelled
+    {
+        println!("\n{}", sanitize_terminal_text(s));
+    } else if !printed_any && !cancelled && !pruned {
+        println!("{dim}(No live trace or session file recorded for this execution.){reset}");
     }
     let _ = std::io::stdout().flush();
 }
@@ -376,38 +539,155 @@ fn display_status<'a>(status: &'a str, summary: Option<&str>) -> &'a str {
     }
 }
 
+/// Escapes non-display control characters so untrusted output cannot inject terminal escape sequences
+/// (such as OSC 52 clipboard writes or cursor manipulation) into the viewer.
+pub fn sanitize_terminal_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\n' | '\t' => out.push(c),
+            '\r' => {
+                if chars.peek() != Some(&'\n') {
+                    out.push('\n');
+                }
+            }
+            '\x1b' => out.push_str("\\x1b"),
+            c if c.is_control() => {
+                let code = c as u32;
+                if code <= 0xff {
+                    out.push_str(&format!("\\x{code:02x}"));
+                } else {
+                    out.push_str(&format!("\\u{{{:x}}}", code));
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Single-line safe text for terminal titles and compact labels (strips all control characters).
+fn sanitize_title(input: &str) -> String {
+    input
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Decodes streaming UTF-8 chunks without corrupting multibyte characters split across reads.
+/// Incomplete trailing UTF-8 bytes are retained in `carry` until more data arrives (or flushed lossily
+/// when `flush` is true).
+pub fn decode_utf8_streaming(carry: &mut Vec<u8>, chunk: &[u8], flush: bool) -> String {
+    if !chunk.is_empty() {
+        carry.extend_from_slice(chunk);
+    }
+    let mut out = String::new();
+    loop {
+        match std::str::from_utf8(carry) {
+            Ok(valid) => {
+                out.push_str(valid);
+                carry.clear();
+                break;
+            }
+            Err(err) => {
+                let valid_len = err.valid_up_to();
+                if valid_len > 0 {
+                    // SAFETY: `valid_up_to` guarantees `&carry[..valid_len]` is valid UTF-8.
+                    let valid = std::str::from_utf8(&carry[..valid_len]).unwrap_or_default();
+                    out.push_str(valid);
+                }
+                match err.error_len() {
+                    Some(invalid_len) => {
+                        out.push('\u{FFFD}');
+                        carry.drain(..valid_len + invalid_len);
+                    }
+                    None => {
+                        // Incomplete multibyte sequence at the end of the buffer.
+                        if valid_len > 0 {
+                            carry.drain(..valid_len);
+                        }
+                        if flush && !carry.is_empty() {
+                            out.push('\u{FFFD}');
+                            carry.clear();
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 struct StreamState {
     row: CommandRow,
     info: JobContext,
     color: bool,
     jsonl_path: Option<PathBuf>,
     jsonl_offset: u64,
-    jsonl_partial: String,
+    jsonl_partial: Vec<u8>,
     log_path: Option<PathBuf>,
     log_offset: u64,
+    log_utf8_carry: Vec<u8>,
     printed_jsonl: bool,
     printed_log: bool,
+    raw_truncated: bool,
+    turn_start_ms: Option<i64>,
+    turn_end_ms: Option<i64>,
+    earlier_skipped: usize,
+    earlier_noted: bool,
+    later_skipped: usize,
+    later_noted: bool,
 }
 
 impl StreamState {
     fn new(row: CommandRow, info: JobContext, color: bool) -> Self {
         let log_path = jobs::trace_file(&row.id);
+        let turn_start_ms =
+            (row.captured_at > 0.0).then(|| (row.captured_at * 1000.0) as i64 - 1000);
+        let turn_end_ms = row
+            .finished_at
+            .filter(|&f| f > 0.0)
+            .map(|f| (f * 1000.0) as i64 + 2000);
         Self {
             row,
             info,
             color,
             jsonl_path: None,
             jsonl_offset: 0,
-            jsonl_partial: String::new(),
+            jsonl_partial: Vec::new(),
             log_path,
             log_offset: 0,
+            log_utf8_carry: Vec::new(),
             printed_jsonl: false,
             printed_log: false,
+            raw_truncated: false,
+            turn_start_ms,
+            turn_end_ms,
+            earlier_skipped: 0,
+            earlier_noted: false,
+            later_skipped: 0,
+            later_noted: false,
+        }
+    }
+
+    fn update_turn_bounds(&mut self, updated: &CommandRow) {
+        if let Some(f) = updated.finished_at
+            && f > 0.0
+        {
+            self.turn_end_ms = Some((f * 1000.0) as i64 + 2000);
         }
     }
 
     fn printed_any(&self) -> bool {
         self.printed_jsonl || self.printed_log
+    }
+
+    fn raw_truncated(&self) -> bool {
+        self.raw_truncated
     }
 
     fn resolve_jsonl(&mut self) {
@@ -421,8 +701,13 @@ impl StreamState {
             return;
         };
         self.jsonl_path = match self.info.kind.as_str() {
-            "pi" => status::pi_session(session, ws),
-            "claude" => claude_session(session, ws),
+            "pi" => status::pi_session_in(
+                session,
+                ws,
+                self.info.pi_session_dir.as_deref(),
+                self.info.pi_agent_dir.as_deref(),
+            ),
+            "claude" => claude_session_in(session, ws, self.info.claude_config_dir.as_deref()),
             _ => None,
         };
     }
@@ -432,13 +717,52 @@ impl StreamState {
         if self.jsonl_path.is_some() {
             self.poll_jsonl();
         } else {
-            self.poll_raw_log();
+            self.poll_raw_log(false);
         }
     }
 
-    fn drain_raw_fallback(&mut self) {
+    fn finish(&mut self) {
+        self.poll_once();
         if !self.printed_jsonl {
-            self.poll_raw_log();
+            self.poll_raw_log(true);
+        }
+        if self.later_skipped > 0 && !self.later_noted {
+            self.later_noted = true;
+            let (dim, reset) = if self.color {
+                ("\x1b[2m", "\x1b[0m")
+            } else {
+                ("", "")
+            };
+            println!(
+                "{dim}[shared session: {} later follow-up {} omitted]{reset}",
+                self.later_skipped,
+                if self.later_skipped == 1 {
+                    "entry"
+                } else {
+                    "entries"
+                }
+            );
+            let _ = std::io::stdout().flush();
+        }
+    }
+
+    fn note_earlier_if_needed(&mut self) {
+        if self.earlier_skipped > 0 && !self.earlier_noted {
+            self.earlier_noted = true;
+            let (dim, reset) = if self.color {
+                ("\x1b[2m", "\x1b[0m")
+            } else {
+                ("", "")
+            };
+            println!(
+                "{dim}[shared session: {} earlier {} from prior turns omitted — open interactive session for full history]{reset}",
+                self.earlier_skipped,
+                if self.earlier_skipped == 1 {
+                    "entry"
+                } else {
+                    "entries"
+                }
+            );
         }
     }
 
@@ -463,66 +787,109 @@ impl StreamState {
             return;
         }
         self.jsonl_offset += buf.len() as u64;
-        self.jsonl_partial.push_str(&String::from_utf8_lossy(&buf));
+        self.jsonl_partial.extend_from_slice(&buf);
 
-        let mut drained = 0usize;
-        let text = self.jsonl_partial.clone();
-        for segment in text.split_inclusive('\n') {
-            if !segment.ends_with('\n') {
-                break;
+        let mut flushed_any = false;
+        while let Some(nl) = self.jsonl_partial.iter().position(|&b| b == b'\n') {
+            let raw_line: Vec<u8> = self.jsonl_partial.drain(..=nl).collect();
+            let line = String::from_utf8_lossy(&raw_line);
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
             }
-            drained += segment.len();
-            let line = segment.trim();
-            if line.is_empty() {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                continue;
+            };
+            if let Some(at) = entry_timestamp_ms(&v) {
+                if self.turn_start_ms.is_some_and(|start| at < start) {
+                    if is_displayable_turn_entry(&v) {
+                        self.earlier_skipped += 1;
+                    }
+                    continue;
+                }
+                if self.turn_end_ms.is_some_and(|end| at > end) {
+                    if is_displayable_turn_entry(&v) {
+                        self.later_skipped += 1;
+                    }
+                    continue;
+                }
+            } else if self.later_skipped > 0 {
                 continue;
             }
             let rendered = match self.info.kind.as_str() {
-                "pi" => render_pi_line(line, self.color),
-                "claude" => render_claude_line(line, self.color),
+                "pi" => render_pi_value(&v, self.color),
+                "claude" => render_claude_value(&v, self.color),
                 _ => None,
             };
             if let Some(out) = rendered {
+                self.note_earlier_if_needed();
                 println!("{out}");
                 self.printed_jsonl = true;
+                flushed_any = true;
             }
         }
-        if drained > 0 {
-            self.jsonl_partial.drain(..drained);
+        if flushed_any {
             let _ = std::io::stdout().flush();
         }
     }
 
-    fn poll_raw_log(&mut self) {
-        let Some(path) = self.log_path.clone() else {
-            return;
-        };
-        let Ok(meta) = std::fs::metadata(&path) else {
-            return;
-        };
-        if !meta.is_file() || meta.len() <= self.log_offset {
+    fn poll_raw_log(&mut self, flush: bool) {
+        let mut chunk = Vec::new();
+        if let Some(path) = self.log_path.clone()
+            && let Ok(meta) = std::fs::metadata(&path)
+            && meta.is_file()
+            && meta.len() > self.log_offset
+            && let Ok(mut f) = std::fs::File::open(&path)
+            && f.seek(SeekFrom::Start(self.log_offset)).is_ok()
+            && f.read_to_end(&mut chunk).is_ok()
+            && !chunk.is_empty()
+        {
+            self.log_offset += chunk.len() as u64;
+        }
+        if chunk.is_empty() && (!flush || self.log_utf8_carry.is_empty()) {
             return;
         }
-        let Ok(mut f) = std::fs::File::open(&path) else {
-            return;
-        };
-        if f.seek(SeekFrom::Start(self.log_offset)).is_err() {
+        let text = decode_utf8_streaming(&mut self.log_utf8_carry, &chunk, flush);
+        if text.is_empty() {
             return;
         }
-        let mut buf = Vec::new();
-        if f.read_to_end(&mut buf).is_err() || buf.is_empty() {
-            return;
+        if text.contains(TRUNCATION_MARKER) {
+            self.raw_truncated = true;
         }
-        self.log_offset += buf.len() as u64;
-        let text = String::from_utf8_lossy(&buf);
-        print!("{text}");
+        print!("{}", sanitize_terminal_text(&text));
         let _ = std::io::stdout().flush();
         self.printed_log = true;
     }
 }
 
+fn entry_timestamp_ms(v: &serde_json::Value) -> Option<i64> {
+    if let Some(iso) = v["timestamp"].as_str()
+        && let Some(ms) = status::iso_millis(iso)
+    {
+        return Some(ms);
+    }
+    v["message"]["timestamp"].as_i64()
+}
+
+fn is_displayable_turn_entry(v: &serde_json::Value) -> bool {
+    match v["type"].as_str().unwrap_or("") {
+        "message" => matches!(
+            v["message"]["role"].as_str().unwrap_or(""),
+            "user" | "assistant" | "toolResult"
+        ),
+        "user" | "assistant" => true,
+        _ => false,
+    }
+}
+
 /// Renders one Pi session JSONL line into human-readable terminal text, or `None` for non-display metadata.
+#[cfg(test)]
 pub fn render_pi_line(line: &str, color: bool) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    render_pi_value(&v, color)
+}
+
+fn render_pi_value(v: &serde_json::Value, color: bool) -> Option<String> {
     let (bold, dim, cyan, green, red, reset) = if color {
         (
             "\x1b[1m", "\x1b[2m", "\x1b[36m", "\x1b[32m", "\x1b[31m", "\x1b[0m",
@@ -533,8 +900,8 @@ pub fn render_pi_line(line: &str, color: bool) -> Option<String> {
 
     match v["type"].as_str()? {
         "model_change" => {
-            let provider = v["provider"].as_str().unwrap_or("");
-            let model = v["modelId"].as_str().unwrap_or("");
+            let provider = sanitize_title(v["provider"].as_str().unwrap_or(""));
+            let model = sanitize_title(v["modelId"].as_str().unwrap_or(""));
             if model.is_empty() {
                 None
             } else if provider.is_empty() {
@@ -549,7 +916,7 @@ pub fn render_pi_line(line: &str, color: bool) -> Option<String> {
             let role = msg["role"].as_str().unwrap_or("");
             match role {
                 "user" => {
-                    let text = extract_text_blocks(&msg["content"]);
+                    let text = sanitize_terminal_text(&extract_text_blocks(&msg["content"]));
                     (!text.is_empty()).then(|| format!("\n{bold}❯ {text}{reset}"))
                 }
                 "assistant" => {
@@ -558,21 +925,28 @@ pub fn render_pi_line(line: &str, color: bool) -> Option<String> {
                         for item in items {
                             match item["type"].as_str().unwrap_or("") {
                                 "thinking" => {
-                                    let t = item["thinking"].as_str().unwrap_or("").trim();
+                                    let t = sanitize_terminal_text(
+                                        item["thinking"].as_str().unwrap_or("").trim(),
+                                    );
                                     if !t.is_empty() {
                                         parts.push(format!(
                                             "{dim}[thinking] {}{reset}",
-                                            indent_multiline(t, "  ")
+                                            indent_multiline(&t, "  ")
                                         ));
                                     }
                                 }
                                 "toolCall" => {
                                     let name = item["name"].as_str().unwrap_or("tool");
-                                    let summary = format_tool_call(name, &item["arguments"]);
+                                    let summary = sanitize_terminal_text(&format_tool_call(
+                                        name,
+                                        &item["arguments"],
+                                    ));
                                     parts.push(format!("{cyan}{bold}▸ {summary}{reset}"));
                                 }
                                 "text" => {
-                                    let t = item["text"].as_str().unwrap_or("").trim();
+                                    let t = sanitize_terminal_text(
+                                        item["text"].as_str().unwrap_or("").trim(),
+                                    );
                                     if !t.is_empty() {
                                         parts.push(format!("{green}{t}{reset}"));
                                     }
@@ -584,18 +958,18 @@ pub fn render_pi_line(line: &str, color: bool) -> Option<String> {
                     if let Some(err) = msg["errorMessage"].as_str().map(str::trim)
                         && !err.is_empty()
                     {
-                        parts.push(format!("{red}✗ {err}{reset}"));
+                        parts.push(format!("{red}✗ {}{reset}", sanitize_terminal_text(err)));
                     }
                     (!parts.is_empty()).then(|| parts.join("\n"))
                 }
                 "toolResult" => {
-                    let tool = msg["toolName"].as_str().unwrap_or("tool");
+                    let tool = sanitize_title(msg["toolName"].as_str().unwrap_or("tool"));
                     let is_err = msg["isError"].as_bool().unwrap_or(false);
                     let raw = extract_text_blocks(&msg["content"]);
                     if raw.is_empty() && !is_err {
                         return None;
                     }
-                    let clipped = clip_tool_output(&raw);
+                    let clipped = sanitize_terminal_text(&clip_tool_output(&raw));
                     if is_err {
                         Some(format!(
                             "{red}  ✗ {tool}:{reset}\n{}",
@@ -616,8 +990,13 @@ pub fn render_pi_line(line: &str, color: bool) -> Option<String> {
 }
 
 /// Renders one Claude Code session JSONL line into human-readable terminal text.
+#[cfg(test)]
 pub fn render_claude_line(line: &str, color: bool) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    render_claude_value(&v, color)
+}
+
+fn render_claude_value(v: &serde_json::Value, color: bool) -> Option<String> {
     let (bold, dim, cyan, green, red, reset) = if color {
         (
             "\x1b[1m", "\x1b[2m", "\x1b[36m", "\x1b[32m", "\x1b[31m", "\x1b[0m",
@@ -633,21 +1012,25 @@ pub fn render_claude_line(line: &str, color: bool) -> Option<String> {
                 for item in items {
                     match item["type"].as_str().unwrap_or("") {
                         "thinking" => {
-                            let t = item["thinking"].as_str().unwrap_or("").trim();
+                            let t = sanitize_terminal_text(
+                                item["thinking"].as_str().unwrap_or("").trim(),
+                            );
                             if !t.is_empty() {
                                 parts.push(format!(
                                     "{dim}[thinking] {}{reset}",
-                                    indent_multiline(t, "  ")
+                                    indent_multiline(&t, "  ")
                                 ));
                             }
                         }
                         "tool_use" => {
                             let name = item["name"].as_str().unwrap_or("tool");
-                            let summary = format_tool_call(name, &item["input"]);
+                            let summary =
+                                sanitize_terminal_text(&format_tool_call(name, &item["input"]));
                             parts.push(format!("{cyan}{bold}▸ {summary}{reset}"));
                         }
                         "text" => {
-                            let t = item["text"].as_str().unwrap_or("").trim();
+                            let t =
+                                sanitize_terminal_text(item["text"].as_str().unwrap_or("").trim());
                             if !t.is_empty() {
                                 parts.push(format!("{green}{t}{reset}"));
                             }
@@ -668,7 +1051,7 @@ pub fn render_claude_line(line: &str, color: bool) -> Option<String> {
                         if raw.is_empty() && !is_err {
                             continue;
                         }
-                        let clipped = clip_tool_output(&raw);
+                        let clipped = sanitize_terminal_text(&clip_tool_output(&raw));
                         if is_err {
                             parts.push(format!(
                                 "{red}  ✗ tool error:{reset}\n{}",
@@ -686,7 +1069,7 @@ pub fn render_claude_line(line: &str, color: bool) -> Option<String> {
                     return Some(parts.join("\n"));
                 }
             }
-            let text = extract_text_blocks(&msg["content"]);
+            let text = sanitize_terminal_text(&extract_text_blocks(&msg["content"]));
             (!text.is_empty()).then(|| format!("\n{bold}❯ {text}{reset}"))
         }
         _ => None,
@@ -832,6 +1215,32 @@ mod tests {
     }
 
     #[test]
+    fn escapes_terminal_control_sequences_in_untrusted_trace_content() {
+        let payload = "hello \x1b]52;c;ZXZpbA==\x07world\x1b[2J\x08\nnext\tline";
+        let safe = sanitize_terminal_text(payload);
+        assert!(!safe.contains('\x1b'), "{safe:?}");
+        assert!(!safe.contains('\x07'), "{safe:?}");
+        assert!(!safe.contains('\x08'), "{safe:?}");
+        assert!(safe.contains("\\x1b]52;c;ZXZpbA==\\x07world"), "{safe}");
+        assert!(safe.contains("\nnext\tline"), "{safe}");
+    }
+
+    #[test]
+    fn preserves_multibyte_utf8_across_streaming_chunks() {
+        let text = "Zażółć gęślą jaźń — 🚀";
+        let bytes = text.as_bytes();
+        let mut carry = Vec::new();
+        let mut decoded = String::new();
+        // Split on every single byte to exercise every UTF-8 boundary.
+        for b in bytes {
+            decoded.push_str(&decode_utf8_streaming(&mut carry, &[*b], false));
+        }
+        decoded.push_str(&decode_utf8_streaming(&mut carry, &[], true));
+        assert_eq!(decoded, text);
+        assert!(carry.is_empty());
+    }
+
+    #[test]
     fn clips_long_tool_output_with_line_count() {
         let many = (1..=45)
             .map(|i| format!("line {i}"))
@@ -857,5 +1266,52 @@ mod tests {
         .to_string();
         let out = render_claude_line(&assistant, false).unwrap();
         assert!(out.contains("▸ Read src/main.rs"), "{out}");
+    }
+
+    #[test]
+    fn claude_handoff_requires_existing_session_file() {
+        let tmp = std::env::temp_dir().join(format!("zora-claude-{}", uuid::Uuid::new_v4()));
+        let ws = tmp.join("ws");
+        let cfg_dir = tmp.join("claude-cfg");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let session = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        assert!(claude_session_in(session, ws.to_str().unwrap(), Some(&cfg_dir)).is_none());
+
+        let canonical = std::fs::canonicalize(&ws).unwrap();
+        let encoded = canonical.to_string_lossy().replace(['/', '\\'], "-");
+        let sess_file = cfg_dir
+            .join("projects")
+            .join(encoded)
+            .join(format!("{session}.jsonl"));
+        std::fs::create_dir_all(sess_file.parent().unwrap()).unwrap();
+        std::fs::write(&sess_file, "{}\n").unwrap();
+        assert_eq!(
+            claude_session_in(session, ws.to_str().unwrap(), Some(&cfg_dir)),
+            Some(sess_file)
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn extracts_custom_pi_session_and_agent_dirs_from_harness() {
+        let mut h = Harness {
+            kind: "pi".into(),
+            extra_args: vec![
+                "--session-dir".into(),
+                "./custom-sessions".into(),
+                "--agent-dir=/tmp/pi-agent".into(),
+            ],
+            ..Harness::default()
+        };
+        let (sd, ad) = extract_pi_storage_dirs(&h, Some("/tmp/ws"));
+        assert_eq!(sd, Some(PathBuf::from("/tmp/ws/./custom-sessions")));
+        assert_eq!(ad, Some(PathBuf::from("/tmp/pi-agent")));
+
+        h.extra_args.clear();
+        h.env
+            .insert("PI_CODING_AGENT_SESSION_DIR".into(), "/tmp/env-sess".into());
+        let (sd2, _) = extract_pi_storage_dirs(&h, Some("/tmp/ws"));
+        assert_eq!(sd2, Some(PathBuf::from("/tmp/env-sess")));
     }
 }
