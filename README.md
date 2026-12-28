@@ -76,11 +76,12 @@ Linux options:
   `/v1/audio/transcriptions` server (such as Voxtype's local API or `whisper.cpp` server).
 - **Spoken replies.** Run `zora-speak setup` to download the local Kokoro int8 neural voice, then set
   `"speakReplies": true` in `~/.config/zora/config.json`.
-- **Omarchy bar widget.** Copy or symlink `packaging/linux/omarchy-plugin/laszukdawid.zora` into
-  `~/.config/omarchy/plugins/laszukdawid.zora` and run `omarchy bar put laszukdawid.zora --section right`. It renders
-  the animated **Sonic Dawn** indicator (the sun sets below the horizon when paused, rises when active, and
-  ripples/sweeps during capture and agent runs) with a click popup for the **On/Paused** toggle, **Pause for 1 Hour**,
-  and live **Executions** and **Transcript** tabs.
+- **Omarchy bar widget.** Install the companion [omarchy-zora](https://github.com/laszukdawid/omarchy-zora) plugin
+  with `omarchy plugin add https://github.com/laszukdawid/omarchy-zora.git --enable` (or copy
+  `packaging/linux/omarchy-plugin/laszukdawid.zora` for local development). It renders the animated **Sonic Dawn**
+  indicator (the sun sets below the horizon when paused, rises when active, and ripples/sweeps during capture and
+  agent runs) with a click popup for the **On/Paused** toggle, **Speak Replies**, **Pause for 1 Hour**, and live
+  **Executions** and **Transcript** tabs.
 
 ### macOS (Apple Silicon, macOS 26+)
 

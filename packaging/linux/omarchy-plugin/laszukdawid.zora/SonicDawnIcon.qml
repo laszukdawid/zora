@@ -5,7 +5,7 @@ import qs.Commons
 // reflection bars below. Animates smoothly with Zora's live state:
 //   - paused / stopped: sun sets below the horizon, bars collapse & dim
 //   - idle: sun sits risen above the horizon, calm reflection bars
-//   - listening: sun rises slightly higher in accent color, bars ripple live
+//   - listening: sun rises in accent color, bars ripple live
 //   - running: smooth left-to-right wave sweep across the 5 bars
 //   - failed / degraded: sun half-dips in urgent color
 Canvas {

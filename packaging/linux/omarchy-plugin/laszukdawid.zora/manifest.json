@@ -4,16 +4,47 @@
   "name": "Zora",
   "version": "1.0.0",
   "author": "laszukdawid",
-  "description": "Animated Sonic Dawn status indicator and quick controls for Zora voice commands",
-  "kinds": ["bar-widget"],
+  "license": "MIT",
+  "description": "Animated Sonic Dawn bar widget and quick controls for Zora voice commands.",
+  "kinds": [
+    "bar-widget"
+  ],
   "entryPoints": {
     "barWidget": "BarWidget.qml"
   },
   "barWidget": {
     "displayName": "Zora",
-    "description": "Animated Sonic Dawn status indicator and quick controls for Zora",
+    "description": "Animated Sonic Dawn status indicator, pause and voice toggles, and live executions/transcript popup for Zora.",
     "category": "Tools",
     "allowMultiple": false,
-    "defaultSection": "right"
+    "defaultSection": "right",
+    "defaults": {
+      "statusFile": "",
+      "zorad": "",
+      "zoradConfig": ""
+    },
+    "schema": [
+      {
+        "key": "statusFile",
+        "type": "path",
+        "label": "Status JSON path",
+        "defaultValue": "",
+        "description": "Optional override for zora-desktop status.json (defaults to $XDG_STATE_HOME/zora/status.json)."
+      },
+      {
+        "key": "zorad",
+        "type": "path",
+        "label": "zorad binary path",
+        "defaultValue": "",
+        "description": "Optional path to zorad (defaults to ~/.local/bin/zorad or PATH)."
+      },
+      {
+        "key": "zoradConfig",
+        "type": "path",
+        "label": "Zora config file",
+        "defaultValue": "",
+        "description": "Optional --config path passed to zorad commands."
+      }
+    ]
   }
 }
