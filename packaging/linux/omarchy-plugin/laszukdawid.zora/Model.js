@@ -16,6 +16,33 @@ var ALLOWED_STATES = {
   stopped: true
 }
 
+var ACTIVE_JOB_STATUSES = {
+  queued: true,
+  starting: true,
+  running: true
+}
+
+function validJobId(id) {
+  return /^[A-Za-z0-9_-]{1,80}$/.test(String(id === undefined || id === null ? "" : id))
+}
+
+function isActiveStatus(status) {
+  return ACTIVE_JOB_STATUSES[String(status || "")] === true
+}
+
+function isCancelledExecution(item) {
+  if (!item || typeof item !== "object") return false
+  return item.status === "failed" && String(item.summary || "").trim().toLowerCase() === "cancelled"
+}
+
+function canStopExecution(item) {
+  return Boolean(item && typeof item === "object" && validJobId(item.id) && isActiveStatus(item.status))
+}
+
+function canInspectExecution(item) {
+  return Boolean(item && typeof item === "object" && validJobId(item.id))
+}
+
 function clampString(value, maxLen) {
   var limit = maxLen > 0 ? maxLen : MAX_TEXT_LEN
   var text = String(value === undefined || value === null ? "" : value)
@@ -97,12 +124,17 @@ function parseCommands(raw, formatTimeFn) {
     for (var i = list.length - 1; i >= start; i--) {
       var c = list[i]
       if (!c || typeof c !== "object") continue
+      var id = clampString(String(c.id || "").trim(), 80)
+      var summary = clampString(String(c.summary || c.error || "").trim(), 320)
       out.push({
+        id: validJobId(id) ? id : "",
         time: clampString(fmt(c.finished_at || c.captured_at), 16),
         harness: clampString(c.harness || "", 24),
         prompt: clampString(String(c.text || "").trim(), 120),
         status: clampString(c.status || "", 24),
-        summary: clampString(String(c.summary || c.error || "").trim(), 320)
+        summary: summary,
+        sessionId: clampString(String(c.session_id || "").trim(), 80),
+        workspace: clampString(String(c.workspace || "").trim(), 240)
       })
     }
     return { ok: true, items: out }
@@ -168,6 +200,18 @@ function buildZoradCommand(zoradBin, zoradConfig, args) {
   return cmd
 }
 
+function buildCancelJobCommand(zoradBin, zoradConfig, jobId) {
+  if (!validJobId(jobId)) return []
+  return buildZoradCommand(zoradBin, zoradConfig, ["jobs", "cancel", String(jobId)])
+}
+
+function buildTraceLaunchCommand(zoradBin, zoradConfig, jobId) {
+  if (!validJobId(jobId)) return []
+  var zorad = buildZoradCommand(zoradBin, zoradConfig, ["jobs", "trace", String(jobId), "--wait"])
+  if (zorad.length === 0 || zorad[0].length === 0) return []
+  return ["omarchy-launch-terminal", "--app-id=org.omarchy.zora-trace", "-e"].concat(zorad)
+}
+
 function tooltipText(statusTooltip, title, localizedStatus) {
   var dynamicTip = String(statusTooltip || "").trim()
   if (dynamicTip.length > 0) {
@@ -188,6 +232,12 @@ function formatExecutionMeta(item, statusLabel) {
 if (typeof module !== "undefined") {
   module.exports = {
     ALLOWED_STATES: ALLOWED_STATES,
+    ACTIVE_JOB_STATUSES: ACTIVE_JOB_STATUSES,
+    validJobId: validJobId,
+    isActiveStatus: isActiveStatus,
+    isCancelledExecution: isCancelledExecution,
+    canStopExecution: canStopExecution,
+    canInspectExecution: canInspectExecution,
     clampString: clampString,
     plainText: plainText,
     defaultStatus: defaultStatus,
@@ -196,6 +246,8 @@ if (typeof module !== "undefined") {
     parseTranscript: parseTranscript,
     parseSettingsProblems: parseSettingsProblems,
     buildZoradCommand: buildZoradCommand,
+    buildCancelJobCommand: buildCancelJobCommand,
+    buildTraceLaunchCommand: buildTraceLaunchCommand,
     tooltipText: tooltipText,
     formatExecutionMeta: formatExecutionMeta
   }

@@ -31,6 +31,9 @@ BarWidget {
   property string activeStep: ""
   property var recentResponses: []
   property var recentTranscript: []
+  property var stoppingJobs: ({})
+  property var pendingCancels: []
+  property string activeCancelId: ""
   property string activeTab: "responses"
   property string lastError: ""
   property bool popupOpen: false
@@ -117,7 +120,25 @@ BarWidget {
 
   function applyCommands(raw) {
     var parsed = Model.parseCommands(raw, formatTime)
-    if (parsed.ok) root.recentResponses = parsed.items
+    if (!parsed.ok) return
+    root.recentResponses = parsed.items
+    // Clear stopping flags once a job leaves active state or disappears from recent results.
+    var activeIds = {}
+    for (var i = 0; i < parsed.items.length; i++) {
+      if (Model.isActiveStatus(parsed.items[i].status) && parsed.items[i].id !== "") {
+        activeIds[parsed.items[i].id] = true
+      }
+    }
+    var changed = false
+    var next = {}
+    for (var key in root.stoppingJobs) {
+      if (root.stoppingJobs[key] && activeIds[key]) {
+        next[key] = true
+      } else if (root.stoppingJobs[key]) {
+        changed = true
+      }
+    }
+    if (changed) root.stoppingJobs = next
   }
 
   function applyTranscript(raw) {
@@ -181,6 +202,76 @@ BarWidget {
     return true
   }
 
+  function setJobStopping(jobId, stopping) {
+    var next = Object.assign({}, root.stoppingJobs)
+    if (stopping) {
+      next[jobId] = true
+    } else {
+      delete next[jobId]
+    }
+    root.stoppingJobs = next
+  }
+
+  function pumpCancelQueue() {
+    if (cancelProc.running || root.pendingCancels.length === 0) return
+    var nextId = root.pendingCancels[0]
+    root.pendingCancels = root.pendingCancels.slice(1)
+    var cmd = Model.buildCancelJobCommand(root.zoradBin, root.zoradConfig, nextId)
+    if (cmd.length === 0) {
+      setJobStopping(nextId, false)
+      pumpCancelQueue()
+      return
+    }
+    root.activeCancelId = nextId
+    cancelProc.command = cmd
+    cancelProc.running = true
+  }
+
+  function cancelJobById(jobId) {
+    var id = String(jobId || "").trim()
+    if (!Model.validJobId(id)) return false
+    if (root.stoppingJobs[id]) return true
+    root.lastError = ""
+    setJobStopping(id, true)
+    root.pendingCancels = root.pendingCancels.concat([id])
+    pumpCancelQueue()
+    return true
+  }
+
+  function cancelJob(item) {
+    if (!Model.canStopExecution(item)) return false
+    return cancelJobById(item.id)
+  }
+
+  function openTraceById(jobId) {
+    var id = String(jobId || "").trim()
+    var cmd = Model.buildTraceLaunchCommand(root.zoradBin, root.zoradConfig, id)
+    if (cmd.length === 0) return false
+    root.lastError = ""
+    root.popupOpen = false
+    Commons.Util.execArgv(cmd)
+    return true
+  }
+
+  function openTrace(item) {
+    if (!Model.canInspectExecution(item)) return false
+    return openTraceById(item.id)
+  }
+
+  function executionStatusLabel(item) {
+    if (Model.isCancelledExecution(item)) return strings.t("exec.stopped")
+    var s = item ? item.status : ""
+    if (s === "succeeded") return strings.t("exec.done")
+    if (s === "running") return strings.t("exec.running")
+    if (s === "starting") return strings.t("exec.starting")
+    if (s === "queued") return strings.t("exec.queued")
+    if (s === "failed") return strings.t("exec.failed")
+    if (s === "interrupted") return strings.t("exec.interrupted")
+    if (s === "expired") return strings.t("exec.expired")
+    if (s === "ambiguous") return strings.t("exec.ambiguous")
+    return s
+  }
+
   Commons.Translations {
     id: strings
     directory: Qt.resolvedUrl("i18n")
@@ -200,6 +291,8 @@ BarWidget {
     function pauseHour(): string { return root.pauseOneHour() ? "ok" : "unavailable" }
     function toggleSpeak(): string { return root.toggleSpeak() ? "ok" : "unavailable" }
     function restart(): string { return root.restartService() ? "ok" : "unavailable" }
+    function cancel(jobId: string): string { return root.cancelJobById(jobId) ? "ok" : "invalid" }
+    function trace(jobId: string): string { return root.openTraceById(jobId) ? "ok" : "invalid" }
     function status(): string {
       return JSON.stringify({
         state: root.activeState,
@@ -220,6 +313,16 @@ BarWidget {
     repeat: true
     running: root.popupOpen && !root.isPreview
     onTriggered: root.refreshHistory()
+  }
+
+  // Quick follow-up refresh after stopping a job so the status flips promptly.
+  Timer {
+    id: quickRefreshTimer
+    interval: 400
+    repeat: false
+    onTriggered: {
+      if (root.popupOpen && !root.isPreview) root.refreshHistory()
+    }
   }
 
   // Bounded retry if the status file or its parent directory didn't exist at startup.
@@ -301,6 +404,34 @@ BarWidget {
   }
 
   Process {
+    id: cancelProc
+    running: false
+    property string errText: ""
+    stderr: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: cancelProc.errText = String(text || "").trim()
+    }
+    onExited: function(code) {
+      var id = root.activeCancelId
+      root.activeCancelId = ""
+      var msg = cancelProc.errText
+      cancelProc.errText = ""
+      if (code !== 0) {
+        if (id !== "") root.setJobStopping(id, false)
+        root.lastError = msg !== ""
+          ? strings.t("error.cancel").arg(Model.clampString(msg, 140))
+          : strings.t("error.command").arg(code)
+      } else {
+        if (root.popupOpen && !root.isPreview) {
+          root.refreshHistory()
+          quickRefreshTimer.restart()
+        }
+      }
+      root.pumpCancelQueue()
+    }
+  }
+
+  Process {
     id: commandsProc
     running: false
     stdout: StdioCollector {
@@ -360,7 +491,7 @@ BarWidget {
     bar: root.bar
     owner: root
     open: root.popupOpen
-    contentWidth: popup.fittedContentWidth(Style.space(340))
+    contentWidth: popup.fittedContentWidth(Style.space(368))
     contentHeight: popup.fittedContentHeight(column.implicitHeight)
 
     Column {
@@ -536,7 +667,7 @@ BarWidget {
       Flickable {
         id: historyFlick
         width: parent.width
-        height: Math.min(Style.space(220), Math.max(Style.space(36), historyContent.implicitHeight))
+        height: Math.min(Style.space(260), Math.max(Style.space(36), historyContent.implicitHeight))
         contentWidth: width
         contentHeight: historyContent.implicitHeight
         clip: true
@@ -545,7 +676,7 @@ BarWidget {
         Column {
           id: historyContent
           width: historyFlick.width
-          spacing: Style.space(8)
+          spacing: Style.space(6)
 
           // Executions view
           Text {
@@ -560,51 +691,180 @@ BarWidget {
 
           Repeater {
             model: root.activeTab === "responses" ? root.recentResponses : []
-            delegate: Column {
+            delegate: Rectangle {
               required property var modelData
+              readonly property bool isActive: Model.isActiveStatus(modelData.status)
+              readonly property bool isStopped: Model.isCancelledExecution(modelData)
+              readonly property bool canStop: Model.canStopExecution(modelData)
+              readonly property bool isStopping: Boolean(root.stoppingJobs[modelData.id])
+              readonly property bool canInspect: Model.canInspectExecution(modelData)
+
               width: historyContent.width
-              spacing: Style.space(2)
+              height: execCol.implicitHeight + Style.space(12)
+              radius: Style.cornerRadius
+              color: isActive
+                ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.08)
+                : Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.03)
+              border.width: isActive ? 1 : 0
+              border.color: Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.35)
 
-              Text {
-                width: parent.width
-                textFormat: Text.PlainText
-                text: {
-                  var statusLabel = modelData.status === "succeeded" ? strings.t("exec.done")
-                    : (modelData.status === "running" ? strings.t("exec.running")
-                    : (modelData.status === "queued" ? strings.t("exec.queued")
-                    : (modelData.status === "failed" ? strings.t("exec.failed") : modelData.status)))
-                  return Model.formatExecutionMeta(modelData, statusLabel)
+              Column {
+                id: execCol
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.margins: Style.space(6)
+                spacing: Style.space(3)
+
+                Item {
+                  width: parent.width
+                  height: Math.max(metaText.implicitHeight, execActions.implicitHeight)
+
+                  Text {
+                    id: metaText
+                    anchors.left: parent.left
+                    anchors.right: execActions.left
+                    anchors.rightMargin: Style.space(6)
+                    anchors.verticalCenter: parent.verticalCenter
+                    textFormat: Text.PlainText
+                    elide: Text.ElideRight
+                    text: Model.formatExecutionMeta(modelData, root.executionStatusLabel(modelData))
+                    color: isStopped ? Commons.Color.muted
+                      : (modelData.status === "failed" || modelData.status === "ambiguous" ? Commons.Color.urgent
+                      : (isActive ? Commons.Color.accent : Commons.Color.muted))
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.caption
+                  }
+
+                  Row {
+                    id: execActions
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: Style.space(4)
+
+                    Rectangle {
+                      visible: canInspect
+                      width: traceRow.implicitWidth + Style.space(10)
+                      height: Style.space(20)
+                      radius: Style.cornerRadius
+                      color: traceMouse.containsMouse
+                        ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.24)
+                        : Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.08)
+                      border.width: 1
+                      border.color: traceMouse.containsMouse
+                        ? Commons.Color.accent
+                        : Qt.rgba(Commons.Color.popups.border.r, Commons.Color.popups.border.g, Commons.Color.popups.border.b, 0.8)
+
+                      Row {
+                        id: traceRow
+                        anchors.centerIn: parent
+                        spacing: Style.space(3)
+
+                        Text {
+                          anchors.verticalCenter: parent.verticalCenter
+                          textFormat: Text.PlainText
+                          text: "\u{F018D}"
+                          color: traceMouse.containsMouse ? Commons.Color.accent : Commons.Color.popups.text
+                          font.family: Style.font.family
+                          font.pixelSize: Style.font.caption
+                        }
+
+                        Text {
+                          anchors.verticalCenter: parent.verticalCenter
+                          textFormat: Text.PlainText
+                          text: strings.t("action.trace")
+                          color: traceMouse.containsMouse ? Commons.Color.accent : Commons.Color.popups.text
+                          font.family: Style.font.family
+                          font.pixelSize: Style.font.caption
+                          font.bold: isActive
+                        }
+                      }
+
+                      MouseArea {
+                        id: traceMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: root.openTrace(modelData)
+                      }
+                    }
+
+                    Rectangle {
+                      visible: canStop
+                      enabled: !isStopping
+                      opacity: isStopping ? 0.65 : 1.0
+                      width: stopRow.implicitWidth + Style.space(10)
+                      height: Style.space(20)
+                      radius: Style.cornerRadius
+                      color: stopMouse.containsMouse && !isStopping
+                        ? Qt.rgba(Commons.Color.urgent.r, Commons.Color.urgent.g, Commons.Color.urgent.b, 0.28)
+                        : Qt.rgba(Commons.Color.urgent.r, Commons.Color.urgent.g, Commons.Color.urgent.b, 0.14)
+                      border.width: 1
+                      border.color: Commons.Color.urgent
+
+                      Row {
+                        id: stopRow
+                        anchors.centerIn: parent
+                        spacing: Style.space(3)
+
+                        Text {
+                          visible: !isStopping
+                          anchors.verticalCenter: parent.verticalCenter
+                          textFormat: Text.PlainText
+                          text: "\u{F04DB}"
+                          color: Commons.Color.urgent
+                          font.family: Style.font.family
+                          font.pixelSize: Style.font.caption
+                        }
+
+                        Text {
+                          anchors.verticalCenter: parent.verticalCenter
+                          textFormat: Text.PlainText
+                          text: isStopping ? strings.t("action.stopping") : strings.t("action.stop")
+                          color: Commons.Color.urgent
+                          font.family: Style.font.family
+                          font.pixelSize: Style.font.caption
+                          font.bold: true
+                        }
+                      }
+
+                      MouseArea {
+                        id: stopMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        enabled: !isStopping
+                        cursorShape: isStopping ? Qt.ArrowCursor : Qt.PointingHandCursor
+                        onClicked: root.cancelJob(modelData)
+                      }
+                    }
+                  }
                 }
-                color: modelData.status === "failed" ? Commons.Color.urgent
-                  : ((modelData.status === "running" || modelData.status === "queued") ? Commons.Color.accent : Commons.Color.muted)
-                font.family: Style.font.family
-                font.pixelSize: Style.font.caption
-              }
 
-              Text {
-                width: parent.width
-                textFormat: Text.PlainText
-                text: modelData.prompt
-                color: Commons.Color.popups.text
-                font.family: Style.font.family
-                font.pixelSize: Style.font.caption
-                font.bold: true
-                wrapMode: Text.WordWrap
-                maximumLineCount: 2
-                elide: Text.ElideRight
-              }
+                Text {
+                  width: parent.width
+                  textFormat: Text.PlainText
+                  text: modelData.prompt
+                  color: Commons.Color.popups.text
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                  wrapMode: Text.WordWrap
+                  maximumLineCount: 2
+                  elide: Text.ElideRight
+                }
 
-              Text {
-                visible: modelData.summary !== ""
-                width: parent.width
-                textFormat: Text.PlainText
-                text: modelData.summary
-                color: Commons.Color.muted
-                font.family: Style.font.family
-                font.pixelSize: Style.font.caption
-                wrapMode: Text.WordWrap
-                maximumLineCount: 4
-                elide: Text.ElideRight
+                Text {
+                  visible: modelData.summary !== "" && !isStopped
+                  width: parent.width
+                  textFormat: Text.PlainText
+                  text: modelData.summary
+                  color: Commons.Color.muted
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  wrapMode: Text.WordWrap
+                  maximumLineCount: 4
+                  elide: Text.ElideRight
+                }
               }
             }
           }

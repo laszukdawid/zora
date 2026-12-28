@@ -503,6 +503,53 @@ fn store_retag_owner_and_read_only() {
     assert_eq!(r.non_final_jobs().unwrap().len(), 1);
 }
 
+#[test]
+fn store_persists_session_workspace_and_looks_up_by_prefix() {
+    let path = tmp("meta.sqlite");
+    let mut s = Store::open(&path, false).unwrap();
+    s.record_command_with_meta(
+        "abcd1234-5678-4000-8000-000000000001",
+        "check tests",
+        "pi",
+        "running",
+        Some("sess-9999"),
+        Some("/tmp/project"),
+    );
+    let rows = s.command_rows(0.0).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].session_id.as_deref(), Some("sess-9999"));
+    assert_eq!(rows[0].workspace.as_deref(), Some("/tmp/project"));
+    assert_eq!(
+        s.command_by_prefix("abcd1234").unwrap().unwrap().id,
+        "abcd1234-5678-4000-8000-000000000001"
+    );
+    // Prefix lookup must treat SQL LIKE wildcards literally.
+    assert!(s.command_by_prefix("%").unwrap().is_none());
+    assert!(s.command_by_prefix("abcd_234").unwrap().is_none());
+    assert!(
+        s.command_ids()
+            .unwrap()
+            .contains("abcd1234-5678-4000-8000-000000000001")
+    );
+
+    // Legacy read-only database without session_id/workspace columns still reads cleanly.
+    let legacy = tmp("legacy.sqlite");
+    std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    let conn = rusqlite::Connection::open(&legacy).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE segments(id INTEGER PRIMARY KEY, session INTEGER NOT NULL, start_wall REAL NOT NULL, end_wall REAL NOT NULL, text TEXT NOT NULL, kind TEXT NOT NULL);
+         CREATE TABLE commands(id TEXT PRIMARY KEY, captured_wall REAL NOT NULL, text TEXT NOT NULL, harness TEXT NOT NULL, status TEXT NOT NULL, exit_code INTEGER, finished_wall REAL, summary TEXT);
+         INSERT INTO commands VALUES('old-job-1', 100.0, 'hello', 'pi', 'succeeded', 0, 105.0, 'hi');",
+    )
+    .unwrap();
+    drop(conn);
+    let ro = Store::open(&legacy, true).unwrap();
+    let row = ro.command_by_prefix("old-job").unwrap().unwrap();
+    assert_eq!(row.id, "old-job-1");
+    assert_eq!(row.session_id, None);
+    assert_eq!(row.workspace, None);
+}
+
 mod coordinator_regressions {
     use zora_core::clock::{SECOND, secs};
     use zora_core::config::Config;

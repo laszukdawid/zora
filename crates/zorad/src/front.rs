@@ -635,9 +635,11 @@ impl Front {
             return true;
         }
         let id = format!("desk-{}", uuid::Uuid::new_v4());
-        let (rid, text) = (id.clone(), cmd.text.clone());
-        store.send_critical(move |s| s.record_command(&rid, &text, "desktop", "queued"));
         let workspace = spec.workspace.clone();
+        let (rid, text, ws) = (id.clone(), cmd.text.clone(), workspace.clone());
+        store.send_critical(move |s| {
+            s.record_command_with_meta(&rid, &text, "desktop", "queued", None, Some(&ws))
+        });
         match jobs.submit_to(
             Lane::Desktop,
             Some(self.desk_timeout),
@@ -708,8 +710,17 @@ impl Front {
             "[zorad] route id={} harness={} resume={} answer={} followUp={} carry={}",
             cmd.id, routed.harness, routed.resume, cmd.answer, cmd.follow_up, handing
         );
-        let (id, text, h) = (cmd.id.clone(), cmd.text.clone(), routed.harness.clone());
-        store.send_critical(move |s| s.record_command(&id, &text, &h, "queued"));
+        let workspace = routed.spec.workspace.clone();
+        let (id, text, h, sess, ws) = (
+            cmd.id.clone(),
+            cmd.text.clone(),
+            routed.harness.clone(),
+            routed.session.clone(),
+            workspace.clone(),
+        );
+        store.send_critical(move |s| {
+            s.record_command_with_meta(&id, &text, &h, "queued", Some(&sess), Some(&ws))
+        });
         let t = Instant::now();
         let mut spec = routed.spec;
         let mut block = self.context.describe(&cmd.id);
@@ -724,7 +735,6 @@ impl Front {
                 t.elapsed().as_millis()
             );
         }
-        let workspace = spec.workspace.clone();
         match jobs.submit(cmd.id.clone(), prompt, spec) {
             Submit::Accepted => {
                 self.context.job_queued(&cmd.id, &cmd.text);
@@ -823,9 +833,11 @@ impl Front {
             store.send_terminal(|_| {});
             return;
         };
-        let (rid, text) = (id.clone(), asked.clone());
-        store.send_critical(move |s| s.record_command(&rid, &text, "talk", "queued"));
         let workspace = spec.workspace.clone();
+        let (rid, text, ws) = (id.clone(), asked.clone(), workspace.clone());
+        store.send_critical(move |s| {
+            s.record_command_with_meta(&rid, &text, "talk", "queued", None, Some(&ws))
+        });
         match jobs.submit_to(
             Lane::Talk,
             Some(self.talk_timeout),

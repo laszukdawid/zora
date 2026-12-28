@@ -69,26 +69,49 @@ test("parseStatus validates icon allowlist, clamps fields, and rejects bad paylo
   assert.equal(Model.parseStatus("x".repeat(70000)).ok, false);
 });
 
-test("parseCommands returns newest 10 entries in reverse order and clamps strings", () => {
+test("parseCommands returns newest 10 entries in reverse order, validates ids, and clamps strings", () => {
   const commands = [];
   for (let i = 1; i <= 14; i++) {
     commands.push({
+      id: `job-${i}`,
       captured_at: 1700000000 + i * 60,
       finished_at: 1700000010 + i * 60,
       harness: "pi",
       text: `command ${i} ${"x".repeat(200)}`,
       status: i === 14 ? "running" : "succeeded",
       summary: `summary ${i}`,
+      session_id: `sess-${i}`,
+      workspace: `/home/u/ws-${i}`,
     });
   }
+  commands.push({
+    id: "../evil;rm -rf /",
+    captured_at: 1700009999,
+    harness: "pi",
+    text: "bad id command",
+    status: "running",
+    summary: "",
+  });
 
   const parsed = Model.parseCommands(JSON.stringify({ commands }), (ts) => `t:${ts}`);
   assert.equal(parsed.ok, true);
   assert.equal(parsed.items.length, 10);
-  assert.ok(parsed.items[0].prompt.startsWith("command 14 "));
-  assert.equal(parsed.items[0].prompt.length, 120);
-  assert.equal(parsed.items[0].time, `t:${1700000010 + 14 * 60}`);
-  assert.ok(parsed.items[9].prompt.startsWith("command 5 "));
+  assert.equal(parsed.items[0].id, "");
+  assert.equal(Model.canStopExecution(parsed.items[0]), false);
+  assert.equal(Model.canInspectExecution(parsed.items[0]), false);
+
+  assert.equal(parsed.items[1].id, "job-14");
+  assert.equal(parsed.items[1].sessionId, "sess-14");
+  assert.equal(parsed.items[1].workspace, "/home/u/ws-14");
+  assert.equal(Model.canStopExecution(parsed.items[1]), true);
+  assert.equal(Model.canInspectExecution(parsed.items[1]), true);
+  assert.ok(parsed.items[1].prompt.startsWith("command 14 "));
+  assert.equal(parsed.items[1].prompt.length, 120);
+  assert.equal(parsed.items[1].time, `t:${1700000010 + 14 * 60}`);
+
+  assert.equal(parsed.items[2].id, "job-13");
+  assert.equal(Model.canStopExecution(parsed.items[2]), false);
+  assert.equal(Model.canInspectExecution(parsed.items[2]), true);
 
   assert.equal(Model.parseCommands("{bad").ok, false);
 });
@@ -134,5 +157,76 @@ test("formatExecutionMeta joins non-empty metadata fields", () => {
   assert.equal(
     Model.formatExecutionMeta({ time: "", harness: "claude" }, "running"),
     "claude · running"
+  );
+});
+
+test("execution action helpers validate job ids and build safe argv arrays", () => {
+  assert.equal(Model.validJobId("3a609568-b6b8-4556-87ec-9496a38d78f4"), true);
+  assert.equal(Model.validJobId("desk-1234_abcd"), true);
+  assert.equal(Model.validJobId(""), false);
+  assert.equal(Model.validJobId("../escape"), false);
+  assert.equal(Model.validJobId("id with spaces"), false);
+  assert.equal(Model.validJobId("id;whoami"), false);
+
+  assert.equal(Model.isActiveStatus("running"), true);
+  assert.equal(Model.isActiveStatus("starting"), true);
+  assert.equal(Model.isActiveStatus("queued"), true);
+  assert.equal(Model.isActiveStatus("succeeded"), false);
+  assert.equal(Model.isActiveStatus("failed"), false);
+  assert.equal(Model.isActiveStatus("ambiguous"), false);
+
+  assert.equal(
+    Model.isCancelledExecution({ status: "failed", summary: "cancelled" }),
+    true
+  );
+  assert.equal(
+    Model.isCancelledExecution({ status: "failed", summary: "exit 1: boom" }),
+    false
+  );
+
+  assert.deepEqual(
+    Model.buildCancelJobCommand("/home/u/.local/bin/zorad", "", "3a609568-b6b8"),
+    ["/home/u/.local/bin/zorad", "jobs", "cancel", "3a609568-b6b8"]
+  );
+  assert.deepEqual(
+    Model.buildCancelJobCommand("/home/u/.local/bin/zorad", "/etc/zora.yaml", "3a609568-b6b8"),
+    ["/home/u/.local/bin/zorad", "--config", "/etc/zora.yaml", "jobs", "cancel", "3a609568-b6b8"]
+  );
+  assert.deepEqual(
+    Model.buildCancelJobCommand("/home/u/.local/bin/zorad", "", "$(evil)"),
+    []
+  );
+
+  assert.deepEqual(
+    Model.buildTraceLaunchCommand("/home/u/.local/bin/zorad", "", "3a609568-b6b8"),
+    [
+      "omarchy-launch-terminal",
+      "--app-id=org.omarchy.zora-trace",
+      "-e",
+      "/home/u/.local/bin/zorad",
+      "jobs",
+      "trace",
+      "3a609568-b6b8",
+      "--wait",
+    ]
+  );
+  assert.deepEqual(
+    Model.buildTraceLaunchCommand("/home/u/.local/bin/zorad", "/etc/zora.yaml", "3a609568-b6b8"),
+    [
+      "omarchy-launch-terminal",
+      "--app-id=org.omarchy.zora-trace",
+      "-e",
+      "/home/u/.local/bin/zorad",
+      "--config",
+      "/etc/zora.yaml",
+      "jobs",
+      "trace",
+      "3a609568-b6b8",
+      "--wait",
+    ]
+  );
+  assert.deepEqual(
+    Model.buildTraceLaunchCommand("/home/u/.local/bin/zorad", "", "../bad"),
+    []
   );
 });

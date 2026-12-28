@@ -555,6 +555,9 @@ fn guard_state(pid: Option<i64>, start: Option<i64>) -> Guard {
 /// proven gone is the job's group TERMed from here, and only when that group is provably the job's (leader pid ==
 /// pgid with the recorded start time).
 pub fn cancel_job(job: &zora_core::store::JobRecord, marker: &Path) -> Result<(), String> {
+    if job.status == "queued" && job.guard_pid.is_none() && job.job_pgid.is_none() {
+        return request_cancel(marker);
+    }
     match guard_state(job.guard_pid, job.guard_start) {
         Guard::Alive => return request_cancel(marker),
         Guard::Unknown => {

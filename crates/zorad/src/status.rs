@@ -168,7 +168,7 @@ pub fn spoken_duration(d: Duration) -> String {
 
 /// Pi's session for `session` (`~/.pi/agent/sessions/<cwd>/<time>_<session>.jsonl`).
 /// Pi keeps a workspace's sessions in one folder named after its path: `/Users/me/ws` → `--Users-me-ws--`.
-fn pi_session(session: &str, workspace: &str) -> Option<PathBuf> {
+pub fn pi_session(session: &str, workspace: &str) -> Option<PathBuf> {
     if session.is_empty()
         || !session
             .chars()

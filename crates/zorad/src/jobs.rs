@@ -288,6 +288,29 @@ impl JobManager {
         }
     }
 
+    /// Cancels any queued jobs whose external cancel marker (`zorad jobs cancel <id>`) has been written.
+    pub fn cancel_marked_queued(&self) {
+        let mut dropped = Vec::new();
+        {
+            let mut s = self.lock();
+            let mut i = 0;
+            while i < s.queue.len() {
+                let id = &s.queue[i].id;
+                let marked = cancel_marker(id).is_some_and(|m| os::cancel_requested(id, &m));
+                if marked {
+                    let job = s.queue.remove(i).unwrap();
+                    remove_cancel_marker(&job.id);
+                    dropped.push(job);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        for job in dropped {
+            self.dropped(job);
+        }
+    }
+
     fn pump(&self) {
         let mut to_start = Vec::new();
         {
@@ -300,6 +323,14 @@ impl JobManager {
                 if s.queue[i].queued_at.elapsed() > self.max_age {
                     let job = s.queue.remove(i).unwrap();
                     let _ = self.events.send(JobEvent::Expired { id: job.id });
+                    continue;
+                }
+                if cancel_marker(&s.queue[i].id)
+                    .is_some_and(|m| os::cancel_requested(&s.queue[i].id, &m))
+                {
+                    let job = s.queue.remove(i).unwrap();
+                    remove_cancel_marker(&job.id);
+                    self.dropped(job);
                     continue;
                 }
                 if s.busy.contains(&s.queue[i].slot()) {
@@ -389,6 +420,9 @@ impl JobManager {
             kill_grace_ms: self.kill_grace.as_millis() as u64,
             name: job.id.clone(),
             cancel_marker: cancel_marker(&job.id)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            trace_path: trace_file(&job.id)
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default(),
         };
@@ -578,6 +612,39 @@ async fn pause_after_owner_for_tests() {
 
 fn cancel_dir() -> std::path::PathBuf {
     crate::service::database_path().with_file_name("cancel")
+}
+
+/// Private folder holding per-job live stdout/stderr trace logs (`<id>.log`).
+pub fn traces_dir() -> std::path::PathBuf {
+    crate::service::database_path().with_file_name("traces")
+}
+
+/// Path to the live stdout/stderr trace log for job `id`.
+pub fn trace_file(id: &str) -> Option<std::path::PathBuf> {
+    marker_name(id).then(|| traces_dir().join(format!("{id}.log")))
+}
+
+/// Removes trace log files whose job id is no longer retained in the `commands` table.
+pub fn prune_traces(live_ids: &HashSet<String>) {
+    let dir = traces_dir();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(stem) = name.strip_suffix(".log") else {
+            continue;
+        };
+        if !marker_name(stem) || live_ids.contains(stem) {
+            continue;
+        }
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 
 /// The file `zorad jobs cancel` creates to ask a Unix guard to cancel job `id` (Windows uses a named event).

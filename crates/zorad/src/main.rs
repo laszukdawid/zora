@@ -16,6 +16,7 @@ mod store_thread;
 mod talk;
 #[cfg(unix)]
 mod tools;
+mod trace;
 mod voice;
 
 use std::path::PathBuf;
@@ -38,7 +39,9 @@ const USAGE: &str = "usage: zorad <command> [options]
                             Print the stored transcript (newest N lines with --last).
   commands [--since 4h] [--json]
                             Voice commands and their jobs (never the transcript).
-  jobs [cancel|clear <id>]  List unfinished jobs; cancel a running one; clear one after a manual check.
+  jobs [cancel|clear|trace <id>]
+                            List unfinished jobs; cancel a running or queued one; inspect live or
+                            finished agent traces; clear an ambiguous one after a manual check.
   names [add|remove <name>] List or change the names Zora answers to (applied live, no restart).
   pause [30m|1h|...]        Stop listening: the microphone is released and nothing is transcribed.
                             Without a duration, stays paused (also across restarts) until `resume`.
@@ -85,7 +88,7 @@ fn main() {
         "status" => cmd_status(config_path),
         "transcript" => cmd_transcript(&rest),
         "commands" => cmd_commands(config_path, &rest),
-        "jobs" => cmd_jobs(&rest),
+        "jobs" => cmd_jobs(config_path, &rest),
         "names" => cmd_names(config_path, &rest),
         "pause" => cmd_pause(&rest),
         "resume" => cmd_resume(),
@@ -789,7 +792,10 @@ fn parse_duration(s: &str) -> Option<f64> {
     (v.is_finite() && v >= 0.0).then_some(v)
 }
 
-fn cmd_jobs(rest: &[String]) -> i32 {
+fn cmd_jobs(config_path: Option<PathBuf>, rest: &[String]) -> i32 {
+    if rest.first().map(String::as_str) == Some("trace") {
+        return trace::run(config_path, &rest[1..]);
+    }
     let db = service::database_path();
     if rest.first().map(String::as_str) == Some("cancel") {
         let Some(id) = rest.get(1) else {
