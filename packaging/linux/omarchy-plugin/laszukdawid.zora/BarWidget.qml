@@ -277,6 +277,7 @@ BarWidget {
         root.voiceThreshold = parsed.voiceThreshold
         root.voiceBlockWhilePlaying = parsed.voiceBlockWhilePlaying
         root.voicePending = false
+        voicePendingFallbackTimer.stop()
       }
       if (!voiceForgetProc.running) {
         root.voiceEnrolled = parsed.voiceEnrolled
@@ -425,13 +426,18 @@ BarWidget {
   }
 
   function applyVoiceSetting(voicePatch) {
-    if (!root.zoraRunning || root.voicePending || voiceSettingsProc.running) return false
+    if (!root.zoraRunning || voiceSettingsProc.running || voiceForgetProc.running) return false
     var cmd = Model.buildVoiceSettingsCommand(root.zoradBin, root.resolvedZoradConfig, voicePatch)
     if (cmd.length === 0) return false
     root.lastError = ""
     root.voicePending = true
     voicePendingFallbackTimer.restart()
-    return voiceSettingsProc.start(cmd, root.actionTimeoutMs)
+    if (!voiceSettingsProc.start(cmd, root.actionTimeoutMs)) {
+      root.voicePending = false
+      voicePendingFallbackTimer.stop()
+      return false
+    }
+    return true
   }
 
   function toggleOwnerOnly() {
@@ -455,21 +461,37 @@ BarWidget {
     }
     if (!root.zoraRunning) return false
     root.voiceThreshold = v
-    if (root.voicePending || voiceSettingsProc.running) {
+    if (voiceSettingsProc.running || voiceForgetProc.running) {
       // Queue the latest threshold (e.g. rapid mouse-wheel ticks on PanelSlider) so the
-      // displayed value is always persisted once the in-flight save finishes.
+      // displayed value is always persisted once the in-flight voice command finishes.
       root.queuedVoiceThreshold = v
       return true
     }
     root.queuedVoiceThreshold = -1
-    return applyVoiceSetting({ threshold: v })
+    if (!applyVoiceSetting({ threshold: v })) {
+      root.readStatusFile()
+      return false
+    }
+    return true
   }
 
   function flushQueuedVoiceThreshold() {
-    if (root.queuedVoiceThreshold < 0 || !root.zoraRunning || voiceSettingsProc.running) return false
+    if (root.queuedVoiceThreshold < 0) return false
     var next = root.queuedVoiceThreshold
     root.queuedVoiceThreshold = -1
-    return applyVoiceSetting({ threshold: next })
+    if (!root.zoraRunning || voiceSettingsProc.running || voiceForgetProc.running) {
+      root.voicePending = false
+      voicePendingFallbackTimer.stop()
+      if (!root.isPreview) root.readStatusFile()
+      return false
+    }
+    if (!applyVoiceSetting({ threshold: next })) {
+      root.voicePending = false
+      voicePendingFallbackTimer.stop()
+      if (!root.isPreview) root.readStatusFile()
+      return false
+    }
+    return true
   }
 
   function toggleBlockWhilePlaying() {
@@ -484,7 +506,7 @@ BarWidget {
   }
 
   function startCalibration() {
-    if (root.calibrating || enrollProc.running || !root.voiceAvailable) return false
+    if (root.calibrating || enrollProc.running || voiceSettingsProc.running || voiceForgetProc.running || !root.voiceAvailable) return false
     var cmd = Model.buildVoiceEnrollCommand(root.zoradBin, root.resolvedZoradConfig, !root.voiceEnrolled || root.voiceOwnerOnly)
     if (cmd.length === 0) return false
     root.lastError = ""
@@ -541,7 +563,7 @@ BarWidget {
   }
 
   function forgetVoice() {
-    if (!root.voiceEnrolled || root.voicePending || voiceForgetProc.running) return false
+    if (!root.voiceEnrolled || voiceSettingsProc.running || voiceForgetProc.running) return false
     root.confirmForget = false
     confirmForgetTimer.stop()
     if (root.isPreview) {
@@ -558,7 +580,12 @@ BarWidget {
     root.hasCalibrationResult = false
     root.voicePending = true
     voicePendingFallbackTimer.restart()
-    return voiceForgetProc.start(cmd, root.actionTimeoutMs)
+    if (!voiceForgetProc.start(cmd, root.actionTimeoutMs)) {
+      root.voicePending = false
+      voicePendingFallbackTimer.stop()
+      return false
+    }
+    return true
   }
 
   function speakerLabel(speaker) {
@@ -793,14 +820,15 @@ BarWidget {
     onTriggered: if (!root.isPreview) root.readStatusFile()
   }
 
-  // Clear pending state if status.json already matched the saved value and didn't rewrite.
+  // Clear pending state if status.json already matched the saved value or didn't rewrite.
   Timer {
     id: voicePendingFallbackTimer
     interval: 2500
     repeat: false
     onTriggered: {
-      if (!voiceSettingsProc.running && !voiceForgetProc.running && root.queuedVoiceThreshold < 0) {
+      if (root.voicePending && !voiceSettingsProc.running && !voiceForgetProc.running && root.queuedVoiceThreshold < 0) {
         root.voicePending = false
+        if (!root.isPreview) root.readStatusFile()
       }
     }
   }
@@ -981,11 +1009,11 @@ BarWidget {
           return
         }
         if (root.queuedVoiceThreshold >= 0) {
-          root.voicePending = false
-          voicePendingFallbackTimer.stop()
           root.flushQueuedVoiceThreshold()
           return
         }
+        // Re-arm fallback after completion so slow saves (>2.5s) still recover if status.json doesn't rewrite.
+        voicePendingFallbackTimer.restart()
         return
       }
       root.queuedVoiceThreshold = -1
@@ -1015,10 +1043,17 @@ BarWidget {
         root.voiceEnrolled = false
         root.voiceEnrolledSeconds = 0
         root.voiceCommands = "anyone"
+        if (root.queuedVoiceThreshold >= 0) {
+          root.flushQueuedVoiceThreshold()
+          return
+        }
+        voicePendingFallbackTimer.restart()
         return
       }
+      root.queuedVoiceThreshold = -1
       root.voicePending = false
       voicePendingFallbackTimer.stop()
+      if (!root.isPreview) root.readStatusFile()
       if (failureReason === "timeout") {
         root.lastError = strings.t("error.commandTimeout")
       } else if (failureReason === "startFailed") {
