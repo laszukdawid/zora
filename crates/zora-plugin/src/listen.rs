@@ -49,8 +49,9 @@ pub struct VoiceRing {
     start: u64,
 }
 
-/// Retain 60 s of 16 kHz mono audio (~3.8 MB) — well past max utterance length (20–30 s).
-const VOICE_RING_CAPACITY: usize = RATE as usize * 60;
+/// Retain 135 s of 16 kHz mono audio (~8.6 MB, only populated while voice scoring is active) — covers the
+/// maximum supported OpenAI utterance length (120 s) plus endpoint silence (10 s) and slice padding.
+const VOICE_RING_CAPACITY: usize = RATE as usize * 135;
 /// Pad utterance slices slightly so tight recognizer timestamps don't clip leading/trailing phonemes;
 /// voiced-frame gating strips silence anyway.
 const VOICE_SLICE_PAD: u64 = (RATE as u64) / 10; // 100 ms
@@ -73,15 +74,21 @@ impl VoiceRing {
         }
     }
 
-    pub fn slice(&self, from: u64, to: u64) -> Vec<f32> {
+    /// Returns the full utterance audio `[from..to]` (optionally expanded up to `pad` samples on each side
+    /// where available), or `None` if any part of `[from..to]` is missing from the ring. Failing closed
+    /// ensures a truncated tail can never misclassify a multi-speaker utterance as fully owner-spoken.
+    pub fn slice_complete(&self, from: u64, to: u64, pad: u64, fed: u64) -> Option<Vec<f32>> {
         if self.samples.is_empty() || to <= from {
-            return Vec::new();
+            return None;
         }
         let end_avail = self.start + self.samples.len() as u64;
-        let lo = from.max(self.start);
-        let hi = to.min(end_avail);
+        if from < self.start || to > end_avail {
+            return None;
+        }
+        let lo = from.saturating_sub(pad).max(self.start);
+        let hi = to.saturating_add(pad).min(fed).min(end_avail);
         if hi <= lo {
-            return Vec::new();
+            return None;
         }
         let a = (lo - self.start) as usize;
         let b = (hi - self.start) as usize;
@@ -95,7 +102,7 @@ impl VoiceRing {
             out.extend_from_slice(&s1[a..]);
             out.extend_from_slice(&s2[..b - s1.len()]);
         }
-        out
+        Some(out)
     }
 
     pub fn clear(&mut self) {
@@ -437,14 +444,9 @@ impl<R: Recognizer> Engine<R> {
         let voice = if let Some(scorer) = self.voice.as_mut()
             && scorer.active()
         {
-            let lo = u.start.saturating_sub(VOICE_SLICE_PAD);
-            let hi = u.end.saturating_add(VOICE_SLICE_PAD).min(self.fed);
-            let audio = self.ring.slice(lo, hi);
-            if audio.is_empty() {
-                None
-            } else {
-                scorer.score(&audio)
-            }
+            self.ring
+                .slice_complete(u.start, u.end, VOICE_SLICE_PAD, self.fed)
+                .and_then(|audio| scorer.score(&audio))
         } else {
             None
         };
@@ -1176,5 +1178,18 @@ mod tests {
         // 1.0 s utterance + 100 ms pad on each side = ~19200 samples.
         let n = *seen.lock().unwrap();
         assert!((16_000..=20_000).contains(&n), "unexpected slice len {n}");
+    }
+
+    #[test]
+    fn voice_ring_rejects_incomplete_utterance_slices() {
+        let mut ring = VoiceRing::default();
+        ring.push(1000, &[0.5; 2000]); // covers [1000..3000)
+        // Beginning before ring start -> must return None (fail closed).
+        assert!(ring.slice_complete(500, 2500, 100, 3000).is_none());
+        // End past ring end -> must return None.
+        assert!(ring.slice_complete(1500, 3500, 100, 3500).is_none());
+        // Fully contained utterance succeeds and clamps padding to available range.
+        let got = ring.slice_complete(1000, 2000, 500, 3000).unwrap();
+        assert_eq!(got.len(), 1500);
     }
 }

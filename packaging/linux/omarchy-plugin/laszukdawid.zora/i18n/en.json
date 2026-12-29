@@ -55,6 +55,7 @@
   "voiceId.progress": "%1 / %2 s speech · %3 s left",
   "voiceId.finishNow": "Finish Now",
   "voiceId.cancel": "Cancel",
+  "voiceId.cancelling": "Cancelling…",
   "voiceId.doneSummary": "Calibrated! Threshold set to %1 (scores %2–%3).",
   "empty.responses": "No recent executions",
   "empty.transcript": "No recent transcript",

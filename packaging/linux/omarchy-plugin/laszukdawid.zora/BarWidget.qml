@@ -36,6 +36,7 @@ BarWidget {
   property bool voiceEnrolled: false
   property real voiceEnrolledSeconds: 0
   property bool voicePending: false
+  property real queuedVoiceThreshold: -1
   property bool confirmForget: false
   property bool calibrating: false
   property string calibrationPhase: ""
@@ -270,12 +271,17 @@ BarWidget {
     root.speechAvailable = parsed.speechAvailable
     if (parsed.voiceKnown) {
       root.voiceKnown = true
-      root.voiceCommands = parsed.voiceCommands
-      root.voiceThreshold = parsed.voiceThreshold
-      root.voiceBlockWhilePlaying = parsed.voiceBlockWhilePlaying
-      root.voiceEnrolled = parsed.voiceEnrolled
-      root.voiceEnrolledSeconds = parsed.voiceEnrolledSeconds
-      root.voicePending = false
+      var voiceSaveBusy = voiceSettingsProc.running || voiceForgetProc.running || root.queuedVoiceThreshold >= 0
+      if (!voiceSaveBusy) {
+        root.voiceCommands = parsed.voiceCommands
+        root.voiceThreshold = parsed.voiceThreshold
+        root.voiceBlockWhilePlaying = parsed.voiceBlockWhilePlaying
+        root.voicePending = false
+      }
+      if (!voiceForgetProc.running) {
+        root.voiceEnrolled = parsed.voiceEnrolled
+        root.voiceEnrolledSeconds = parsed.voiceEnrolledSeconds
+      }
     } else {
       root.voiceKnown = false
     }
@@ -447,9 +453,23 @@ BarWidget {
       root.voiceThreshold = v
       return true
     }
-    if (!applyVoiceSetting({ threshold: v })) return false
+    if (!root.zoraRunning) return false
     root.voiceThreshold = v
-    return true
+    if (root.voicePending || voiceSettingsProc.running) {
+      // Queue the latest threshold (e.g. rapid mouse-wheel ticks on PanelSlider) so the
+      // displayed value is always persisted once the in-flight save finishes.
+      root.queuedVoiceThreshold = v
+      return true
+    }
+    root.queuedVoiceThreshold = -1
+    return applyVoiceSetting({ threshold: v })
+  }
+
+  function flushQueuedVoiceThreshold() {
+    if (root.queuedVoiceThreshold < 0 || !root.zoraRunning || voiceSettingsProc.running) return false
+    var next = root.queuedVoiceThreshold
+    root.queuedVoiceThreshold = -1
+    return applyVoiceSetting({ threshold: next })
   }
 
   function toggleBlockWhilePlaying() {
@@ -505,6 +525,7 @@ BarWidget {
       root.calibrationPhase = ""
       return true
     }
+    if (root.calibrationCancelling) return true
     root.calibrationCancelling = true
     if (enrollProc.running) {
       enrollProc.write("cancel\n")
@@ -512,6 +533,7 @@ BarWidget {
       enrollKillTimer.restart()
     } else {
       root.calibrating = false
+      root.calibrationCancelling = false
       root.calibrationPhase = ""
       enrollDeadlineTimer.stop()
     }
@@ -532,6 +554,7 @@ BarWidget {
     var cmd = Model.buildVoiceForgetCommand(root.zoradBin, root.resolvedZoradConfig)
     if (cmd.length === 0) return false
     root.lastError = ""
+    root.queuedVoiceThreshold = -1
     root.hasCalibrationResult = false
     root.voicePending = true
     voicePendingFallbackTimer.restart()
@@ -775,7 +798,11 @@ BarWidget {
     id: voicePendingFallbackTimer
     interval: 2500
     repeat: false
-    onTriggered: root.voicePending = false
+    onTriggered: {
+      if (!voiceSettingsProc.running && !voiceForgetProc.running && root.queuedVoiceThreshold < 0) {
+        root.voicePending = false
+      }
+    }
   }
 
   // Auto-disarm the two-step Forget Voiceprint confirmation after 4 s.
@@ -946,13 +973,22 @@ BarWidget {
       if (ok) {
         var problems = Model.parseSettingsProblems(out)
         if (problems.length > 0) {
+          root.queuedVoiceThreshold = -1
           root.voicePending = false
           voicePendingFallbackTimer.stop()
           root.lastError = strings.t("error.notApplied").arg(problems.join("; "))
           if (!root.isPreview) root.readStatusFile()
+          return
+        }
+        if (root.queuedVoiceThreshold >= 0) {
+          root.voicePending = false
+          voicePendingFallbackTimer.stop()
+          root.flushQueuedVoiceThreshold()
+          return
         }
         return
       }
+      root.queuedVoiceThreshold = -1
       root.voicePending = false
       voicePendingFallbackTimer.stop()
       if (!root.isPreview) root.readStatusFile()
@@ -1902,10 +1938,12 @@ BarWidget {
                   }
 
                   Rectangle {
+                    enabled: !root.calibrationCancelling
+                    opacity: enabled ? 1.0 : 0.6
                     width: cancelCalLabel.implicitWidth + Style.space(14)
                     height: Style.space(24)
                     radius: Style.cornerRadius
-                    color: cancelCalMouse.containsMouse
+                    color: cancelCalMouse.containsMouse && enabled
                       ? Qt.rgba(Commons.Color.urgent.r, Commons.Color.urgent.g, Commons.Color.urgent.b, 0.24)
                       : Qt.rgba(Commons.Color.urgent.r, Commons.Color.urgent.g, Commons.Color.urgent.b, 0.12)
                     border.width: 1
@@ -1915,7 +1953,7 @@ BarWidget {
                       id: cancelCalLabel
                       anchors.centerIn: parent
                       textFormat: Text.PlainText
-                      text: strings.t("voiceId.cancel")
+                      text: root.calibrationCancelling ? strings.t("voiceId.cancelling") : strings.t("voiceId.cancel")
                       color: Commons.Color.urgent
                       font.family: Style.font.family
                       font.pixelSize: Style.font.caption
@@ -1926,7 +1964,8 @@ BarWidget {
                       id: cancelCalMouse
                       anchors.fill: parent
                       hoverEnabled: true
-                      cursorShape: Qt.PointingHandCursor
+                      enabled: !root.calibrationCancelling
+                      cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
                       onClicked: root.cancelCalibration()
                     }
                   }

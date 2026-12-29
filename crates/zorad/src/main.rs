@@ -898,6 +898,19 @@ fn cmd_voice(config_path: Option<PathBuf>, rest: &[String]) -> i32 {
         let abs = std::path::absolute(cfg).unwrap_or_else(|_| cfg.clone());
         cmd.env("ZORA_CONFIG", abs);
     }
+    // On Unix, exec into zora-listen directly so signals (e.g. SIGTERM from tray/widget Cancel)
+    // hit the enrollment process itself rather than an intermediate wrapper.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let e = cmd.exec();
+        eprintln!(
+            "zorad voice: cannot run {}: {e} (on macOS use `zora voice` instead)",
+            listen_bin.display()
+        );
+        1
+    }
+    #[cfg(not(unix))]
     match cmd.status() {
         Ok(status) => status.code().unwrap_or(1),
         Err(e) => {

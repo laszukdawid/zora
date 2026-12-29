@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sherpa_onnx::{SpeakerEmbeddingExtractor, SpeakerEmbeddingExtractorConfig};
-use std::io::{BufRead, Read, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -322,7 +322,7 @@ pub fn setup_model(config: &Value, force: bool) -> Result<PathBuf, String> {
     ));
     let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
     eprintln!("zora-listen: downloading {MODEL_FILE} (~25 MB)...");
-    let status = Command::new(curl)
+    let mut child = Command::new(curl)
         .args([
             "--fail",
             "--silent",
@@ -336,11 +336,33 @@ pub fn setup_model(config: &Value, force: bool) -> Result<PathBuf, String> {
         ])
         .arg(&tmp)
         .arg(MODEL_URL)
-        .status()
+        .spawn()
         .map_err(|e| format!("cannot run {curl}: {e}"))?;
+    let status = loop {
+        if CANCELLED.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&tmp);
+            return Err("calibration cancelled".into());
+        }
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("cannot wait for {curl}: {e}"));
+            }
+        }
+    };
     if !status.success() {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("download failed for {MODEL_URL} ({status})"));
+    }
+    if CANCELLED.load(Ordering::SeqCst) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err("calibration cancelled".into());
     }
     let digest = match sha256_file(&tmp) {
         Ok(d) => d,
@@ -627,7 +649,8 @@ impl Embedder {
 pub struct LiveVoiceScorer {
     model_path: PathBuf,
     profile_path: PathBuf,
-    last_stamp: Option<(SystemTime, u64)>,
+    last_profile_stamp: Option<(SystemTime, u64)>,
+    last_model_stamp: Option<(SystemTime, u64)>,
     profile: Option<VoiceProfile>,
     embedder: Option<Embedder>,
     warned_missing_model: bool,
@@ -635,10 +658,15 @@ pub struct LiveVoiceScorer {
 
 impl LiveVoiceScorer {
     pub fn new(config: &Value) -> Self {
+        Self::with_paths(model_path(config), profile_path())
+    }
+
+    fn with_paths(model_path: PathBuf, profile_path: PathBuf) -> Self {
         let mut s = LiveVoiceScorer {
-            model_path: model_path(config),
-            profile_path: profile_path(),
-            last_stamp: None,
+            model_path,
+            profile_path,
+            last_profile_stamp: None,
+            last_model_stamp: None,
             profile: None,
             embedder: None,
             warned_missing_model: false,
@@ -650,13 +678,21 @@ impl LiveVoiceScorer {
 
 impl VoiceScorer for LiveVoiceScorer {
     fn refresh(&mut self) {
-        let stamp = file_stamp(&self.profile_path);
-        // Fast path: nothing changed and we aren't waiting for the model to appear.
-        if stamp == self.last_stamp && (self.profile.is_none() || self.embedder.is_some()) {
+        let profile_stamp = file_stamp(&self.profile_path);
+        let model_stamp = file_stamp(&self.model_path);
+        // Fast path: neither owner.json nor the speaker model file changed on disk.
+        if profile_stamp == self.last_profile_stamp && model_stamp == self.last_model_stamp {
             return;
         }
-        self.last_stamp = stamp;
-        let Some(_) = stamp else {
+        let model_changed = model_stamp != self.last_model_stamp;
+        self.last_profile_stamp = profile_stamp;
+        self.last_model_stamp = model_stamp;
+        if model_changed {
+            // Drop any stale embedder so a newly installed or repaired model is loaded fresh.
+            self.embedder = None;
+            self.warned_missing_model = false;
+        }
+        let Some(_) = profile_stamp else {
             if self.profile.take().is_some() {
                 eprintln!("zora-listen: owner voiceprint removed; voice scoring disabled");
             }
@@ -940,42 +976,8 @@ fn record_mic(
         .play()
         .map_err(|e| format!("cannot start microphone capture: {e}"))?;
 
-    let finish_requested = Arc::new(AtomicBool::new(false));
-    let cancel_requested = Arc::new(AtomicBool::new(false));
-    let read_stdin = json_mode || is_stdin_tty();
-    if read_stdin {
-        let fin = finish_requested.clone();
-        let can = cancel_requested.clone();
-        std::thread::spawn(move || {
-            let stdin = std::io::stdin();
-            let mut line = String::new();
-            loop {
-                line.clear();
-                match stdin.lock().read_line(&mut line) {
-                    Ok(0) => {
-                        // In JSON mode (driven by a parent GUI with piped stdin), EOF means the parent closed us.
-                        if json_mode {
-                            can.store(true, Ordering::SeqCst);
-                        }
-                        break;
-                    }
-                    Ok(_) => {
-                        let cmd = line.trim().to_ascii_lowercase();
-                        if cmd == "cancel" || cmd == "abort" {
-                            can.store(true, Ordering::SeqCst);
-                            break;
-                        }
-                        // Empty line (Enter) or "finish" / "done" stops early once enough speech is captured.
-                        fin.store(true, Ordering::SeqCst);
-                        if !json_mode {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-    }
+    let mut finish_requested = false;
+    let mut stdin_poller = (json_mode || is_stdin_tty()).then(|| StdinPoller::new(json_mode));
 
     let start = Instant::now();
     let frame_len = (RATE as usize) / 10; // 100 ms
@@ -984,7 +986,14 @@ fn record_mic(
 
     let result = loop {
         std::thread::sleep(Duration::from_millis(100));
-        if CANCELLED.load(Ordering::SeqCst) || cancel_requested.load(Ordering::SeqCst) {
+        if let Some(poller) = stdin_poller.as_mut() {
+            match poller.poll() {
+                StdinEvent::None => {}
+                StdinEvent::Finish => finish_requested = true,
+                StdinEvent::Cancel => break Err("calibration cancelled".into()),
+            }
+        }
+        if CANCELLED.load(Ordering::SeqCst) {
             break Err("calibration cancelled".into());
         }
         if let Some(e) = err_msg.lock().ok().and_then(|mut g| g.take()) {
@@ -1039,10 +1048,10 @@ fn record_mic(
             if speech_secs >= target {
                 break Ok(());
             }
-            if finish_requested.load(Ordering::SeqCst) && can_finish {
+            if finish_requested && can_finish {
                 break Ok(());
             }
-        } else if finish_requested.load(Ordering::SeqCst) {
+        } else if finish_requested {
             break Ok(());
         }
 
@@ -1064,15 +1073,144 @@ fn record_mic(
     Ok(out)
 }
 
-fn is_stdin_tty() -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StdinEvent {
+    None,
+    Finish,
+    Cancel,
+}
+
+/// Non-blocking stdin reader used during microphone recording so we never leave a detached thread
+/// blocked on `read_line()` that would steal input from the post-enrollment confirmation prompt.
+struct StdinPoller {
+    json_mode: bool,
+    buf: Vec<u8>,
+}
+
+impl StdinPoller {
+    fn new(json_mode: bool) -> Self {
+        StdinPoller {
+            json_mode,
+            buf: Vec::new(),
+        }
+    }
+
+    fn consume_bytes(&mut self, bytes: &[u8]) -> StdinEvent {
+        let mut ev = StdinEvent::None;
+        for &b in bytes {
+            if b == b'\n' || b == b'\r' {
+                let line = String::from_utf8_lossy(&self.buf)
+                    .trim()
+                    .to_ascii_lowercase();
+                self.buf.clear();
+                if line == "cancel" || line == "abort" {
+                    return StdinEvent::Cancel;
+                }
+                ev = StdinEvent::Finish;
+            } else if self.buf.len() < 256 {
+                self.buf.push(b);
+            }
+        }
+        ev
+    }
+
     #[cfg(unix)]
-    unsafe {
-        libc::isatty(libc::STDIN_FILENO) != 0
+    fn poll(&mut self) -> StdinEvent {
+        let mut pfd = libc::pollfd {
+            fd: libc::STDIN_FILENO,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if ready <= 0 {
+            return StdinEvent::None;
+        }
+        if (pfd.revents & libc::POLLIN) != 0 {
+            let mut tmp = [0u8; 256];
+            let n = unsafe { libc::read(libc::STDIN_FILENO, tmp.as_mut_ptr().cast(), tmp.len()) };
+            if n == 0 {
+                return if self.json_mode {
+                    StdinEvent::Cancel
+                } else {
+                    StdinEvent::None
+                };
+            }
+            if n > 0 {
+                return self.consume_bytes(&tmp[..n as usize]);
+            }
+        } else if (pfd.revents & (libc::POLLHUP | libc::POLLERR)) != 0 && self.json_mode {
+            return StdinEvent::Cancel;
+        }
+        StdinEvent::None
     }
-    #[cfg(not(unix))]
-    {
-        false
+
+    #[cfg(windows)]
+    fn poll(&mut self) -> StdinEvent {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Console::{
+            GetNumberOfConsoleInputEvents, GetStdHandle, INPUT_RECORD, KEY_EVENT,
+            ReadConsoleInputW, STD_INPUT_HANDLE,
+        };
+        use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+        const VK_RETURN: u16 = 0x0D;
+        let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return StdinEvent::None;
+        }
+        if is_stdin_tty() {
+            let mut count = 0u32;
+            if unsafe { GetNumberOfConsoleInputEvents(handle, &mut count) } == 0 || count == 0 {
+                return StdinEvent::None;
+            }
+            let mut recs = [unsafe { std::mem::zeroed::<INPUT_RECORD>() }; 16];
+            let mut read = 0u32;
+            if unsafe { ReadConsoleInputW(handle, recs.as_mut_ptr(), recs.len() as u32, &mut read) }
+                == 0
+            {
+                return StdinEvent::None;
+            }
+            for rec in &recs[..read as usize] {
+                if rec.EventType as u32 == KEY_EVENT {
+                    let key = unsafe { rec.Event.KeyEvent };
+                    if key.bKeyDown != 0 && key.wVirtualKeyCode == VK_RETURN {
+                        return StdinEvent::Finish;
+                    }
+                }
+            }
+            return StdinEvent::None;
+        }
+        let mut avail = 0u32;
+        if unsafe {
+            PeekNamedPipe(
+                handle,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                &mut avail,
+                std::ptr::null_mut(),
+            )
+        } == 0
+        {
+            return if self.json_mode {
+                StdinEvent::Cancel
+            } else {
+                StdinEvent::None
+            };
+        }
+        if avail == 0 {
+            return StdinEvent::None;
+        }
+        let mut tmp = vec![0u8; (avail as usize).min(256)];
+        match std::io::stdin().lock().read(&mut tmp) {
+            Ok(0) if self.json_mode => StdinEvent::Cancel,
+            Ok(n) if n > 0 => self.consume_bytes(&tmp[..n]),
+            _ => StdinEvent::None,
+        }
     }
+}
+
+fn is_stdin_tty() -> bool {
+    std::io::stdin().is_terminal()
 }
 
 fn write_wav_mono16k(audio: &[f32], path: &Path) -> Result<(), String> {
@@ -1208,10 +1346,18 @@ fn cli_enroll(args: &[String]) -> i32 {
         Ok(e) => e,
         Err(e) => return fail(e),
     };
-    let cal = match calibrate_with_embedder(&speech, &mut |slice| embedder.embed(slice)) {
+    let cal = match calibrate_with_embedder(&speech, &mut |slice| {
+        if CANCELLED.load(Ordering::SeqCst) {
+            return Err("calibration cancelled".into());
+        }
+        embedder.embed(slice)
+    }) {
         Ok(c) => c,
         Err(e) => return fail(e),
     };
+    if CANCELLED.load(Ordering::SeqCst) {
+        return fail("calibration cancelled".into());
+    }
 
     let profile = VoiceProfile {
         model: MODEL_NAME.into(),
@@ -1246,12 +1392,18 @@ fn cli_enroll(args: &[String]) -> i32 {
         let _ = std::io::stdout().flush();
         let mut ans = String::new();
         let _ = std::io::stdin().read_line(&mut ans);
+        if CANCELLED.load(Ordering::SeqCst) {
+            return fail("calibration cancelled".into());
+        }
         if !ans.trim().to_ascii_lowercase().starts_with('n') {
             voice_patch.insert("commands".into(), json!("owner"));
             final_commands = "owner".into();
         }
     }
 
+    if CANCELLED.load(Ordering::SeqCst) {
+        return fail("calibration cancelled".into());
+    }
     let patch = json!({ "voice": voice_patch }).to_string();
     if let Err(e) = run_zorad(&["settings", "set", &patch]) {
         return fail(format!(
@@ -1586,5 +1738,44 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_scorer_retries_when_model_file_changes_after_initial_miss() {
+        let dir = std::env::temp_dir().join(format!("zora-live-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let profile_path = dir.join("owner.json");
+        let model_path = dir.join("model.onnx");
+        let p = VoiceProfile {
+            model: MODEL_NAME.into(),
+            embedding: vec![0.6, 0.8],
+            seconds: 20.0,
+            created: utc_now_rfc3339(),
+        };
+        p.save_to(&profile_path).unwrap();
+
+        // Model missing on initial load -> inactive, warned once.
+        let mut scorer = LiveVoiceScorer::with_paths(model_path.clone(), profile_path);
+        assert!(!scorer.active());
+        assert!(scorer.warned_missing_model);
+        let initial_model_stamp = scorer.last_model_stamp;
+        assert!(initial_model_stamp.is_none());
+
+        // Model file later appears -> model_stamp changes and refresh retries loading it.
+        std::fs::write(&model_path, b"not-a-valid-onnx-yet").unwrap();
+        scorer.refresh();
+        assert!(scorer.last_model_stamp.is_some());
+        // Model failed to parse, so warned_missing_model was cleared (not stuck on missing).
+        assert!(!scorer.warned_missing_model);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stdin_poller_parses_finish_and_cancel_lines() {
+        let mut p = StdinPoller::new(true);
+        assert_eq!(p.consume_bytes(b"fin"), StdinEvent::None);
+        assert_eq!(p.consume_bytes(b"ish\n"), StdinEvent::Finish);
+        assert_eq!(p.consume_bytes(b"cancel\n"), StdinEvent::Cancel);
+        assert_eq!(p.consume_bytes(b"\n"), StdinEvent::Finish);
     }
 }

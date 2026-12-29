@@ -2827,6 +2827,7 @@ dependencies = [
  "sha2 0.10.9",
  "sherpa-onnx",
  "ureq",
+ "windows-sys 0.61.2",
  "zora-plugin",
 ]
 
