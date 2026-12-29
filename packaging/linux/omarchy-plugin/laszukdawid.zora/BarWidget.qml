@@ -231,7 +231,7 @@ BarWidget {
       return
     }
     if (statusReadProc.running) {
-      if (keepErr) {
+      if (keepErr || root.statusReadPreserveError) {
         root.statusReadPreserveError = true
         root.statusReadQueuedPreserveError = true
       }
