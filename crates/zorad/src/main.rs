@@ -54,6 +54,9 @@ const USAGE: &str = "usage: zorad <command> [options]
                             default harness). An `expect` object with the values you loaded refuses
                             (exit 3) if they changed.
                             --dry-run lists problems as `run --dry-run` sees them.
+  voice [setup|enroll|status|score|record|forget]
+                            Owner voice verification (me vs them): calibrate your voiceprint,
+                            inspect status, score recordings, or delete the voiceprint.
   simulate <script>         Feed a scripted transcript through the command logic (dry run).
 
   Tools for jobs (where zora-platform has them; each needs its `capabilities` entry enabled in the config):
@@ -93,6 +96,7 @@ fn main() {
         "pause" => cmd_pause(&rest),
         "resume" => cmd_resume(),
         "settings" => cmd_settings(config_path, &rest),
+        "voice" => cmd_voice(config_path, &rest),
         "simulate" => cmd_simulate(config_path, &rest),
         #[cfg(unix)]
         "screenshot" | "record" | "context" => cmd_tool(config_path, &command, &rest),
@@ -569,6 +573,8 @@ fn settings_json(config: &Config, path: &std::path::Path, dry_run: bool) -> serd
         .get(&config.default_harness)
         .map(|h| h.workspace.clone())
         .unwrap_or_default();
+    let voice_profile =
+        zora_core::config::read_voice_profile_summary(&zora_core::config::voice_profile_path());
     serde_json::json!({
         "wakeNames": config.wake_names,
         "phrases": config.phrases,
@@ -589,6 +595,8 @@ fn settings_json(config: &Config, path: &std::path::Path, dry_run: bool) -> serd
         "locale": config.locale,
         "dictationBundleIDs": config.dictation.bundle_ids,
         "voice": config.voice,
+        "voiceEnrolled": voice_profile.is_some(),
+        "voiceEnrolledSeconds": voice_profile.as_ref().map(|p| p.seconds),
         "speakReplies": config.speak_replies,
         "problems": checked.validate(),
     })
@@ -866,6 +874,40 @@ fn cmd_jobs(config_path: Option<PathBuf>, rest: &[String]) -> i32 {
         }
     }
     0
+}
+
+fn cmd_voice(config_path: Option<PathBuf>, rest: &[String]) -> i32 {
+    let zorad_exe = std::env::current_exe().ok();
+    let listen_name = format!("zora-listen{}", std::env::consts::EXE_SUFFIX);
+    let listen_bin = std::env::var_os("ZORA_LISTEN")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            zorad_exe
+                .as_ref()
+                .and_then(|p| p.parent().map(|d| d.join(&listen_name)))
+                .filter(|p| p.is_file())
+        })
+        .unwrap_or_else(|| PathBuf::from(&listen_name));
+    let mut cmd = std::process::Command::new(&listen_bin);
+    cmd.arg("voice").args(rest);
+    if let Some(exe) = &zorad_exe {
+        cmd.env("ZORA_BIN", exe);
+    }
+    if let Some(cfg) = &config_path {
+        let abs = std::path::absolute(cfg).unwrap_or_else(|_| cfg.clone());
+        cmd.env("ZORA_CONFIG", abs);
+    }
+    match cmd.status() {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(e) => {
+            eprintln!(
+                "zorad voice: cannot run {}: {e} (on macOS use `zora voice` instead)",
+                listen_bin.display()
+            );
+            1
+        }
+    }
 }
 
 /// Script lines: `<t> <text>` speech; `dictation <a> <b>`; `gap <t>`; `health ok|unknown`; `# comment`.

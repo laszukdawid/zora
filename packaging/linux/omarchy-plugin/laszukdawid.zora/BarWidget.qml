@@ -28,17 +28,42 @@ BarWidget {
   property bool speechAvailable: true
   property bool speechKnown: false
   property bool speakPending: false
+  property bool voiceKnown: false
+  property string voiceCommands: "anyone"
+  readonly property bool voiceOwnerOnly: voiceCommands === "owner"
+  property real voiceThreshold: 0.5
+  property bool voiceBlockWhilePlaying: true
+  property bool voiceEnrolled: false
+  property real voiceEnrolledSeconds: 0
+  property bool voicePending: false
+  property bool confirmForget: false
+  property bool calibrating: false
+  property string calibrationPhase: ""
+  property real calibrationElapsed: 0
+  property real calibrationMaxSeconds: 45
+  property real calibrationSpeechSeconds: 0
+  property real calibrationTargetSeconds: 25
+  property real calibrationLevel: 0
+  property bool calibrationCanFinish: false
+  property bool calibrationCancelling: false
+  property bool calibrationStarted: false
+  property string calibrationErr: ""
+  property bool hasCalibrationResult: false
+  property real calibrationResultThreshold: 0.5
+  property real calibrationResultMin: 0
+  property real calibrationResultMax: 0
   property string activeStep: ""
   property var recentResponses: []
   property var recentTranscript: []
   property var stoppingJobs: ({})
   property var pendingCancels: []
   property string activeCancelId: ""
-  property bool cancelTimedOut: false
   property bool supportsTrace: false
   property bool supportsQueuedCancel: false
+  property bool supportsVoice: false
   readonly property bool traceAvailable: isPreview || supportsTrace
   readonly property bool queuedCancelAvailable: isPreview || supportsQueuedCancel
+  readonly property bool voiceAvailable: isPreview || supportsVoice || voiceKnown
   property string activeTab: "responses"
   property string lastError: ""
   property bool popupOpen: false
@@ -62,6 +87,15 @@ BarWidget {
   property bool probeRerunNeeded: false
   property int binGeneration: 0
   property int commandsGen: 0
+  property int transcriptGen: 0
+  property bool statusReadQueued: false
+  property bool statusMissingOrFailed: true
+
+  readonly property int statusReadTimeoutMs: 3000
+  readonly property int resolveTimeoutMs: 5000
+  readonly property int probeTimeoutMs: 5000
+  readonly property int historyTimeoutMs: 10000
+  readonly property int actionTimeoutMs: 10000
   readonly property bool hasStoppingJobs: Object.keys(stoppingJobs).length > 0
   readonly property string zoradBin: (resolvedZoradBin !== "" && resolvedForConfig === configuredZoradBin)
     ? resolvedZoradBin
@@ -90,6 +124,17 @@ BarWidget {
   Component.onCompleted: {
     syncExecutionsModel(root.recentResponses)
     resolveZorad()
+    if (!root.isPreview) readStatusFile()
+  }
+  onStatusPathChanged: {
+    if (root.isPreview) return
+    root.statusMissingOrFailed = true
+    if (statusReadProc.running) {
+      root.statusReadQueued = true
+      statusReadProc.abort("cancelled")
+    } else {
+      readStatusFile()
+    }
   }
   onConfiguredZoradBinChanged: {
     root.binGeneration++
@@ -99,12 +144,20 @@ BarWidget {
     root.probeSeq++
     root.supportsTrace = false
     root.supportsQueuedCancel = false
+    root.supportsVoice = false
     resolveZorad()
   }
   onRecentResponsesChanged: syncExecutionsModel(root.recentResponses)
 
   onPopupOpenChanged: {
+    if (!popupOpen) root.confirmForget = false
     if (popupOpen && !isPreview) refreshHistory()
+  }
+
+  Component.onDestruction: {
+    enrollDeadlineTimer.stop()
+    enrollKillTimer.stop()
+    if (enrollProc.running) enrollProc.signal(15)
   }
 
   function resolveZorad() {
@@ -118,7 +171,7 @@ BarWidget {
     root.resolveRerunNeeded = false
     // Preserve symlink traversal: keep absolute paths verbatim (no lexical `..` collapsing
     // across symlinks) and prepend `pwd -P` only for relative paths containing `/`.
-    resolveProc.command = [
+    resolveProc.start([
       "bash", "-c",
       'cwd=$(pwd -P); printf "%s\\n" "$cwd"; ' +
       'if [ -n "$1" ]; then ' +
@@ -136,8 +189,7 @@ BarWidget {
       'done',
       "resolve-zorad",
       root.activeResolveTarget
-    ]
-    resolveProc.running = true
+    ], root.resolveTimeoutMs)
   }
 
   function probeCapabilities() {
@@ -150,8 +202,7 @@ BarWidget {
     root.probeSeq++
     root.activeProbeSeq = root.probeSeq
     root.activeProbeBin = root.zoradBin
-    probeProc.command = [root.activeProbeBin, "--help"]
-    probeProc.running = true
+    probeProc.start([root.activeProbeBin, "--help"], root.probeTimeoutMs)
   }
 
   function formatTime(unixSeconds) {
@@ -165,9 +216,43 @@ BarWidget {
     return Model.buildZoradCommand(root.zoradBin, root.resolvedZoradConfig, args)
   }
 
+  function readStatusFile() {
+    if (root.isPreview) return
+    var cmd = Model.buildStatusReadCommand(root.statusPath)
+    if (cmd.length === 0) {
+      root.handleStatusLoadFailed("")
+      return
+    }
+    if (statusReadProc.running) {
+      root.statusReadQueued = true
+      return
+    }
+    statusReadProc.start(cmd, root.statusReadTimeoutMs)
+  }
+
+  function handleStatusLoadFailed(errorMessage) {
+    root.statusMissingOrFailed = true
+    root.zoraRunning = false
+    root.zoraPaused = false
+    root.zoraState = "stopped"
+    root.pauseEnabled = false
+    root.showPauseHour = false
+    root.speechKnown = false
+    root.voiceKnown = false
+    root.activeStep = ""
+    root.stateLine = ""
+    root.statusTooltip = ""
+    if (errorMessage && errorMessage !== "") {
+      root.lastError = errorMessage
+    }
+    if (!retryTimer.running) retryTimer.start()
+  }
+
   function applyStatus(raw) {
     var parsed = Model.parseStatus(raw)
     if (!parsed.ok) return
+    var recovered = root.statusMissingOrFailed
+    root.statusMissingOrFailed = false
     root.zoraState = parsed.icon
     root.zoraRunning = parsed.running
     root.zoraPaused = parsed.paused
@@ -183,9 +268,25 @@ BarWidget {
       root.speechKnown = false
     }
     root.speechAvailable = parsed.speechAvailable
+    if (parsed.voiceKnown) {
+      root.voiceKnown = true
+      root.voiceCommands = parsed.voiceCommands
+      root.voiceThreshold = parsed.voiceThreshold
+      root.voiceBlockWhilePlaying = parsed.voiceBlockWhilePlaying
+      root.voiceEnrolled = parsed.voiceEnrolled
+      root.voiceEnrolledSeconds = parsed.voiceEnrolledSeconds
+      root.voicePending = false
+    } else {
+      root.voiceKnown = false
+    }
     root.activeStep = parsed.activeStep
     root.lastError = ""
     retryTimer.stop()
+    if (recovered) {
+      // Re-arm watcher if the status directory was created after startup.
+      statusFile.watchChanges = false
+      statusFile.watchChanges = true
+    }
   }
 
   ListModel {
@@ -268,25 +369,22 @@ BarWidget {
   function refreshCommands() {
     if (!commandsProc.running) {
       root.commandsGen = root.binGeneration
-      commandsProc.command = zoradCmd(["commands", "--since", "24h", "--json"])
-      commandsProc.running = true
+      commandsProc.start(zoradCmd(["commands", "--since", "24h", "--json"]), root.historyTimeoutMs)
     }
   }
 
   function refreshHistory() {
     refreshCommands()
     if (root.popupOpen && !transcriptProc.running) {
-      transcriptProc.command = zoradCmd(["transcript", "--since", "1h", "--last", "15", "--json"])
-      transcriptProc.running = true
+      root.transcriptGen = root.binGeneration
+      transcriptProc.start(zoradCmd(["transcript", "--since", "1h", "--last", "15", "--json"]), root.historyTimeoutMs)
     }
   }
 
   function runZorad(args) {
     if (cmdProc.running) return false
     root.lastError = ""
-    cmdProc.command = zoradCmd(args)
-    cmdProc.running = true
-    return true
+    return cmdProc.start(zoradCmd(args), root.actionTimeoutMs)
   }
 
   function pauseListening() {
@@ -314,16 +412,152 @@ BarWidget {
     root.lastError = ""
     root.speakPending = true
     var next = !root.speakReplies
-    speakProc.command = zoradCmd(["settings", "set", JSON.stringify({ speakReplies: next })])
-    speakProc.running = true
+    return speakProc.start(
+      zoradCmd(["settings", "set", JSON.stringify({ speakReplies: next })]),
+      root.actionTimeoutMs
+    )
+  }
+
+  function applyVoiceSetting(voicePatch) {
+    if (!root.zoraRunning || root.voicePending || voiceSettingsProc.running) return false
+    var cmd = Model.buildVoiceSettingsCommand(root.zoradBin, root.resolvedZoradConfig, voicePatch)
+    if (cmd.length === 0) return false
+    root.lastError = ""
+    root.voicePending = true
+    voicePendingFallbackTimer.restart()
+    return voiceSettingsProc.start(cmd, root.actionTimeoutMs)
+  }
+
+  function toggleOwnerOnly() {
+    if (!root.voiceEnrolled && !root.voiceOwnerOnly) return false
+    var next = root.voiceOwnerOnly ? "anyone" : "owner"
+    if (root.isPreview) {
+      root.voiceCommands = next
+      return true
+    }
+    if (!applyVoiceSetting({ commands: next })) return false
+    root.voiceCommands = next
     return true
+  }
+
+  function setVoiceThreshold(value) {
+    var v = Math.round(Math.max(0.10, Math.min(0.80, Number(value))) * 100) / 100
+    if (!isFinite(v)) return false
+    if (root.isPreview) {
+      root.voiceThreshold = v
+      return true
+    }
+    if (!applyVoiceSetting({ threshold: v })) return false
+    root.voiceThreshold = v
+    return true
+  }
+
+  function toggleBlockWhilePlaying() {
+    var next = !root.voiceBlockWhilePlaying
+    if (root.isPreview) {
+      root.voiceBlockWhilePlaying = next
+      return true
+    }
+    if (!applyVoiceSetting({ blockWhilePlaying: next })) return false
+    root.voiceBlockWhilePlaying = next
+    return true
+  }
+
+  function startCalibration() {
+    if (root.calibrating || enrollProc.running || !root.voiceAvailable) return false
+    var cmd = Model.buildVoiceEnrollCommand(root.zoradBin, root.resolvedZoradConfig, !root.voiceEnrolled || root.voiceOwnerOnly)
+    if (cmd.length === 0) return false
+    root.lastError = ""
+    root.confirmForget = false
+    root.hasCalibrationResult = false
+    root.calibrationErr = ""
+    root.calibrationCancelling = false
+    root.calibrationStarted = false
+    root.calibrationPhase = "downloading"
+    root.calibrationElapsed = 0
+    root.calibrationMaxSeconds = 45
+    root.calibrationSpeechSeconds = 0
+    root.calibrationTargetSeconds = 25
+    root.calibrationLevel = 0
+    root.calibrationCanFinish = false
+    root.calibrating = true
+    root.activeTab = "voice"
+    if (root.isPreview) {
+      root.calibrationPhase = "recording"
+      return true
+    }
+    enrollDeadlineTimer.restart()
+    enrollProc.command = cmd
+    enrollProc.running = true
+    return true
+  }
+
+  function finishCalibration() {
+    if (!root.calibrating || !root.calibrationCanFinish || !enrollProc.running) return false
+    enrollProc.write("finish\n")
+    return true
+  }
+
+  function cancelCalibration() {
+    if (!root.calibrating) return false
+    if (root.isPreview) {
+      root.calibrating = false
+      root.calibrationPhase = ""
+      return true
+    }
+    root.calibrationCancelling = true
+    if (enrollProc.running) {
+      enrollProc.write("cancel\n")
+      enrollProc.signal(15)
+      enrollKillTimer.restart()
+    } else {
+      root.calibrating = false
+      root.calibrationPhase = ""
+      enrollDeadlineTimer.stop()
+    }
+    return true
+  }
+
+  function forgetVoice() {
+    if (!root.voiceEnrolled || root.voicePending || voiceForgetProc.running) return false
+    root.confirmForget = false
+    confirmForgetTimer.stop()
+    if (root.isPreview) {
+      root.voiceEnrolled = false
+      root.voiceEnrolledSeconds = 0
+      root.voiceCommands = "anyone"
+      root.hasCalibrationResult = false
+      return true
+    }
+    var cmd = Model.buildVoiceForgetCommand(root.zoradBin, root.resolvedZoradConfig)
+    if (cmd.length === 0) return false
+    root.lastError = ""
+    root.hasCalibrationResult = false
+    root.voicePending = true
+    voicePendingFallbackTimer.restart()
+    return voiceForgetProc.start(cmd, root.actionTimeoutMs)
+  }
+
+  function speakerLabel(speaker) {
+    if (speaker === "me") return strings.t("speaker.me")
+    if (speaker === "them") return strings.t("speaker.them")
+    if (speaker === "mixed") return strings.t("speaker.mixed")
+    return ""
+  }
+
+  function speakerColor(speaker) {
+    if (speaker === "me") return "#38d9a9"
+    if (speaker === "them") return "#e5c07b"
+    return Commons.Color.muted
   }
 
   function restartService() {
     if (restartProc.running) return false
     root.lastError = ""
-    restartProc.running = true
-    return true
+    return restartProc.start(
+      ["systemctl", "--user", "--no-block", "restart", "zora.service"],
+      root.actionTimeoutMs
+    )
   }
 
   function setJobStopping(jobId, stopping) {
@@ -368,12 +602,7 @@ BarWidget {
       return
     }
     root.activeCancelId = nextId
-    root.cancelTimedOut = false
-    cancelProc.errText = ""
-    cancelProc.command = cmd
-    cancelProc.running = true
-    cancelKillTimer.stop()
-    cancelTimeoutTimer.restart()
+    cancelProc.start(cmd, root.actionTimeoutMs)
   }
 
   function enqueueCancel(id) {
@@ -465,6 +694,15 @@ BarWidget {
     function togglePause(): string { return root.togglePause() ? "ok" : "unavailable" }
     function pauseHour(): string { return root.pauseOneHour() ? "ok" : "unavailable" }
     function toggleSpeak(): string { return root.toggleSpeak() ? "ok" : "unavailable" }
+    function toggleOwnerOnly(): string { return root.toggleOwnerOnly() ? "ok" : "unavailable" }
+    function setVoiceThreshold(threshold: real): string { return root.setVoiceThreshold(threshold) ? "ok" : "invalid" }
+    function calibrateVoice(): string {
+      root.activeTab = "voice"
+      root.open()
+      return root.startCalibration() ? "ok" : "unavailable"
+    }
+    function cancelCalibration(): string { return root.cancelCalibration() ? "ok" : "idle" }
+    function forgetVoice(): string { return root.forgetVoice() ? "ok" : "unavailable" }
     function restart(): string { return root.restartService() ? "ok" : "unavailable" }
     function cancel(jobId: string): string { return root.cancelJobById(jobId) }
     function trace(jobId: string): string { return root.openTraceById(jobId) }
@@ -475,6 +713,11 @@ BarWidget {
         paused: root.isPaused,
         speakReplies: root.speakReplies,
         speechAvailable: root.speechAvailable,
+        voiceEnrolled: root.voiceEnrolled,
+        voiceOwnerOnly: root.voiceOwnerOnly,
+        voiceThreshold: root.voiceThreshold,
+        voiceBlockWhilePlaying: root.voiceBlockWhilePlaying,
+        calibrating: root.calibrating,
         activeStep: root.activeStep,
         stateLine: root.stateLine
       })
@@ -511,42 +754,12 @@ BarWidget {
     onTriggered: root.expireUnconfirmedStops()
   }
 
-  // Bound a hung `zorad jobs cancel` subprocess (explicitly restarted per subprocess) so
-  // consecutive cancels each get a full budget and hung wrappers escalate to SIGKILL.
+  // Coalesce bursty file notifications before reading status.json.
   Timer {
-    id: cancelTimeoutTimer
-    interval: 10000
+    id: statusDebounce
+    interval: 50
     repeat: false
-    running: false
-    onTriggered: {
-      var timedOutId = root.activeCancelId
-      root.activeCancelId = ""
-      root.cancelTimedOut = true
-      cancelProc.errText = ""
-      if (timedOutId !== "") root.setJobStopping(timedOutId, false)
-      root.lastError = strings.t("error.cancelTimeout")
-      if (cancelProc.running) {
-        cancelProc.signal(15)
-        cancelKillTimer.restart()
-      } else {
-        root.cancelTimedOut = false
-        root.pumpCancelQueue()
-      }
-    }
-  }
-
-  // Force-kill a cancel subprocess that ignored SIGTERM so the cancel queue never stalls.
-  Timer {
-    id: cancelKillTimer
-    interval: 2000
-    repeat: false
-    running: false
-    onTriggered: {
-      if (cancelProc.running) {
-        cancelProc.signal(9)
-        cancelProc.running = false
-      }
-    }
+    onTriggered: root.readStatusFile()
   }
 
   // Bounded retry if the status file or its parent directory didn't exist at startup.
@@ -554,36 +767,91 @@ BarWidget {
     id: retryTimer
     interval: 10000
     repeat: true
-    onTriggered: statusFile.reload()
+    onTriggered: if (!root.isPreview) root.readStatusFile()
   }
 
+  // Clear pending state if status.json already matched the saved value and didn't rewrite.
+  Timer {
+    id: voicePendingFallbackTimer
+    interval: 2500
+    repeat: false
+    onTriggered: root.voicePending = false
+  }
+
+  // Auto-disarm the two-step Forget Voiceprint confirmation after 4 s.
+  Timer {
+    id: confirmForgetTimer
+    interval: 4000
+    repeat: false
+    onTriggered: root.confirmForget = false
+  }
+
+  // Generous wall-clock cap for model download + calibration recording.
+  Timer {
+    id: enrollDeadlineTimer
+    interval: 240000
+    repeat: false
+    onTriggered: {
+      if (root.calibrating) {
+        root.lastError = strings.t("error.voiceCalibrationTimeout")
+        root.cancelCalibration()
+      }
+    }
+  }
+
+  // SIGKILL escalation if SIGTERM cancel didn't finish within 3 s.
+  Timer {
+    id: enrollKillTimer
+    interval: 3000
+    repeat: false
+    onTriggered: {
+      if (enrollProc.running) enrollProc.signal(9)
+    }
+  }
+
+  // Watch status.json for change notifications without preloading or buffering the full file.
   FileView {
     id: statusFile
     path: root.statusPath
     watchChanges: true
-    onLoaded: root.applyStatus(text())
-    onFileChanged: reload()
-    onLoadFailed: {
-      root.zoraRunning = false
-      root.zoraPaused = false
-      root.zoraState = "stopped"
-      root.pauseEnabled = false
-      root.showPauseHour = false
-      root.speechKnown = false
-      root.activeStep = ""
-      root.stateLine = ""
-      root.statusTooltip = ""
-      if (!retryTimer.running) retryTimer.start()
+    preload: false
+    printErrors: false
+    onFileChanged: if (!root.isPreview) statusDebounce.restart()
+  }
+
+  BoundedProcess {
+    id: statusReadProc
+    maxStdoutChars: Model.MAX_STATUS_BYTES
+    maxStderrChars: Model.MAX_STDERR_CHARS
+    timeoutMs: root.statusReadTimeoutMs
+    onCompleted: function(ok, exitCode, out, err, failureReason) {
+      var queued = root.statusReadQueued
+      root.statusReadQueued = false
+      if (ok) {
+        root.applyStatus(out)
+      } else if (failureReason === "tooLarge") {
+        root.handleStatusLoadFailed(strings.t("error.statusTooLarge"))
+      } else if (failureReason === "timeout") {
+        root.handleStatusLoadFailed(strings.t("error.statusTimeout"))
+      } else if (failureReason === "startFailed") {
+        root.handleStatusLoadFailed(strings.t("error.statusReadFailed"))
+      } else if (failureReason === "") {
+        root.handleStatusLoadFailed("")
+      }
+      if (queued && (ok || failureReason === "cancelled")) {
+        root.readStatusFile()
+      }
     }
   }
 
-  Process {
+  BoundedProcess {
     id: resolveProc
-    running: false
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        var lines = String(text || "").trim().split("\n")
+    maxStdoutChars: Model.MAX_RESOLVE_BYTES
+    maxStderrChars: Model.MAX_STDERR_CHARS
+    timeoutMs: root.resolveTimeoutMs
+    onCompleted: function(ok, exitCode, out, err, failureReason) {
+      if (ok) {
+        var lines = String(out || "").trim().split("\n")
         if (lines.length > 0 && lines[0].trim().length > 0) {
           root.shellCwd = lines[0].trim()
         }
@@ -596,146 +864,290 @@ BarWidget {
         }
         if (!stale) root.probeCapabilities()
       }
-    }
-    onRunningChanged: {
-      if (!running && (root.resolveRerunNeeded || root.activeResolveTarget !== root.configuredZoradBin)) {
+      if (root.resolveRerunNeeded || root.activeResolveTarget !== root.configuredZoradBin) {
         root.resolveZorad()
       }
     }
   }
 
-  Process {
+  BoundedProcess {
     id: probeProc
-    running: false
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        if (root.activeProbeSeq !== root.probeSeq || root.activeProbeBin !== root.zoradBin) return
-        var caps = Model.parseZoradHelpCapabilities(text)
+    maxStdoutChars: Model.MAX_HELP_BYTES
+    maxStderrChars: Model.MAX_STDERR_CHARS
+    timeoutMs: root.probeTimeoutMs
+    onCompleted: function(ok, exitCode, out, err, failureReason) {
+      if (failureReason === "" && out !== "" &&
+          root.activeProbeSeq === root.probeSeq && root.activeProbeBin === root.zoradBin) {
+        var caps = Model.parseZoradHelpCapabilities(out)
         if (caps.known) {
           root.supportsTrace = caps.trace
           root.supportsQueuedCancel = caps.queuedCancel
+          root.supportsVoice = caps.voice
         }
       }
-    }
-    onRunningChanged: {
-      if (!running && !root.isPreview && root.zoradBin !== "" &&
+      if (!root.isPreview && root.zoradBin !== "" &&
           (root.probeRerunNeeded || root.activeProbeSeq !== root.probeSeq || root.activeProbeBin !== root.zoradBin)) {
         root.probeCapabilities()
       }
     }
   }
 
-  Process {
+  BoundedProcess {
     id: cmdProc
-    running: false
-    onExited: function(code) {
-      if (code !== 0) root.lastError = strings.t("error.command").arg(code)
+    maxStdoutChars: 1024
+    maxStderrChars: Model.MAX_STDERR_CHARS
+    abortOnStdoutOverflow: false
+    timeoutMs: root.actionTimeoutMs
+    onCompleted: function(ok, exitCode, out, err, failureReason) {
+      if (ok) return
+      if (failureReason === "timeout") {
+        root.lastError = strings.t("error.commandTimeout")
+      } else if (failureReason === "startFailed") {
+        root.lastError = strings.t("error.commandStart")
+      } else {
+        root.lastError = strings.t("error.command").arg(exitCode)
+      }
     }
   }
 
-  Process {
+  BoundedProcess {
     id: speakProc
-    running: false
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        var problems = Model.parseSettingsProblems(text)
+    maxStdoutChars: Model.MAX_SETTINGS_BYTES
+    maxStderrChars: Model.MAX_STDERR_CHARS
+    timeoutMs: root.actionTimeoutMs
+    onCompleted: function(ok, exitCode, out, err, failureReason) {
+      if (ok) {
+        var problems = Model.parseSettingsProblems(out)
         if (problems.length > 0) {
           root.speakPending = false
           root.lastError = strings.t("error.notApplied").arg(problems.join("; "))
         }
+        return
+      }
+      root.speakPending = false
+      if (failureReason === "timeout") {
+        root.lastError = strings.t("error.commandTimeout")
+      } else if (failureReason === "tooLarge") {
+        root.lastError = strings.t("error.commandTooLarge")
+      } else if (failureReason === "startFailed") {
+        root.lastError = strings.t("error.commandStart")
+      } else {
+        root.lastError = strings.t("error.command").arg(exitCode)
       }
     }
-    onExited: function(code) {
-      if (code !== 0) {
-        root.speakPending = false
-        root.lastError = strings.t("error.command").arg(code)
+  }
+
+  BoundedProcess {
+    id: voiceSettingsProc
+    maxStdoutChars: Model.MAX_SETTINGS_BYTES
+    maxStderrChars: Model.MAX_STDERR_CHARS
+    timeoutMs: root.actionTimeoutMs
+    onCompleted: function(ok, exitCode, out, err, failureReason) {
+      if (ok) {
+        var problems = Model.parseSettingsProblems(out)
+        if (problems.length > 0) {
+          root.voicePending = false
+          voicePendingFallbackTimer.stop()
+          root.lastError = strings.t("error.notApplied").arg(problems.join("; "))
+          if (!root.isPreview) root.readStatusFile()
+        }
+        return
+      }
+      root.voicePending = false
+      voicePendingFallbackTimer.stop()
+      if (!root.isPreview) root.readStatusFile()
+      if (failureReason === "timeout") {
+        root.lastError = strings.t("error.commandTimeout")
+      } else if (failureReason === "tooLarge") {
+        root.lastError = strings.t("error.commandTooLarge")
+      } else if (failureReason === "startFailed") {
+        root.lastError = strings.t("error.commandStart")
+      } else {
+        root.lastError = strings.t("error.command").arg(exitCode)
+      }
+    }
+  }
+
+  BoundedProcess {
+    id: voiceForgetProc
+    maxStdoutChars: 2048
+    maxStderrChars: Model.MAX_STDERR_CHARS
+    abortOnStdoutOverflow: false
+    timeoutMs: root.actionTimeoutMs
+    onCompleted: function(ok, exitCode, out, err, failureReason) {
+      if (ok) {
+        root.voiceEnrolled = false
+        root.voiceEnrolledSeconds = 0
+        root.voiceCommands = "anyone"
+        return
+      }
+      root.voicePending = false
+      voicePendingFallbackTimer.stop()
+      if (failureReason === "timeout") {
+        root.lastError = strings.t("error.commandTimeout")
+      } else if (failureReason === "startFailed") {
+        root.lastError = strings.t("error.commandStart")
+      } else {
+        var msg = String(err || "").trim()
+        root.lastError = msg !== ""
+          ? Model.clampString(msg, 160)
+          : strings.t("error.command").arg(exitCode)
       }
     }
   }
 
   Process {
+    id: enrollProc
+    running: false
+    stdinEnabled: true
+    onStarted: root.calibrationStarted = true
+    onRunningChanged: {
+      if (!running && !root.calibrationStarted && root.calibrating) {
+        root.calibrating = false
+        root.calibrationPhase = ""
+        enrollDeadlineTimer.stop()
+        enrollKillTimer.stop()
+        root.lastError = strings.t("error.voiceCalibrationStart")
+      }
+    }
+    stdout: SplitParser {
+      splitMarker: "\n"
+      onRead: function(line) {
+        var ev = Model.parseVoiceProgress(line)
+        if (!ev.ok) return
+        root.calibrationPhase = ev.phase
+        if (ev.phase === "recording") {
+          root.calibrationElapsed = ev.elapsed
+          root.calibrationMaxSeconds = ev.maxSeconds
+          root.calibrationSpeechSeconds = ev.speechSeconds
+          root.calibrationTargetSeconds = ev.targetSpeechSeconds
+          root.calibrationLevel = ev.level
+          root.calibrationCanFinish = ev.canFinish
+        } else if (ev.phase === "calibrating") {
+          root.calibrationSpeechSeconds = ev.speechSeconds
+          root.calibrationLevel = 0
+        } else if (ev.phase === "done") {
+          root.voiceEnrolled = true
+          root.voiceEnrolledSeconds = ev.seconds
+          root.voiceThreshold = ev.threshold
+          root.voiceCommands = ev.commands
+          root.calibrationResultThreshold = ev.threshold
+          root.calibrationResultMin = ev.scoreMin
+          root.calibrationResultMax = ev.scoreMax
+          root.hasCalibrationResult = true
+        } else if (ev.phase === "error") {
+          root.calibrationErr = ev.error
+        }
+      }
+    }
+    stderr: SplitParser {
+      splitMarker: ""
+      onRead: function(chunk) {
+        root.calibrationErr = Model.appendTruncated(root.calibrationErr, chunk, Model.MAX_STDERR_CHARS)
+      }
+    }
+    onExited: function(exitCode, exitStatus) {
+      var cancelled = root.calibrationCancelling
+      var errText = root.calibrationErr.trim()
+      root.calibrating = false
+      root.calibrationCancelling = false
+      root.calibrationPhase = ""
+      root.calibrationLevel = 0
+      root.calibrationErr = ""
+      enrollDeadlineTimer.stop()
+      enrollKillTimer.stop()
+      if (!cancelled && (exitStatus !== 0 || exitCode !== 0)) {
+        root.lastError = errText !== ""
+          ? strings.t("error.voiceCalibration").arg(Model.clampString(errText, 160))
+          : strings.t("error.command").arg(exitCode)
+      } else if (!cancelled && !root.isPreview) {
+        root.readStatusFile()
+      }
+    }
+  }
+
+  BoundedProcess {
     id: restartProc
-    running: false
-    command: ["systemctl", "--user", "--no-block", "restart", "zora.service"]
-    onExited: function(code) {
-      if (code !== 0) root.lastError = strings.t("error.command").arg(code)
+    maxStdoutChars: 1024
+    maxStderrChars: Model.MAX_STDERR_CHARS
+    abortOnStdoutOverflow: false
+    timeoutMs: root.actionTimeoutMs
+    onCompleted: function(ok, exitCode, out, err, failureReason) {
+      if (ok) return
+      if (failureReason === "timeout") {
+        root.lastError = strings.t("error.commandTimeout")
+      } else if (failureReason === "startFailed") {
+        root.lastError = strings.t("error.commandStart")
+      } else {
+        root.lastError = strings.t("error.command").arg(exitCode)
+      }
     }
   }
 
-  Process {
+  BoundedProcess {
     id: cancelProc
-    running: false
-    property string errText: ""
-    stderr: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: cancelProc.errText = String(text || "").trim()
-    }
-    onExited: function(code) {
-      cancelTimeoutTimer.stop()
-      cancelKillTimer.stop()
-      var wasTimedOut = root.cancelTimedOut
-      root.cancelTimedOut = false
+    maxStdoutChars: 1024
+    maxStderrChars: Model.MAX_STDERR_CHARS
+    abortOnStdoutOverflow: false
+    timeoutMs: root.actionTimeoutMs
+    onCompleted: function(ok, exitCode, out, err, failureReason) {
       var id = root.activeCancelId
       root.activeCancelId = ""
-      var msg = cancelProc.errText
-      cancelProc.errText = ""
-      if (!wasTimedOut) {
-        if (code !== 0) {
-          if (id !== "") root.setJobStopping(id, false)
-          root.lastError = msg !== ""
-            ? strings.t("error.cancel").arg(Model.clampString(msg, 140))
-            : strings.t("error.command").arg(code)
-        } else {
-          // Start the 15s confirmation window from CLI acceptance, not from enqueue time.
-          if (id !== "") root.setJobStopping(id, true)
-          if (!root.isPreview) {
-            root.popupOpen ? root.refreshHistory() : root.refreshCommands()
-            quickRefreshTimer.restart()
-          }
+      if (failureReason === "timeout") {
+        if (id !== "") root.setJobStopping(id, false)
+        root.lastError = strings.t("error.cancelTimeout")
+      } else if (failureReason === "startFailed") {
+        if (id !== "") root.setJobStopping(id, false)
+        root.lastError = strings.t("error.cancelStart")
+      } else if (!ok) {
+        if (id !== "") root.setJobStopping(id, false)
+        var msg = String(err || "").trim()
+        root.lastError = msg !== ""
+          ? strings.t("error.cancel").arg(Model.clampString(msg, 140))
+          : strings.t("error.command").arg(exitCode)
+      } else {
+        // Start the 15s confirmation window from CLI acceptance, not from enqueue time.
+        if (id !== "") root.setJobStopping(id, true)
+        if (!root.isPreview) {
+          root.popupOpen ? root.refreshHistory() : root.refreshCommands()
+          quickRefreshTimer.restart()
         }
       }
       root.pumpCancelQueue()
     }
-    onRunningChanged: {
-      if (!running) {
-        cancelTimeoutTimer.stop()
-        cancelKillTimer.stop()
-        if (root.cancelTimedOut) {
-          root.cancelTimedOut = false
-        } else if (root.activeCancelId !== "") {
-          // If the binary is missing or not executable, Process flips running=false
-          // without emitting exited; clear the stuck stopping state and drain the queue.
-          var failedId = root.activeCancelId
-          root.activeCancelId = ""
-          cancelProc.errText = ""
-          root.setJobStopping(failedId, false)
-          root.lastError = strings.t("error.cancelStart")
-        }
-        root.pumpCancelQueue()
-      }
-    }
   }
 
-  Process {
+  BoundedProcess {
     id: commandsProc
-    running: false
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        if (root.commandsGen !== root.binGeneration) return
-        root.applyCommands(text)
+    maxStdoutChars: Model.MAX_COMMANDS_BYTES
+    maxStderrChars: Model.MAX_STDERR_CHARS
+    timeoutMs: root.historyTimeoutMs
+    onCompleted: function(ok, exitCode, out, err, failureReason) {
+      if (root.commandsGen !== root.binGeneration) return
+      if (ok) {
+        root.applyCommands(out)
+      } else if (failureReason === "timeout") {
+        root.lastError = strings.t("error.historyTimeout")
+      } else if (failureReason === "tooLarge") {
+        root.lastError = strings.t("error.historyTooLarge")
       }
     }
   }
 
-  Process {
+  BoundedProcess {
     id: transcriptProc
-    running: false
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: root.applyTranscript(text)
+    maxStdoutChars: Model.MAX_TRANSCRIPT_BYTES
+    maxStderrChars: Model.MAX_STDERR_CHARS
+    timeoutMs: root.historyTimeoutMs
+    onCompleted: function(ok, exitCode, out, err, failureReason) {
+      if (root.transcriptGen !== root.binGeneration) return
+      if (ok) {
+        root.applyTranscript(out)
+      } else if (failureReason === "timeout") {
+        root.lastError = strings.t("error.historyTimeout")
+      } else if (failureReason === "tooLarge") {
+        root.lastError = strings.t("error.historyTooLarge")
+      }
     }
   }
 
@@ -749,12 +1161,14 @@ BarWidget {
     id: button
     anchors.fill: parent
     bar: root.bar
-    active: root.isUrgent || root.activeState === "listening" || root.activeState === "running"
-    tooltipText: Model.tooltipText(
-      root.isPreview ? "" : root.statusTooltip,
-      strings.t("title"),
-      root.localizedStatus
-    )
+    active: root.isUrgent || root.calibrating || root.activeState === "listening" || root.activeState === "running"
+    tooltipText: root.calibrating
+      ? Model.tooltipText("", strings.t("title"), strings.t("status.calibrating"))
+      : Model.tooltipText(
+          root.isPreview ? "" : root.statusTooltip,
+          strings.t("title"),
+          root.localizedStatus
+        )
 
     iconComponent: Component {
       SonicDawnIcon {
@@ -915,7 +1329,7 @@ BarWidget {
         opacity: 0.6
       }
 
-      // Tab bar: Executions / Transcript
+      // Tab bar: Executions / Transcript / Voice
       Row {
         width: parent.width
         spacing: Style.space(6)
@@ -923,26 +1337,42 @@ BarWidget {
         Repeater {
           model: [
             { id: "responses", label: strings.t("tab.responses") },
-            { id: "transcript", label: strings.t("tab.transcript") }
+            { id: "transcript", label: strings.t("tab.transcript") },
+            { id: "voice", label: strings.t("tab.voice") }
           ]
           delegate: Rectangle {
             required property var modelData
             readonly property bool selected: root.activeTab === modelData.id
-            width: (column.width - Style.space(6)) / 2
+            readonly property bool showDot: modelData.id === "voice" && (root.calibrating || (root.voiceEnrolled && root.voiceOwnerOnly))
+            width: (column.width - Style.space(12)) / 3
             height: Style.space(26)
             radius: Style.cornerRadius
             color: selected ? Style.hoverFill : "transparent"
             border.width: selected ? 1 : 0
             border.color: Commons.Color.popups.border
 
-            Text {
+            Row {
               anchors.centerIn: parent
-              textFormat: Text.PlainText
-              text: modelData.label
-              color: selected ? Commons.Color.popups.text : Commons.Color.muted
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
-              font.bold: selected
+              spacing: Style.space(5)
+
+              Rectangle {
+                visible: showDot
+                width: Style.space(6)
+                height: Style.space(6)
+                radius: width / 2
+                anchors.verticalCenter: parent.verticalCenter
+                color: root.calibrating ? "#e5c07b" : "#38d9a9"
+              }
+
+              Text {
+                anchors.verticalCenter: parent.verticalCenter
+                textFormat: Text.PlainText
+                text: modelData.label
+                color: selected ? Commons.Color.popups.text : Commons.Color.muted
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                font.bold: selected
+              }
             }
 
             MouseArea {
@@ -957,7 +1387,7 @@ BarWidget {
       Flickable {
         id: historyFlick
         width: parent.width
-        height: Math.min(Style.space(260), Math.max(Style.space(36), historyContent.implicitHeight))
+        height: Math.min(Style.space(310), Math.max(Style.space(36), historyContent.implicitHeight))
         contentWidth: width
         contentHeight: historyContent.implicitHeight
         clip: true
@@ -1189,17 +1619,663 @@ BarWidget {
 
           Repeater {
             model: root.activeTab === "transcript" ? root.recentTranscript : []
-            delegate: Text {
+            delegate: Column {
               required property var modelData
+              readonly property string spk: String(modelData.speaker || "unknown")
+              readonly property bool hasSpeaker: spk === "me" || spk === "them" || spk === "mixed"
+              readonly property color spkColor: root.speakerColor(spk)
               width: historyContent.width
-              textFormat: Text.PlainText
-              text: (modelData.time !== "" ? modelData.time + "  " : "") + modelData.text
-              color: Commons.Color.popups.text
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
-              wrapMode: Text.WordWrap
-              maximumLineCount: 3
-              elide: Text.ElideRight
+              spacing: Style.space(2)
+
+              Row {
+                visible: modelData.time !== "" || hasSpeaker
+                spacing: Style.space(6)
+
+                Text {
+                  visible: modelData.time !== ""
+                  anchors.verticalCenter: parent.verticalCenter
+                  textFormat: Text.PlainText
+                  text: modelData.time
+                  color: Commons.Color.muted
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                }
+
+                Rectangle {
+                  visible: hasSpeaker
+                  anchors.verticalCenter: parent.verticalCenter
+                  width: spkLabel.implicitWidth + Style.space(8)
+                  height: Style.space(16)
+                  radius: height / 2
+                  color: Qt.rgba(spkColor.r, spkColor.g, spkColor.b, 0.16)
+                  border.width: 1
+                  border.color: Qt.rgba(spkColor.r, spkColor.g, spkColor.b, 0.65)
+
+                  Text {
+                    id: spkLabel
+                    anchors.centerIn: parent
+                    textFormat: Text.PlainText
+                    text: root.speakerLabel(spk)
+                    color: spkColor
+                    font.family: Style.font.family
+                    font.pixelSize: Math.max(9, Style.font.caption - 1)
+                    font.bold: true
+                  }
+                }
+              }
+
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: modelData.text
+                color: Commons.Color.popups.text
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                wrapMode: Text.WordWrap
+                maximumLineCount: 3
+                elide: Text.ElideRight
+              }
+            }
+          }
+
+          // Voice calibration & Me-vs-Them settings view
+          Column {
+            visible: root.activeTab === "voice"
+            width: historyContent.width
+            spacing: Style.space(8)
+
+            // Live calibration card while calibrating
+            Rectangle {
+              visible: root.calibrating
+              width: parent.width
+              height: calCol.implicitHeight + Style.space(16)
+              radius: Style.cornerRadius
+              color: Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.08)
+              border.width: 1
+              border.color: Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.45)
+
+              Column {
+                id: calCol
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.margins: Style.space(8)
+                spacing: Style.space(8)
+
+                Row {
+                  width: parent.width
+                  spacing: Style.space(6)
+
+                  Rectangle {
+                    width: Style.space(8)
+                    height: Style.space(8)
+                    radius: width / 2
+                    anchors.verticalCenter: parent.verticalCenter
+                    color: root.calibrationCanFinish ? "#38d9a9" : Commons.Color.accent
+                  }
+
+                  Text {
+                    width: parent.width - Style.space(14)
+                    textFormat: Text.PlainText
+                    text: root.calibrationPhase === "downloading"
+                      ? strings.t("voiceId.downloading")
+                      : (root.calibrationPhase === "calibrating"
+                        ? strings.t("voiceId.computing")
+                        : strings.t("voiceId.recording"))
+                    color: Commons.Color.popups.text
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                    wrapMode: Text.WordWrap
+                  }
+                }
+
+                Rectangle {
+                  visible: root.calibrationPhase === "recording"
+                  width: parent.width
+                  height: promptCol.implicitHeight + Style.space(12)
+                  radius: Style.cornerRadius
+                  color: Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.05)
+
+                  Column {
+                    id: promptCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: Style.space(6)
+                    spacing: Style.space(4)
+
+                    Text {
+                      width: parent.width
+                      textFormat: Text.PlainText
+                      text: strings.t("voiceId.promptHeader")
+                      color: Commons.Color.muted
+                      font.family: Style.font.family
+                      font.pixelSize: Style.font.caption
+                      wrapMode: Text.WordWrap
+                    }
+
+                    Text {
+                      width: parent.width
+                      textFormat: Text.PlainText
+                      text: strings.t("voiceId.promptLine1")
+                      color: Commons.Color.popups.text
+                      font.family: Style.font.family
+                      font.pixelSize: Style.font.caption
+                      wrapMode: Text.WordWrap
+                    }
+
+                    Text {
+                      width: parent.width
+                      textFormat: Text.PlainText
+                      text: strings.t("voiceId.promptLine2")
+                      color: Commons.Color.popups.text
+                      font.family: Style.font.family
+                      font.pixelSize: Style.font.caption
+                      wrapMode: Text.WordWrap
+                    }
+
+                    Text {
+                      width: parent.width
+                      textFormat: Text.PlainText
+                      text: strings.t("voiceId.promptLine3")
+                      color: Commons.Color.muted
+                      font.family: Style.font.family
+                      font.pixelSize: Style.font.caption
+                      wrapMode: Text.WordWrap
+                    }
+                  }
+                }
+
+                // Live microphone level meter
+                Row {
+                  visible: root.calibrationPhase === "recording"
+                  width: parent.width
+                  spacing: Style.space(8)
+
+                  Text {
+                    id: micMeterLabel
+                    anchors.verticalCenter: parent.verticalCenter
+                    textFormat: Text.PlainText
+                    text: strings.t("voiceId.micLabel")
+                    color: Commons.Color.muted
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.caption
+                  }
+
+                  Rectangle {
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: parent.width - micMeterLabel.implicitWidth - Style.space(8)
+                    height: Style.space(6)
+                    radius: height / 2
+                    color: Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.12)
+
+                    Rectangle {
+                      anchors.left: parent.left
+                      anchors.top: parent.top
+                      anchors.bottom: parent.bottom
+                      radius: parent.radius
+                      width: parent.width * Math.max(0, Math.min(1, root.calibrationLevel))
+                      color: Commons.Color.accent
+
+                      Behavior on width {
+                        NumberAnimation { duration: Style.duration(90); easing.type: Easing.OutCubic }
+                      }
+                    }
+                  }
+                }
+
+                // Speech seconds progress bar
+                Column {
+                  visible: root.calibrationPhase === "recording"
+                  width: parent.width
+                  spacing: Style.space(3)
+
+                  Rectangle {
+                    width: parent.width
+                    height: Style.space(7)
+                    radius: height / 2
+                    color: Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.12)
+
+                    Rectangle {
+                      anchors.left: parent.left
+                      anchors.top: parent.top
+                      anchors.bottom: parent.bottom
+                      radius: parent.radius
+                      width: parent.width * Math.max(0, Math.min(1, root.calibrationSpeechSeconds / Math.max(1, root.calibrationTargetSeconds)))
+                      color: root.calibrationCanFinish ? "#38d9a9" : Commons.Color.accent
+
+                      Behavior on width {
+                        NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic }
+                      }
+                    }
+                  }
+
+                  Text {
+                    width: parent.width
+                    textFormat: Text.PlainText
+                    text: strings.t("voiceId.progress")
+                      .arg(Commons.I18n.formatNumber(root.calibrationSpeechSeconds, 1))
+                      .arg(Commons.I18n.formatNumber(root.calibrationTargetSeconds, 0))
+                      .arg(Commons.I18n.formatNumber(Math.max(0, Math.ceil(root.calibrationMaxSeconds - root.calibrationElapsed)), 0))
+                    color: Commons.Color.muted
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.caption
+                  }
+                }
+
+                Row {
+                  spacing: Style.space(6)
+
+                  Rectangle {
+                    visible: root.calibrationPhase === "recording"
+                    enabled: root.calibrationCanFinish
+                    opacity: enabled ? 1.0 : 0.45
+                    width: finishLabel.implicitWidth + Style.space(14)
+                    height: Style.space(24)
+                    radius: Style.cornerRadius
+                    color: finishMouse.containsMouse && enabled
+                      ? Qt.rgba(0.22, 0.85, 0.66, 0.30)
+                      : Qt.rgba(0.22, 0.85, 0.66, 0.16)
+                    border.width: 1
+                    border.color: "#38d9a9"
+
+                    Text {
+                      id: finishLabel
+                      anchors.centerIn: parent
+                      textFormat: Text.PlainText
+                      text: strings.t("voiceId.finishNow")
+                      color: "#38d9a9"
+                      font.family: Style.font.family
+                      font.pixelSize: Style.font.caption
+                      font.bold: true
+                    }
+
+                    MouseArea {
+                      id: finishMouse
+                      anchors.fill: parent
+                      hoverEnabled: true
+                      enabled: root.calibrationCanFinish
+                      cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                      onClicked: root.finishCalibration()
+                    }
+                  }
+
+                  Rectangle {
+                    width: cancelCalLabel.implicitWidth + Style.space(14)
+                    height: Style.space(24)
+                    radius: Style.cornerRadius
+                    color: cancelCalMouse.containsMouse
+                      ? Qt.rgba(Commons.Color.urgent.r, Commons.Color.urgent.g, Commons.Color.urgent.b, 0.24)
+                      : Qt.rgba(Commons.Color.urgent.r, Commons.Color.urgent.g, Commons.Color.urgent.b, 0.12)
+                    border.width: 1
+                    border.color: Commons.Color.urgent
+
+                    Text {
+                      id: cancelCalLabel
+                      anchors.centerIn: parent
+                      textFormat: Text.PlainText
+                      text: strings.t("voiceId.cancel")
+                      color: Commons.Color.urgent
+                      font.family: Style.font.family
+                      font.pixelSize: Style.font.caption
+                      font.bold: true
+                    }
+
+                    MouseArea {
+                      id: cancelCalMouse
+                      anchors.fill: parent
+                      hoverEnabled: true
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: root.cancelCalibration()
+                    }
+                  }
+                }
+              }
+            }
+
+            // Profile card when not calibrating
+            Rectangle {
+              visible: !root.calibrating
+              width: parent.width
+              height: profileCol.implicitHeight + Style.space(14)
+              radius: Style.cornerRadius
+              color: Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.03)
+              border.width: 1
+              border.color: Qt.rgba(Commons.Color.popups.border.r, Commons.Color.popups.border.g, Commons.Color.popups.border.b, 0.6)
+
+              Column {
+                id: profileCol
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.margins: Style.space(7)
+                spacing: Style.space(6)
+
+                Item {
+                  width: parent.width
+                  height: Math.max(profileTitle.implicitHeight, profileBadge.height)
+
+                  Text {
+                    id: profileTitle
+                    anchors.left: parent.left
+                    anchors.verticalCenter: parent.verticalCenter
+                    textFormat: Text.PlainText
+                    text: strings.t("voiceId.title")
+                    color: Commons.Color.popups.text
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                  }
+
+                  Rectangle {
+                    id: profileBadge
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    readonly property color badgeColor: root.voiceEnrolled ? "#38d9a9" : Commons.Color.muted
+                    width: profileBadgeText.implicitWidth + Style.space(10)
+                    height: Style.space(18)
+                    radius: height / 2
+                    color: Qt.rgba(badgeColor.r, badgeColor.g, badgeColor.b, 0.16)
+                    border.width: 1
+                    border.color: Qt.rgba(badgeColor.r, badgeColor.g, badgeColor.b, 0.7)
+
+                    Text {
+                      id: profileBadgeText
+                      anchors.centerIn: parent
+                      textFormat: Text.PlainText
+                      text: root.voiceEnrolled
+                        ? strings.t("voiceId.calibratedBadge")
+                        : strings.t("voiceId.uncalibratedBadge")
+                      color: profileBadge.badgeColor
+                      font.family: Style.font.family
+                      font.pixelSize: Math.max(9, Style.font.caption - 1)
+                      font.bold: true
+                    }
+                  }
+                }
+
+                Text {
+                  width: parent.width
+                  textFormat: Text.PlainText
+                  text: !root.voiceAvailable
+                    ? strings.t("voiceId.unsupported")
+                    : (root.voiceEnrolled
+                      ? strings.t("voiceId.calibratedDesc").arg(Commons.I18n.formatNumber(Math.round(root.voiceEnrolledSeconds), 0))
+                      : strings.t("voiceId.uncalibratedDesc"))
+                  color: Commons.Color.muted
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  wrapMode: Text.WordWrap
+                }
+
+                Text {
+                  visible: root.hasCalibrationResult
+                  width: parent.width
+                  textFormat: Text.PlainText
+                  text: strings.t("voiceId.doneSummary")
+                    .arg(Commons.I18n.formatNumber(root.calibrationResultThreshold, 2))
+                    .arg(Commons.I18n.formatNumber(root.calibrationResultMin, 2))
+                    .arg(Commons.I18n.formatNumber(root.calibrationResultMax, 2))
+                  color: "#38d9a9"
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  wrapMode: Text.WordWrap
+                }
+
+                Row {
+                  spacing: Style.space(6)
+
+                  Rectangle {
+                    enabled: root.voiceAvailable && !root.voicePending
+                    opacity: enabled ? 1.0 : 0.45
+                    width: calBtnText.implicitWidth + Style.space(14)
+                    height: Style.space(24)
+                    radius: Style.cornerRadius
+                    color: calBtnMouse.containsMouse && enabled
+                      ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.28)
+                      : Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.16)
+                    border.width: 1
+                    border.color: Commons.Color.accent
+
+                    Text {
+                      id: calBtnText
+                      anchors.centerIn: parent
+                      textFormat: Text.PlainText
+                      text: root.voiceEnrolled ? strings.t("voiceId.recalibrate") : strings.t("voiceId.calibrate")
+                      color: Commons.Color.accent
+                      font.family: Style.font.family
+                      font.pixelSize: Style.font.caption
+                      font.bold: true
+                    }
+
+                    MouseArea {
+                      id: calBtnMouse
+                      anchors.fill: parent
+                      hoverEnabled: true
+                      enabled: root.voiceAvailable && !root.voicePending
+                      cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                      onClicked: root.startCalibration()
+                    }
+                  }
+
+                  Rectangle {
+                    visible: root.voiceEnrolled && root.voiceAvailable
+                    enabled: !root.voicePending
+                    opacity: enabled ? 1.0 : 0.45
+                    width: forgetBtnText.implicitWidth + Style.space(12)
+                    height: Style.space(24)
+                    radius: Style.cornerRadius
+                    color: root.confirmForget
+                      ? Qt.rgba(Commons.Color.urgent.r, Commons.Color.urgent.g, Commons.Color.urgent.b, 0.22)
+                      : (forgetBtnMouse.containsMouse
+                        ? Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.12)
+                        : Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.05))
+                    border.width: 1
+                    border.color: root.confirmForget
+                      ? Commons.Color.urgent
+                      : Qt.rgba(Commons.Color.popups.border.r, Commons.Color.popups.border.g, Commons.Color.popups.border.b, 0.8)
+
+                    Text {
+                      id: forgetBtnText
+                      anchors.centerIn: parent
+                      textFormat: Text.PlainText
+                      text: root.confirmForget ? strings.t("voiceId.confirmForget") : strings.t("voiceId.forget")
+                      color: root.confirmForget ? Commons.Color.urgent : Commons.Color.popups.text
+                      font.family: Style.font.family
+                      font.pixelSize: Style.font.caption
+                      font.bold: root.confirmForget
+                    }
+
+                    MouseArea {
+                      id: forgetBtnMouse
+                      anchors.fill: parent
+                      hoverEnabled: true
+                      enabled: !root.voicePending
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: {
+                        if (root.confirmForget) {
+                          root.forgetVoice()
+                        } else {
+                          root.confirmForget = true
+                          confirmForgetTimer.restart()
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+
+            // Only My Voice toggle
+            Item {
+              visible: !root.calibrating
+              width: parent.width
+              height: Math.max(ownerTextCol.implicitHeight, ownerSwitch.implicitHeight)
+
+              Column {
+                id: ownerTextCol
+                anchors.left: parent.left
+                anchors.right: ownerSwitch.left
+                anchors.rightMargin: Style.space(8)
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Style.space(1)
+
+                Text {
+                  width: parent.width
+                  textFormat: Text.PlainText
+                  text: strings.t("voiceId.ownerOnly")
+                  color: (root.voiceEnrolled || root.voiceOwnerOnly) ? Commons.Color.popups.text : Commons.Color.muted
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                }
+
+                Text {
+                  width: parent.width
+                  textFormat: Text.PlainText
+                  text: !root.voiceEnrolled && !root.voiceOwnerOnly
+                    ? strings.t("voiceId.ownerOnlyNeedProfile")
+                    : (root.voiceOwnerOnly ? strings.t("voiceId.ownerOnlyOn") : strings.t("voiceId.ownerOnlyOff"))
+                  color: Commons.Color.muted
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  wrapMode: Text.WordWrap
+                }
+              }
+
+              ToggleSwitch {
+                id: ownerSwitch
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                trackHeight: Style.space(20)
+                checked: root.voiceOwnerOnly
+                busy: root.voicePending
+                interactive: (root.isPreview || root.zoraRunning) && root.voiceAvailable && (root.voiceEnrolled || root.voiceOwnerOnly)
+                opacity: interactive ? 1.0 : 0.45
+                onToggled: root.toggleOwnerOnly()
+              }
+            }
+
+            // Match threshold slider
+            Column {
+              visible: !root.calibrating && (root.voiceEnrolled || root.voiceOwnerOnly)
+              width: parent.width
+              spacing: Style.space(2)
+
+              Item {
+                width: parent.width
+                height: Math.max(thLabel.implicitHeight, thVal.implicitHeight)
+
+                Text {
+                  id: thLabel
+                  anchors.left: parent.left
+                  anchors.verticalCenter: parent.verticalCenter
+                  textFormat: Text.PlainText
+                  text: strings.t("voiceId.threshold")
+                  color: Commons.Color.popups.text
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                }
+
+                Text {
+                  id: thVal
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  textFormat: Text.PlainText
+                  text: Commons.I18n.formatNumber(thresholdSlider.liveValue, 2)
+                  color: Commons.Color.accent
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                }
+              }
+
+              PanelSlider {
+                id: thresholdSlider
+                width: parent.width
+                bar: root.bar
+                minimum: 0.10
+                maximum: 0.80
+                step: 0.05
+                value: root.voiceThreshold
+                fillColor: Commons.Color.accent
+                knobColor: Commons.Color.popups.text
+                onReleased: function(v) { root.setVoiceThreshold(v) }
+              }
+
+              Item {
+                width: parent.width
+                height: looserHint.implicitHeight
+
+                Text {
+                  id: looserHint
+                  anchors.left: parent.left
+                  textFormat: Text.PlainText
+                  text: strings.t("voiceId.looser")
+                  color: Commons.Color.muted
+                  font.family: Style.font.family
+                  font.pixelSize: Math.max(9, Style.font.caption - 1)
+                }
+
+                Text {
+                  anchors.right: parent.right
+                  textFormat: Text.PlainText
+                  text: strings.t("voiceId.stricter")
+                  color: Commons.Color.muted
+                  font.family: Style.font.family
+                  font.pixelSize: Math.max(9, Style.font.caption - 1)
+                }
+              }
+            }
+
+            // Block while media plays toggle
+            Item {
+              visible: !root.calibrating
+              width: parent.width
+              height: Math.max(mediaTextCol.implicitHeight, mediaSwitch.implicitHeight)
+
+              Column {
+                id: mediaTextCol
+                anchors.left: parent.left
+                anchors.right: mediaSwitch.left
+                anchors.rightMargin: Style.space(8)
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Style.space(1)
+
+                Text {
+                  width: parent.width
+                  textFormat: Text.PlainText
+                  text: strings.t("voiceId.blockMedia")
+                  color: Commons.Color.popups.text
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                }
+
+                Text {
+                  width: parent.width
+                  textFormat: Text.PlainText
+                  text: strings.t("voiceId.blockMediaDesc")
+                  color: Commons.Color.muted
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  wrapMode: Text.WordWrap
+                }
+              }
+
+              ToggleSwitch {
+                id: mediaSwitch
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                trackHeight: Style.space(20)
+                checked: root.voiceBlockWhilePlaying
+                busy: root.voicePending
+                interactive: root.isPreview || root.zoraRunning
+                opacity: interactive ? 1.0 : 0.45
+                onToggled: root.toggleBlockWhilePlaying()
+              }
             }
           }
         }

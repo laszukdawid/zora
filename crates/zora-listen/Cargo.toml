@@ -15,11 +15,14 @@ path = "src/bin/zora-speak.rs"
 
 [dependencies]
 zora-plugin = { path = "../zora-plugin" }
+serde.workspace = true
 serde_json.workspace = true
+hound.workspace = true
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 cpal = { version = "0.18", features = ["pipewire"] }
+libc.workspace = true
 sherpa-onnx = "2.0"
 sha2 = "0.10"
 
@@ -30,5 +33,4 @@ sherpa-onnx = "2.0"
 sha2 = "0.10"
 
 [dev-dependencies]
-hound.workspace = true
 libc.workspace = true

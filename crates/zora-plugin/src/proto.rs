@@ -24,11 +24,16 @@ pub struct Notify {
 }
 
 /// Coalescible daemon state snapshot sent to `status`-capable plugins.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DaemonState {
     pub speak_replies: bool,
     pub speech_available: bool,
     pub active_step: Option<String>,
+    pub voice_commands: Option<String>,
+    pub voice_threshold: Option<f32>,
+    pub voice_block_while_playing: Option<bool>,
+    pub voice_enrolled: Option<bool>,
+    pub voice_enrolled_seconds: Option<f64>,
 }
 
 /// A message from the core. Unknown or malformed ones become `Other` and are ignored, as the protocol asks.
@@ -118,6 +123,11 @@ pub fn parse(line: &str) -> CoreMsg {
             speak_replies: v["speakReplies"].as_bool().unwrap_or(false),
             speech_available: v["speechAvailable"].as_bool().unwrap_or(false),
             active_step: s("activeStep"),
+            voice_commands: s("voiceCommands"),
+            voice_threshold: v["voiceThreshold"].as_f64().map(|x| x as f32),
+            voice_block_while_playing: v["voiceBlockWhilePlaying"].as_bool(),
+            voice_enrolled: v["voiceEnrolled"].as_bool(),
+            voice_enrolled_seconds: v["voiceEnrolledSeconds"].as_f64(),
         }),
         Some("clock") => match v["id"].as_u64() {
             Some(id) => CoreMsg::Clock { id },
@@ -351,6 +361,17 @@ mod tests {
         assert!(!silent.banner);
         assert_eq!(parse(r#"{"t":"clock","id":2}"#), CoreMsg::Clock { id: 2 });
         assert_eq!(parse(r#"{"t":"stop"}"#), CoreMsg::Stop);
+
+        let CoreMsg::State(st) = parse(
+            r#"{"t":"state","speakReplies":true,"speechAvailable":true,"activeStep":"ran tests","voiceCommands":"owner","voiceThreshold":0.38,"voiceBlockWhilePlaying":false,"voiceEnrolled":true,"voiceEnrolledSeconds":24.5}"#,
+        ) else {
+            panic!()
+        };
+        assert_eq!(st.voice_commands.as_deref(), Some("owner"));
+        assert!((st.voice_threshold.unwrap() - 0.38).abs() < 1e-5);
+        assert_eq!(st.voice_block_while_playing, Some(false));
+        assert_eq!(st.voice_enrolled, Some(true));
+        assert_eq!(st.voice_enrolled_seconds, Some(24.5));
     }
 
     #[test]

@@ -173,7 +173,9 @@ These are off by default until you turn them on in your config file (`~/.config/
   Linux).
 - **[Context](docs/development.md#context).** Each task carries what's on screen and what you just said (macOS and
   Linux).
-- **[Owner voice](docs/development.md#owner-voice-experimental)** (experimental, macOS). Zora acts only on your voice.
+- **[Owner voice](docs/development.md#owner-voice-experimental)** (macOS, Linux, and Windows). Zora distinguishes
+  your voice (`me`) from others (`them`), tags transcripts, and can restrict commands to your voice only. Calibrate
+  directly from the Omarchy bar widget's **Voice** tab, the Linux tray **Settings** menu, or `zorad voice enroll`.
 
 ## Status indicator
 

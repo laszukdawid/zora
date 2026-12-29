@@ -1,9 +1,40 @@
 var MAX_STATUS_BYTES = 65536
 var MAX_COMMANDS_BYTES = 524288
 var MAX_TRANSCRIPT_BYTES = 262144
+var MAX_HELP_BYTES = 65536
+var MAX_SETTINGS_BYTES = 65536
+var MAX_RESOLVE_BYTES = 8192
+var MAX_VOICE_LINE_CHARS = 4096
+var MAX_STDERR_CHARS = 1024
 var MAX_COMMANDS = 10
 var MAX_TRANSCRIPT = 15
 var MAX_TEXT_LEN = 240
+
+function appendBounded(current, chunk, maxChars) {
+  var base = String(current || "")
+  var piece = String(chunk || "")
+  var limit = maxChars > 0 ? maxChars : MAX_STATUS_BYTES
+  if (base.length + piece.length > limit) {
+    return { text: "", exceeded: true }
+  }
+  return { text: base + piece, exceeded: false }
+}
+
+function appendTruncated(current, chunk, maxChars) {
+  var base = String(current || "")
+  var limit = maxChars > 0 ? maxChars : MAX_STDERR_CHARS
+  if (base.length >= limit) return base
+  var piece = String(chunk || "")
+  if (piece.length === 0) return base
+  var remaining = limit - base.length
+  return base + (piece.length > remaining ? piece.slice(0, remaining) : piece)
+}
+
+function buildStatusReadCommand(statusPath) {
+  var path = String(statusPath === undefined || statusPath === null ? "" : statusPath).trim()
+  if (path.length === 0) return []
+  return ["head", "-c", String(MAX_STATUS_BYTES + 1), "--", path]
+}
 
 var ALLOWED_STATES = {
   idle: true,
@@ -16,10 +47,46 @@ var ALLOWED_STATES = {
   stopped: true
 }
 
+var ALLOWED_SPEAKERS = {
+  me: true,
+  them: true,
+  mixed: true,
+  unknown: true
+}
+
+var ALLOWED_VOICE_COMMANDS = {
+  anyone: true,
+  owner: true
+}
+
+var ALLOWED_VOICE_PHASES = {
+  downloading: true,
+  recording: true,
+  calibrating: true,
+  done: true,
+  error: true
+}
+
 var ACTIVE_JOB_STATUSES = {
   queued: true,
   starting: true,
   running: true
+}
+
+function hasOwn(obj, key) {
+  return Object.prototype.hasOwnProperty.call(obj, key)
+}
+
+function clampNumber(value, minVal, maxVal, fallback) {
+  var n = Number(value)
+  if (!isFinite(n)) return fallback
+  if (n < minVal) return minVal
+  if (n > maxVal) return maxVal
+  return n
+}
+
+function roundTwo(value) {
+  return Math.round(value * 100) / 100
 }
 
 function validJobId(id) {
@@ -42,7 +109,7 @@ function validateIpcJobId(input) {
 }
 
 function isActiveStatus(status) {
-  return ACTIVE_JOB_STATUSES[String(status || "")] === true
+  return hasOwn(ACTIVE_JOB_STATUSES, String(status || "")) && ACTIVE_JOB_STATUSES[String(status || "")] === true
 }
 
 function isCancelledExecution(item) {
@@ -63,12 +130,13 @@ function canInspectExecution(item, supportsTrace) {
 }
 
 function parseZoradHelpCapabilities(raw) {
-  if (typeof raw !== "string" || raw.length === 0 || raw.length > MAX_STATUS_BYTES) {
-    return { known: false, trace: false, queuedCancel: false }
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > MAX_HELP_BYTES) {
+    return { known: false, trace: false, queuedCancel: false, voice: false }
   }
   var hasTrace = /\bjobs\b[^\n]*\btrace\b/.test(raw)
   var hasQueuedCancel = hasTrace || /cancel a running or queued/i.test(raw)
-  return { known: true, trace: hasTrace, queuedCancel: hasQueuedCancel }
+  var hasVoice = /\bvoice\b[^\n]*\benroll\b/.test(raw)
+  return { known: true, trace: hasTrace, queuedCancel: hasQueuedCancel, voice: hasVoice }
 }
 
 function resolveLocalPath(rawPath, homeDir, baseDir, treatBareAsRelative) {
@@ -119,7 +187,13 @@ function defaultStatus() {
     speakReplies: false,
     speechKnown: false,
     speechAvailable: true,
-    activeStep: ""
+    activeStep: "",
+    voiceKnown: false,
+    voiceCommands: "anyone",
+    voiceThreshold: 0.5,
+    voiceBlockWhilePlaying: true,
+    voiceEnrolled: false,
+    voiceEnrolledSeconds: 0
   }
 }
 
@@ -133,8 +207,15 @@ function parseStatus(raw) {
       return defaultStatus()
     }
     var rawIcon = String(data.icon || "stopped")
-    var icon = ALLOWED_STATES[rawIcon] ? rawIcon : "stopped"
+    var icon = (hasOwn(ALLOWED_STATES, rawIcon) && ALLOWED_STATES[rawIcon] === true) ? rawIcon : "stopped"
     var hasSpeak = typeof data.speakReplies === "boolean"
+    var rawVoiceCmd = typeof data.voiceCommands === "string" ? data.voiceCommands.trim() : ""
+    var hasVoice = hasOwn(ALLOWED_VOICE_COMMANDS, rawVoiceCmd) || typeof data.voiceEnrolled === "boolean"
+    var voiceCommands = hasOwn(ALLOWED_VOICE_COMMANDS, rawVoiceCmd) ? rawVoiceCmd : "anyone"
+    var voiceThreshold = roundTwo(clampNumber(data.voiceThreshold, 0.05, 0.95, 0.5))
+    var voiceBlockWhilePlaying = typeof data.voiceBlockWhilePlaying === "boolean" ? data.voiceBlockWhilePlaying : true
+    var voiceEnrolled = data.voiceEnrolled === true
+    var voiceEnrolledSeconds = voiceEnrolled ? clampNumber(data.voiceEnrolledSeconds, 0, 3600, 0) : 0
     return {
       ok: true,
       icon: icon,
@@ -147,10 +228,50 @@ function parseStatus(raw) {
       speakReplies: hasSpeak ? data.speakReplies : false,
       speechKnown: hasSpeak,
       speechAvailable: data.speechAvailable !== false,
-      activeStep: typeof data.activeStep === "string" ? clampString(data.activeStep, 120) : ""
+      activeStep: typeof data.activeStep === "string" ? clampString(data.activeStep, 120) : "",
+      voiceKnown: hasVoice,
+      voiceCommands: voiceCommands,
+      voiceThreshold: voiceThreshold,
+      voiceBlockWhilePlaying: voiceBlockWhilePlaying,
+      voiceEnrolled: voiceEnrolled,
+      voiceEnrolledSeconds: voiceEnrolledSeconds
     }
   } catch (e) {
     return defaultStatus()
+  }
+}
+
+function parseVoiceProgress(rawLine) {
+  if (typeof rawLine !== "string") return { ok: false }
+  var line = rawLine.trim()
+  if (line.length === 0 || line.length > MAX_VOICE_LINE_CHARS) return { ok: false }
+  try {
+    var data = JSON.parse(line)
+    if (!data || typeof data !== "object" || Array.isArray(data)) return { ok: false }
+    var phase = typeof data.phase === "string" ? data.phase.trim() : ""
+    if (!hasOwn(ALLOWED_VOICE_PHASES, phase)) return { ok: false }
+    var rawCmd = typeof data.commands === "string" ? data.commands.trim() : ""
+    return {
+      ok: true,
+      phase: phase,
+      message: clampString(data.message || "", 160),
+      error: clampString(data.error || "", 200),
+      elapsed: clampNumber(data.elapsed, 0, 600, 0),
+      maxSeconds: clampNumber(data.maxSeconds, 1, 600, 45),
+      speechSeconds: clampNumber(data.speechSeconds, 0, 600, 0),
+      minSpeechSeconds: clampNumber(data.minSpeechSeconds, 1, 600, 15),
+      targetSpeechSeconds: clampNumber(data.targetSpeechSeconds, 1, 600, 25),
+      level: clampNumber(data.level, 0, 1, 0),
+      canFinish: data.canFinish === true,
+      seconds: clampNumber(data.seconds, 0, 3600, 0),
+      threshold: roundTwo(clampNumber(data.threshold, 0.05, 0.95, 0.5)),
+      scoreMin: roundTwo(clampNumber(data.scoreMin, -1, 1, 0)),
+      scoreMedian: roundTwo(clampNumber(data.scoreMedian, -1, 1, 0)),
+      scoreMax: roundTwo(clampNumber(data.scoreMax, -1, 1, 0)),
+      commands: hasOwn(ALLOWED_VOICE_COMMANDS, rawCmd) ? rawCmd : "anyone"
+    }
+  } catch (e) {
+    return { ok: false }
   }
 }
 
@@ -175,7 +296,7 @@ function parseCommands(raw, formatTimeFn) {
           queuedCancel: data.capabilities.queuedCancel === true
         }
       : { known: false, trace: false, queuedCancel: false }
-    var activeIds = {}
+    var activeIds = Object.create(null)
     var activeCount = 0
     for (var j = 0; j < list.length; j++) {
       var row = list[j]
@@ -222,7 +343,7 @@ function reconcileStoppingJobs(stoppingJobs, activeIds, activeCancelId, pendingC
   for (var key in src) {
     if (!src[key]) continue
     var inFlight = key === activeCancelId || pending.indexOf(key) >= 0
-    if (inFlight || active[key] === true) {
+    if (inFlight || (hasOwn(active, key) && active[key] === true)) {
       next[key] = src[key]
     } else {
       changed = true
@@ -245,9 +366,12 @@ function parseTranscript(raw, formatTimeFn) {
       if (!s || typeof s !== "object") continue
       var text = clampString(String(s.text || "").trim(), 200)
       if (text.length === 0) continue
+      var rawSpeaker = typeof s.speaker === "string" ? s.speaker.trim().toLowerCase() : "unknown"
+      var speaker = hasOwn(ALLOWED_SPEAKERS, rawSpeaker) ? rawSpeaker : "unknown"
       out.push({
         time: clampString(fmt(s.start), 16),
-        text: text
+        text: text,
+        speaker: speaker
       })
     }
     return { ok: true, items: out }
@@ -257,7 +381,7 @@ function parseTranscript(raw, formatTimeFn) {
 }
 
 function parseSettingsProblems(raw) {
-  if (typeof raw !== "string" || raw.length === 0 || raw.length > MAX_STATUS_BYTES) {
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > MAX_SETTINGS_BYTES) {
     return []
   }
   try {
@@ -303,6 +427,43 @@ function buildTraceLaunchCommand(zoradBin, zoradConfig, jobId, homeDir, baseDir)
   return ["omarchy-launch-terminal", "--app-id=org.omarchy.zora-trace", "-e"].concat(zorad)
 }
 
+function buildVoiceEnrollCommand(zoradBin, zoradConfig, enableOwnerOnly) {
+  var bin = String(zoradBin || "").trim()
+  if (bin.length === 0) return []
+  var args = ["voice", "enroll", "--json", "--seconds", "45", "--target-speech", "25"]
+  if (enableOwnerOnly) {
+    args.push("--owner-only")
+  } else {
+    args.push("--no-prompt")
+  }
+  return buildZoradCommand(bin, zoradConfig, args)
+}
+
+function buildVoiceForgetCommand(zoradBin, zoradConfig) {
+  var bin = String(zoradBin || "").trim()
+  if (bin.length === 0) return []
+  return buildZoradCommand(bin, zoradConfig, ["voice", "forget", "--reset-mode"])
+}
+
+function buildVoiceSettingsCommand(zoradBin, zoradConfig, voicePatch) {
+  var bin = String(zoradBin || "").trim()
+  if (bin.length === 0 || !voicePatch || typeof voicePatch !== "object") return []
+  var clean = {}
+  if (typeof voicePatch.commands === "string" && hasOwn(ALLOWED_VOICE_COMMANDS, voicePatch.commands)) {
+    clean.commands = voicePatch.commands
+  }
+  if (voicePatch.threshold !== undefined && voicePatch.threshold !== null) {
+    var th = Number(voicePatch.threshold)
+    if (!isFinite(th) || th < 0.05 || th > 0.95) return []
+    clean.threshold = roundTwo(th)
+  }
+  if (typeof voicePatch.blockWhilePlaying === "boolean") {
+    clean.blockWhilePlaying = voicePatch.blockWhilePlaying
+  }
+  if (Object.keys(clean).length === 0) return []
+  return buildZoradCommand(bin, zoradConfig, ["settings", "set", JSON.stringify({ voice: clean })])
+}
+
 function tooltipText(statusTooltip, title, localizedStatus) {
   var dynamicTip = String(statusTooltip || "").trim()
   if (dynamicTip.length > 0) {
@@ -322,7 +483,21 @@ function formatExecutionMeta(item, statusLabel) {
 
 if (typeof module !== "undefined") {
   module.exports = {
+    MAX_STATUS_BYTES: MAX_STATUS_BYTES,
+    MAX_COMMANDS_BYTES: MAX_COMMANDS_BYTES,
+    MAX_TRANSCRIPT_BYTES: MAX_TRANSCRIPT_BYTES,
+    MAX_HELP_BYTES: MAX_HELP_BYTES,
+    MAX_SETTINGS_BYTES: MAX_SETTINGS_BYTES,
+    MAX_RESOLVE_BYTES: MAX_RESOLVE_BYTES,
+    MAX_VOICE_LINE_CHARS: MAX_VOICE_LINE_CHARS,
+    MAX_STDERR_CHARS: MAX_STDERR_CHARS,
+    appendBounded: appendBounded,
+    appendTruncated: appendTruncated,
+    buildStatusReadCommand: buildStatusReadCommand,
     ALLOWED_STATES: ALLOWED_STATES,
+    ALLOWED_SPEAKERS: ALLOWED_SPEAKERS,
+    ALLOWED_VOICE_COMMANDS: ALLOWED_VOICE_COMMANDS,
+    ALLOWED_VOICE_PHASES: ALLOWED_VOICE_PHASES,
     ACTIVE_JOB_STATUSES: ACTIVE_JOB_STATUSES,
     validJobId: validJobId,
     isFullJobId: isFullJobId,
@@ -337,6 +512,7 @@ if (typeof module !== "undefined") {
     plainText: plainText,
     defaultStatus: defaultStatus,
     parseStatus: parseStatus,
+    parseVoiceProgress: parseVoiceProgress,
     parseCommands: parseCommands,
     reconcileStoppingJobs: reconcileStoppingJobs,
     parseTranscript: parseTranscript,
@@ -344,6 +520,9 @@ if (typeof module !== "undefined") {
     buildZoradCommand: buildZoradCommand,
     buildCancelJobCommand: buildCancelJobCommand,
     buildTraceLaunchCommand: buildTraceLaunchCommand,
+    buildVoiceEnrollCommand: buildVoiceEnrollCommand,
+    buildVoiceForgetCommand: buildVoiceForgetCommand,
+    buildVoiceSettingsCommand: buildVoiceSettingsCommand,
     tooltipText: tooltipText,
     formatExecutionMeta: formatExecutionMeta
   }

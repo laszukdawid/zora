@@ -23,6 +23,11 @@ const CUSTOM: &str = "custom";
 pub enum Action {
     Pause(Request),
     ToggleSpeak(bool),
+    ToggleOwnerOnly(bool),
+    ToggleBlockWhilePlaying(bool),
+    VoiceCalibrate,
+    VoiceThreshold,
+    VoiceForget,
     Names,
     Agent,
     Folder,
@@ -122,6 +127,11 @@ impl StatusWriter {
                 "speakReplies": v.speak_replies,
                 "speechAvailable": v.speech_available,
                 "activeStep": v.active_step,
+                "voiceCommands": v.voice_commands,
+                "voiceThreshold": v.voice_threshold.map(|t| ((t as f64) * 100.0).round() / 100.0),
+                "voiceBlockWhilePlaying": v.voice_block_while_playing,
+                "voiceEnrolled": v.voice_enrolled,
+                "voiceEnrolledSeconds": v.voice_enrolled_seconds,
                 "history": v.history,
             }),
             None => json!({
@@ -136,6 +146,11 @@ impl StatusWriter {
                 "speakReplies": null,
                 "speechAvailable": null,
                 "activeStep": null,
+                "voiceCommands": null,
+                "voiceThreshold": null,
+                "voiceBlockWhilePlaying": null,
+                "voiceEnrolled": null,
+                "voiceEnrolledSeconds": null,
                 "history": [],
             }),
         };
@@ -212,6 +227,7 @@ struct ZoraTray {
     model: Arc<Mutex<TrayModel>>,
     tx: UnboundedSender<Action>,
     speak_pending: Arc<std::sync::atomic::AtomicBool>,
+    voice_pending: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn icon_name(icon: Icon) -> &'static str {
@@ -366,6 +382,81 @@ impl ksni::Tray for ZoraTray {
                     StandardItem {
                         label: "Project Folder…".into(),
                         activate: Box::new(|t: &mut Self| Self::send(&t.tx, Action::Folder)),
+                        ..Default::default()
+                    }
+                    .into(),
+                    MenuItem::Separator,
+                    CheckmarkItem {
+                        label: if view.voice_enrolled == Some(false)
+                            && view.voice_commands.as_deref() != Some("owner")
+                        {
+                            "Only My Voice (calibrate first)".into()
+                        } else {
+                            "Only My Voice".into()
+                        },
+                        checked: view.voice_commands.as_deref() == Some("owner"),
+                        enabled: (view.voice_enrolled == Some(true)
+                            || view.voice_commands.as_deref() == Some("owner"))
+                            && !self
+                                .voice_pending
+                                .load(std::sync::atomic::Ordering::Acquire),
+                        activate: Box::new(move |t: &mut Self| {
+                            if t.voice_pending
+                                .swap(true, std::sync::atomic::Ordering::AcqRel)
+                            {
+                                return;
+                            }
+                            let next = view.voice_commands.as_deref() != Some("owner");
+                            Self::send(&t.tx, Action::ToggleOwnerOnly(next));
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                    StandardItem {
+                        label: if view.voice_enrolled == Some(true) {
+                            "Recalibrate My Voice…".into()
+                        } else {
+                            "Calibrate My Voice…".into()
+                        },
+                        activate: Box::new(|t: &mut Self| {
+                            Self::send(&t.tx, Action::VoiceCalibrate)
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                    StandardItem {
+                        label: match view.voice_threshold {
+                            Some(th) => format!("Voice Match Threshold ({th:.2})…"),
+                            None => "Voice Match Threshold…".into(),
+                        },
+                        activate: Box::new(|t: &mut Self| {
+                            Self::send(&t.tx, Action::VoiceThreshold)
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                    CheckmarkItem {
+                        label: "Block While Media Plays".into(),
+                        checked: view.voice_block_while_playing.unwrap_or(true),
+                        enabled: !self
+                            .voice_pending
+                            .load(std::sync::atomic::Ordering::Acquire),
+                        activate: Box::new(move |t: &mut Self| {
+                            if t.voice_pending
+                                .swap(true, std::sync::atomic::Ordering::AcqRel)
+                            {
+                                return;
+                            }
+                            let next = !view.voice_block_while_playing.unwrap_or(true);
+                            Self::send(&t.tx, Action::ToggleBlockWhilePlaying(next));
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                    StandardItem {
+                        label: "Forget Voiceprint…".into(),
+                        visible: view.voice_enrolled == Some(true),
+                        activate: Box::new(|t: &mut Self| Self::send(&t.tx, Action::VoiceForget)),
                         ..Default::default()
                     }
                     .into(),
@@ -763,6 +854,142 @@ fn folder_args(tool: Dialog, current: &str) -> Vec<String> {
     }
 }
 
+fn threshold_args(tool: Dialog, current: f64) -> Vec<String> {
+    let pct = (current.clamp(0.10, 0.80) * 100.0).round() as i32;
+    let prompt = "Voice match threshold (10–80, i.e. 0.10–0.80).\n\
+                  Lower if Zora misses you; raise if it reacts to other people.";
+    match tool {
+        Dialog::Zenity => vec![
+            "--scale".into(),
+            "--title=Zora Settings".into(),
+            format!("--text={prompt}"),
+            "--min-value=10".into(),
+            "--max-value=80".into(),
+            "--step=5".into(),
+            format!("--value={pct}"),
+        ],
+        Dialog::KDialog => vec![
+            "--title".into(),
+            "Zora Settings".into(),
+            "--inputbox".into(),
+            "Voice match threshold (0.10 to 0.80).\nLower if Zora misses you; raise if it reacts to others."
+                .into(),
+            "--".into(),
+            format!("{:.2}", current.clamp(0.10, 0.80)),
+        ],
+    }
+}
+
+/// Parses a threshold entered in either 0.10–0.80 decimal or 10–80 integer scale form.
+pub fn parse_threshold(input: &str) -> Option<f64> {
+    let v: f64 = input.trim().parse().ok()?;
+    if !v.is_finite() {
+        return None;
+    }
+    let scaled = if v > 1.0 { v / 100.0 } else { v };
+    (0.05..=0.95)
+        .contains(&scaled)
+        .then(|| (scaled * 100.0).round() / 100.0)
+}
+
+fn confirm_args(tool: Dialog, text: &str) -> Vec<String> {
+    match tool {
+        Dialog::Zenity => vec![
+            "--question".into(),
+            "--title=Zora Settings".into(),
+            "--no-markup".into(),
+            format!("--text={text}"),
+        ],
+        Dialog::KDialog => vec![
+            "--title".into(),
+            "Zora Settings".into(),
+            "--yesno".into(),
+            text.into(),
+        ],
+    }
+}
+
+fn terminal_command(zorad: &str, config: Option<&str>) -> Option<(String, Vec<String>)> {
+    let mut cmd_args: Vec<String> = vec![zorad.to_string()];
+    if let Some(c) = config {
+        cmd_args.extend(["--config".into(), c.to_string()]);
+    }
+    cmd_args.extend(["voice".into(), "enroll".into()]);
+
+    // Run enroll, then pause before closing so the user can read the calibration summary.
+    let shell_script =
+        " \"$@\"; status=$?; printf '\\nPress Enter to close...'; read -r _; exit \"$status\"";
+    let mut bash_argv: Vec<String> = vec![
+        "bash".into(),
+        "-c".into(),
+        shell_script.into(),
+        "zora-voice-enroll".into(),
+    ];
+    bash_argv.extend(cmd_args);
+
+    if which("omarchy-launch-terminal") {
+        let mut a = vec!["--app-id=org.omarchy.zora-voice".into(), "-e".into()];
+        a.extend(bash_argv);
+        return Some(("omarchy-launch-terminal".into(), a));
+    }
+    if let Ok(term) = std::env::var("TERMINAL")
+        && !term.trim().is_empty()
+        && which(term.trim())
+    {
+        let mut a = vec!["-e".into()];
+        a.extend(bash_argv);
+        return Some((term.trim().to_string(), a));
+    }
+    for (bin, flag) in [
+        ("ghostty", "-e"),
+        ("kitty", "-e"),
+        ("alacritty", "-e"),
+        ("foot", "-e"),
+        ("konsole", "-e"),
+        ("xfce4-terminal", "-x"),
+        ("gnome-terminal", "--"),
+        ("x-terminal-emulator", "-e"),
+        ("xterm", "-e"),
+    ] {
+        if which(bin) {
+            let mut a = vec![flag.into()];
+            a.extend(bash_argv);
+            return Some((bin.into(), a));
+        }
+    }
+    None
+}
+
+async fn launch_voice_calibration(cli: &Cli, notifier: &mut Notifier) {
+    let Some((prog, args)) = terminal_command(&cli.zorad, cli.config.as_deref()) else {
+        let _ = notifier
+            .post(
+                "Zora: voice calibration",
+                "Run `zorad voice enroll` in a terminal to calibrate your voiceprint.",
+                0,
+            )
+            .await;
+        return;
+    };
+    let res = tokio::process::Command::new(&prog)
+        .args(&args)
+        .envs(session_env().await)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    if let Err(e) = res {
+        eprintln!("zora-desktop: cannot launch {prog} for voice calibration: {e}");
+        let _ = notifier
+            .post(
+                "Zora: voice calibration",
+                "Could not open a terminal. Run `zorad voice enroll` in a terminal.",
+                0,
+            )
+            .await;
+    }
+}
+
 /// Comma- or newline-separated names, as `zorad settings set` expects them.
 pub fn parse_names(input: &str) -> Vec<String> {
     input
@@ -777,6 +1004,8 @@ async fn edit_setting(cli: &Cli, action: &Action, notifier: &mut Notifier) {
         let hint = match action {
             Action::Names => "zorad names add <name>",
             Action::Agent => "zorad settings set '{\"harness\": \"codex\"}'",
+            Action::VoiceThreshold => "zorad settings set '{\"voice\": {\"threshold\": 0.4}}'",
+            Action::VoiceForget => "zorad voice forget --reset-mode",
             _ => "zorad settings set '{\"workspace\": \"~/projects/x\"}'",
         };
         let _ = notifier
@@ -864,6 +1093,41 @@ async fn edit_setting(cli: &Cli, action: &Action, notifier: &mut Notifier) {
                 Err(e) => return show_error(tool, notifier, &e).await,
             }
         }
+        Action::VoiceThreshold => {
+            let cur = current["voice"]["threshold"].as_f64().unwrap_or(0.5);
+            match dialog(threshold_args(tool, cur), tool).await {
+                Ok(Some(s)) => match parse_threshold(&s) {
+                    Some(th) => json!({"voice": {"threshold": th}}),
+                    None => {
+                        return show_error(
+                            tool,
+                            notifier,
+                            "Threshold must be a number between 0.10 and 0.80.",
+                        )
+                        .await;
+                    }
+                },
+                Ok(None) => return,
+                Err(e) => return show_error(tool, notifier, &e).await,
+            }
+        }
+        Action::VoiceForget => {
+            let prompt = "Delete your saved voiceprint and allow anyone to run commands?";
+            match dialog(confirm_args(tool, prompt), tool).await {
+                Ok(Some(_)) => {
+                    if let Err(e) = cli
+                        .run(&["voice".into(), "forget".into(), "--reset-mode".into()])
+                        .await
+                    {
+                        show_error(tool, notifier, &format!("Couldn't forget voiceprint:\n{e}"))
+                            .await;
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => show_error(tool, notifier, &e).await,
+            }
+            return;
+        }
         _ => return,
     };
     match cli
@@ -905,6 +1169,7 @@ pub async fn run(config: Value, out: Arc<Out>, mut core_rx: UnboundedReceiver<Co
     });
     let model = Arc::new(Mutex::new(TrayModel::new()));
     let speak_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let voice_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (action_tx, mut action_rx) = tokio::sync::mpsc::unbounded_channel::<Action>();
     let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<Ev>();
     let mut tray: Option<ksni::Handle<ZoraTray>> = None;
@@ -947,6 +1212,7 @@ pub async fn run(config: Value, out: Arc<Out>, mut core_rx: UnboundedReceiver<Co
                 model: model.clone(),
                 tx: action_tx.clone(),
                 speak_pending: speak_pending.clone(),
+                voice_pending: voice_pending.clone(),
             };
             match t.assume_sni_available(true).spawn().await {
                 Ok(h) => tray = Some(h),
@@ -1011,10 +1277,15 @@ pub async fn run(config: Value, out: Arc<Out>, mut core_rx: UnboundedReceiver<Co
             }
             Ev::Core(CoreMsg::State(st)) => {
                 speak_pending.store(false, std::sync::atomic::Ordering::Release);
-                model.lock().unwrap().set_daemon_state(
-                    st.speak_replies,
-                    st.speech_available,
-                    st.active_step,
+                voice_pending.store(false, std::sync::atomic::Ordering::Release);
+                let mut m = model.lock().unwrap();
+                m.set_daemon_state(st.speak_replies, st.speech_available, st.active_step);
+                m.set_voice_state(
+                    st.voice_commands,
+                    st.voice_threshold,
+                    st.voice_block_while_playing,
+                    st.voice_enrolled,
+                    st.voice_enrolled_seconds,
                 );
             }
             Ev::Core(CoreMsg::Clock { id }) => {
@@ -1045,7 +1316,13 @@ pub async fn run(config: Value, out: Arc<Out>, mut core_rx: UnboundedReceiver<Co
                 }
                 model.lock().unwrap().finish(&req, r, Instant::now());
             }
-            Ev::Action(a @ (Action::Names | Action::Agent | Action::Folder)) => {
+            Ev::Action(
+                a @ (Action::Names
+                | Action::Agent
+                | Action::Folder
+                | Action::VoiceThreshold
+                | Action::VoiceForget),
+            ) => {
                 // Dialogs run beside the loop so notifications keep flowing; at most one at a time.
                 let cli = cli.clone();
                 tokio::spawn(async move {
@@ -1063,6 +1340,67 @@ pub async fn run(config: Value, out: Arc<Out>, mut core_rx: UnboundedReceiver<Co
                     };
                     edit_setting(&cli, &a, &mut n).await;
                     *OPEN.lock().unwrap() = false;
+                });
+            }
+            Ev::Action(Action::VoiceCalibrate) => {
+                let cli = cli.clone();
+                tokio::spawn(async move {
+                    let mut n = Notifier {
+                        conn: None,
+                        listening_id: 0,
+                    };
+                    launch_voice_calibration(&cli, &mut n).await;
+                });
+            }
+            Ev::Action(Action::ToggleOwnerOnly(owner_only)) => {
+                let cli = cli.clone();
+                let voice_pending = voice_pending.clone();
+                tokio::spawn(async move {
+                    let mode = if owner_only { "owner" } else { "anyone" };
+                    let payload = json!({"voice": {"commands": mode}}).to_string();
+                    match cli.run(&["settings".into(), "set".into(), payload]).await {
+                        Ok(out) => {
+                            if let Some(warning) = zora_plugin::tray::unapplied(&out) {
+                                eprintln!("zora-desktop: {warning}");
+                                let mut n = Notifier {
+                                    conn: None,
+                                    listening_id: 0,
+                                };
+                                let _ = n.post("Zora", &warning, 0).await;
+                                voice_pending.store(false, std::sync::atomic::Ordering::Release);
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("zora-desktop: failed to set voice.commands={mode}: {e}");
+                            voice_pending.store(false, std::sync::atomic::Ordering::Release);
+                        }
+                    }
+                });
+            }
+            Ev::Action(Action::ToggleBlockWhilePlaying(block)) => {
+                let cli = cli.clone();
+                let voice_pending = voice_pending.clone();
+                tokio::spawn(async move {
+                    let payload = json!({"voice": {"blockWhilePlaying": block}}).to_string();
+                    match cli.run(&["settings".into(), "set".into(), payload]).await {
+                        Ok(out) => {
+                            if let Some(warning) = zora_plugin::tray::unapplied(&out) {
+                                eprintln!("zora-desktop: {warning}");
+                                let mut n = Notifier {
+                                    conn: None,
+                                    listening_id: 0,
+                                };
+                                let _ = n.post("Zora", &warning, 0).await;
+                                voice_pending.store(false, std::sync::atomic::Ordering::Release);
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "zora-desktop: failed to set voice.blockWhilePlaying={block}: {e}"
+                            );
+                            voice_pending.store(false, std::sync::atomic::Ordering::Release);
+                        }
+                    }
                 });
             }
             Ev::Action(Action::ToggleSpeak(next)) => {
@@ -1119,6 +1457,15 @@ mod tests {
     fn names_are_split_and_trimmed() {
         assert_eq!(parse_names(" zora, nova ,,\nkai "), ["zora", "nova", "kai"]);
         assert!(parse_names(" , ").is_empty());
+    }
+
+    #[test]
+    fn threshold_parses_decimal_and_percent_scale() {
+        assert_eq!(parse_threshold("0.42"), Some(0.42));
+        assert_eq!(parse_threshold("45"), Some(0.45));
+        assert_eq!(parse_threshold("0.01"), None);
+        assert_eq!(parse_threshold("99"), None);
+        assert_eq!(parse_threshold("abc"), None);
     }
 
     #[test]
@@ -1223,11 +1570,23 @@ mod tests {
         assert_eq!(mode, 0o600);
 
         model.set_core_listening(true, None, Some(2), None);
+        model.set_voice_state(
+            Some("owner".into()),
+            Some(0.42),
+            Some(true),
+            Some(true),
+            Some(25.0),
+        );
         let paused = matches!(model.toggle_request(), Some(Request::Resume));
         writer.write(Some((&model.view(), paused)));
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(v["paused"], false);
         assert_eq!(v["icon"], "idle");
+        assert_eq!(v["voiceCommands"], "owner");
+        assert!((v["voiceThreshold"].as_f64().unwrap() - 0.42).abs() < 1e-5);
+        assert_eq!(v["voiceBlockWhilePlaying"], true);
+        assert_eq!(v["voiceEnrolled"], true);
+        assert_eq!(v["voiceEnrolledSeconds"], 25.0);
 
         writer.write(None);
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();

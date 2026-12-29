@@ -708,6 +708,68 @@ pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     b.create(dir)
 }
 
+/// Directory storing the enrolled owner voiceprint (`owner.json`).
+/// `ZORA_VOICE_DIR` overrides it (matches macOS `VoiceID.directory`).
+pub fn voice_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("ZORA_VOICE_DIR")
+        && !dir.is_empty()
+    {
+        return PathBuf::from(dir);
+    }
+    #[cfg(windows)]
+    {
+        windows_dir("LOCALAPPDATA", &["AppData", "Local"])
+            .join("Zora")
+            .join("voice")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("Library/Application Support/Zora/voice")
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let base = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| {
+                home_dir()
+                    .unwrap_or_else(|| PathBuf::from("."))
+                    .join(".local/share")
+            });
+        base.join("zora/voice")
+    }
+}
+
+/// Enrolled owner voiceprint file (`owner.json`).
+pub fn voice_profile_path() -> PathBuf {
+    voice_dir().join("owner.json")
+}
+
+/// Lightweight metadata from `owner.json` (used by `zorad` to report enrollment state without linking ONNX).
+#[derive(Debug, Clone, PartialEq)]
+pub struct VoiceProfileSummary {
+    pub model: String,
+    pub seconds: f64,
+}
+
+/// Reads metadata from an enrolled `owner.json` if it exists and holds a valid non-empty embedding vector.
+pub fn read_voice_profile_summary(path: &Path) -> Option<VoiceProfileSummary> {
+    let data = std::fs::read(path).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&data).ok()?;
+    let emb = v.get("embedding")?.as_array()?;
+    if emb.is_empty() || !emb.iter().all(|x| x.as_f64().is_some_and(f64::is_finite)) {
+        return None;
+    }
+    let model = v["model"].as_str().unwrap_or_default().to_string();
+    let seconds = v["seconds"]
+        .as_f64()
+        .filter(|s| s.is_finite() && *s >= 0.0)
+        .unwrap_or(0.0);
+    Some(VoiceProfileSummary { model, seconds })
+}
+
 impl Config {
     /// `~/.config/zora/config.yaml` (on Windows `%APPDATA%\Zora\config.yaml`), or `config.json` beside it when
     /// only that one exists.
