@@ -788,6 +788,78 @@ pub fn cancel_requested(id: &str, marker: &std::path::Path) -> bool {
     unsafe { WaitForSingleObject(event.as_raw_handle(), 0) == WAIT_OBJECT_0 }
 }
 
+const TRACES_OWNER_FILE: &str = ".zora-traces";
+const TRACES_OWNER_CONTENT: &[u8] = b"zora traces v1\n";
+
+fn generated_job_id(name: &str) -> bool {
+    let bare = name
+        .strip_prefix("desk-")
+        .or_else(|| name.strip_prefix("turn-"))
+        .unwrap_or(name);
+    uuid::Uuid::parse_str(bare)
+        .is_ok_and(|u| u.get_version_num() == 4 && u.hyphenated().to_string() == bare)
+}
+
+/// Creates (if absent) and marks `traces/` as owned by Zora without following directory symlinks.
+pub fn ensure_traces_dir(dir: &std::path::Path) -> Result<(), String> {
+    use std::io::Write;
+    if let Some(store) = dir.parent() {
+        zora_core::config::create_private_dir(store)
+            .map_err(|e| format!("cannot create {}: {e}", store.display()))?;
+    }
+    match std::fs::create_dir(dir) {
+        Ok(()) => {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dir.join(TRACES_OWNER_FILE))
+                .map_err(|e| format!("cannot mark {}: {e}", dir.display()))?;
+            f.write_all(TRACES_OWNER_CONTENT)
+                .map_err(|e| format!("cannot mark {}: {e}", dir.display()))?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("cannot create {}: {e}", dir.display())),
+    }
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) if m.file_type().is_dir() => Ok(()),
+        _ => Err(format!("refused: {} is not a real folder", dir.display())),
+    }
+}
+
+/// Removes stale Zora-owned `<job-id>.log` / `<job-id>.err.log` trace files.
+pub fn prune_trace_logs(dir: &std::path::Path, live: &std::collections::HashSet<String>) {
+    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_dir()) {
+        return;
+    }
+    let owner = dir.join(TRACES_OWNER_FILE);
+    if !std::fs::symlink_metadata(&owner).is_ok_and(|m| m.file_type().is_file())
+        || std::fs::read(&owner).ok().as_deref() != Some(TRACES_OWNER_CONTENT)
+    {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(stem) = name
+            .strip_suffix(".err.log")
+            .or_else(|| name.strip_suffix(".log"))
+        else {
+            continue;
+        };
+        if generated_job_id(stem)
+            && !live.contains(stem)
+            && std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file())
+        {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
 /// Removes stale queued-job cancel markers whose jobs are no longer live.
 pub fn prune_cancel_markers(dir: &std::path::Path, live: &std::collections::HashSet<String>) {
     let Ok(entries) = std::fs::read_dir(dir) else {

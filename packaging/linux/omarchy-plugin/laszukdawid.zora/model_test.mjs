@@ -251,7 +251,7 @@ test("execution action helpers validate job ids and build safe argv arrays", () 
   assert.equal(Model.resolveLocalPath("zora.yaml", "/home/u", "/srv/app", true), "/srv/app/zora.yaml");
 });
 
-test("capability gating and unique job id resolution prevent unsupported or ambiguous actions", () => {
+test("capability gating and IPC full-ID validation prevent unsupported or ambiguous actions", () => {
   const legacyCaps = Model.parseZoradHelpCapabilities(
     "jobs [cancel|clear <id>]  List unfinished jobs; cancel a running one; clear one"
   );
@@ -284,40 +284,31 @@ test("capability gating and unique job id resolution prevent unsupported or ambi
   assert.equal(Model.canInspectExecution(runningItem, false), false);
   assert.equal(Model.canInspectExecution(runningItem, true), true);
 
-  const items = [
-    { id: "desk-11111111-2222-4333-8444-555555555555", status: "running" },
-    { id: "desk-11119999-2222-4333-8444-555555555555", status: "queued" },
-    { id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", status: "succeeded" },
-  ];
-  assert.deepEqual(Model.resolveUniqueJobId("desk-", items, true), {
-    ok: false,
-    reason: "ambiguous",
-    id: "",
-  });
-  assert.deepEqual(Model.resolveUniqueJobId("desk-11111111", items, true), {
-    ok: true,
-    reason: "ok",
-    id: "desk-11111111-2222-4333-8444-555555555555",
-  });
+  // IPC requires full canonical IDs so a bounded popup cache never expands an ambiguous prefix.
   assert.deepEqual(
-    Model.resolveUniqueJobId("3a609568-b6b8-4556-87ec-9496a38d78f4", [], true),
+    Model.validateIpcJobId("3a609568-b6b8-4556-87ec-9496a38d78f4"),
     {
       ok: true,
       reason: "ok",
       id: "3a609568-b6b8-4556-87ec-9496a38d78f4",
     }
   );
-  assert.deepEqual(Model.resolveUniqueJobId("desk-", [], true), {
+  assert.deepEqual(
+    Model.validateIpcJobId("desk-11111111-2222-4333-8444-555555555555"),
+    {
+      ok: true,
+      reason: "ok",
+      id: "desk-11111111-2222-4333-8444-555555555555",
+    }
+  );
+  assert.deepEqual(Model.validateIpcJobId("desk-"), {
     ok: false,
     reason: "invalid",
     id: "",
   });
-  assert.deepEqual(
-    Model.resolveUniqueJobId("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", items, true),
-    {
-      ok: false,
-      reason: "not_active",
-      id: "",
-    }
-  );
+  assert.deepEqual(Model.validateIpcJobId("3a609568"), {
+    ok: false,
+    reason: "invalid",
+    id: "",
+  });
 });

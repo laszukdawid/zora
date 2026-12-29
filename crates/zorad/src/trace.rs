@@ -93,10 +93,12 @@ pub fn run(config_path: Option<PathBuf>, rest: &[String]) -> i32 {
     }
 
     let active = is_active(&row.status);
+    let session_idle = session_is_idle(&db, &row);
 
     // Finished Pi / Claude jobs in a real terminal open straight into the interactive agent workflow
-    // whenever their session file actually exists on disk.
-    if !active
+    // only when the entire shared session is idle (no running/queued/ambiguous job on the session)
+    // and the session file actually exists on disk.
+    if session_idle
         && !no_open
         && !follow
         && tty
@@ -160,7 +162,10 @@ pub fn run(config_path: Option<PathBuf>, rest: &[String]) -> i32 {
     );
 
     if wait && tty {
-        if !no_open && let Some(launch) = interactive_session_launch(&current_row, &info, &config) {
+        if !no_open
+            && session_is_idle(&db, &current_row)
+            && let Some(launch) = interactive_session_launch(&current_row, &info, &config)
+        {
             let label = match info.kind.as_str() {
                 "pi" => "Pi",
                 "claude" => "Claude",
@@ -189,6 +194,21 @@ pub fn run(config_path: Option<PathBuf>, rest: &[String]) -> i32 {
 
 fn is_active(status: &str) -> bool {
     matches!(status, "queued" | "starting" | "running")
+}
+
+/// Interactive handoff is safe only when the selected row is terminal (not active or ambiguous)
+/// and no other job sharing its `session_id` is still active or ambiguous. Fails closed on DB errors.
+fn session_is_idle(db: &Path, row: &CommandRow) -> bool {
+    if is_active(&row.status) || row.status == "ambiguous" {
+        return false;
+    }
+    let Some(sid) = row.session_id.as_deref().filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    Store::open(db, true)
+        .and_then(|s| s.session_has_non_final_job(sid))
+        .map(|busy| !busy)
+        .unwrap_or(false)
 }
 
 fn is_interactive_tty() -> bool {
@@ -245,8 +265,9 @@ fn resolve_job_context(row: &CommandRow, config: &Config) -> JobContext {
             _ => "argv".to_string(),
         };
         let ws = row.workspace.clone().filter(|w| !w.trim().is_empty());
-        let pi_session_dir = env_dir_override(None, "PI_CODING_AGENT_SESSION_DIR", ws.as_deref());
         let pi_agent_dir = env_dir_override(None, "PI_CODING_AGENT_DIR", ws.as_deref());
+        let pi_session_dir = env_dir_override(None, "PI_CODING_AGENT_SESSION_DIR", ws.as_deref())
+            .or_else(|| read_pi_settings_session_dir(ws.as_deref(), pi_agent_dir.as_deref()));
         let claude_config_dir = env_dir_override(None, "CLAUDE_CONFIG_DIR", ws.as_deref());
         JobContext {
             kind,
@@ -300,18 +321,48 @@ fn extract_flag_value(args: &[String], flag: &str) -> Option<String> {
     found
 }
 
+fn read_pi_settings_session_dir(
+    workspace: Option<&str>,
+    agent_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(ws) = workspace {
+        candidates.push(Path::new(ws).join(".pi").join("settings.json"));
+    }
+    if let Some(ad) = agent_dir {
+        candidates.push(ad.join("settings.json"));
+    } else if let Some(home) = home_dir() {
+        candidates.push(home.join(".pi").join("agent").join("settings.json"));
+    }
+    for path in candidates {
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        if let Some(dir) = v.get("sessionDir").and_then(|d| d.as_str())
+            && let Some(resolved) = resolve_dir_value(dir, workspace)
+        {
+            return Some(resolved);
+        }
+    }
+    None
+}
+
 fn extract_pi_storage_dirs(
     h: &Harness,
     workspace: Option<&str>,
 ) -> (Option<PathBuf>, Option<PathBuf>) {
-    let session_dir = extract_flag_value(&h.extra_args, "--session-dir")
-        .or_else(|| extract_flag_value(&h.args, "--session-dir"))
-        .and_then(|v| resolve_dir_value(&v, workspace))
-        .or_else(|| env_dir_override(Some(h), "PI_CODING_AGENT_SESSION_DIR", workspace));
     let agent_dir = extract_flag_value(&h.extra_args, "--agent-dir")
         .or_else(|| extract_flag_value(&h.args, "--agent-dir"))
         .and_then(|v| resolve_dir_value(&v, workspace))
         .or_else(|| env_dir_override(Some(h), "PI_CODING_AGENT_DIR", workspace));
+    let session_dir = extract_flag_value(&h.extra_args, "--session-dir")
+        .or_else(|| extract_flag_value(&h.args, "--session-dir"))
+        .and_then(|v| resolve_dir_value(&v, workspace))
+        .or_else(|| env_dir_override(Some(h), "PI_CODING_AGENT_SESSION_DIR", workspace))
+        .or_else(|| read_pi_settings_session_dir(workspace, agent_dir.as_deref()));
     (session_dir, agent_dir)
 }
 
@@ -386,26 +437,57 @@ fn valid_session_id(session: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-/// Claude Code session JSONL path (`<config-dir>/projects/<encoded-workspace>/<session>.jsonl`).
+/// Encodes a workspace path into Claude Code's portable project folder name (`/` / `\` / `:` → `-`,
+/// stripping any Windows `\\?\` verbatim prefix so the folder name never contains `?` or `:`).
+pub fn claude_project_folder(workspace: &str) -> Option<String> {
+    if workspace.trim().is_empty() {
+        return None;
+    }
+    let resolved = std::fs::canonicalize(workspace)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| workspace.to_string());
+    let cleaned = status::strip_verbatim_prefix(&resolved);
+    let encoded: String = cleaned
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' => '-',
+            _ => c,
+        })
+        .collect();
+    (!encoded.is_empty()).then_some(encoded)
+}
+
+/// Claude Code session JSONL path (`<config-dir>/projects/<encoded-workspace>/<session>.jsonl`),
+/// with a bounded fallback scan across `<config-dir>/projects/*/<session>.jsonl` for UUID matches.
 pub fn claude_session_in(
     session: &str,
     workspace: &str,
     config_dir: Option<&Path>,
 ) -> Option<PathBuf> {
-    if !valid_session_id(session) || workspace.trim().is_empty() {
+    if !valid_session_id(session) {
         return None;
     }
-    let canonical = std::fs::canonicalize(workspace).ok()?;
-    let encoded = canonical.to_string_lossy().replace(['/', '\\'], "-");
-    let root = match config_dir {
-        Some(dir) => dir.to_path_buf(),
-        None => home_dir()?.join(".claude"),
+    let projects_root = match config_dir {
+        Some(dir) => dir.join("projects"),
+        None => home_dir()?.join(".claude").join("projects"),
     };
-    let path = root
-        .join("projects")
-        .join(encoded)
-        .join(format!("{session}.jsonl"));
-    path.is_file().then_some(path)
+    let filename = format!("{session}.jsonl");
+    if let Some(encoded) = claude_project_folder(workspace) {
+        let direct = projects_root.join(encoded).join(&filename);
+        if direct.is_file() {
+            return Some(direct);
+        }
+    }
+    // Fallback: match the unique session UUID across project folders (handles platform-specific
+    // encodings of punctuation/spaces without failing on Windows).
+    let entries = std::fs::read_dir(&projects_root).ok()?;
+    for entry in entries.flatten().take(500) {
+        let candidate = entry.path().join(&filename);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 fn exec_interactive(
@@ -632,8 +714,12 @@ struct StreamState {
     log_path: Option<PathBuf>,
     log_offset: u64,
     log_utf8_carry: Vec<u8>,
+    stderr_log_path: Option<PathBuf>,
+    stderr_log_offset: u64,
+    stderr_utf8_carry: Vec<u8>,
     printed_jsonl: bool,
     printed_log: bool,
+    printed_stderr: bool,
     raw_truncated: bool,
     turn_start_ms: Option<i64>,
     turn_end_ms: Option<i64>,
@@ -646,6 +732,7 @@ struct StreamState {
 impl StreamState {
     fn new(row: CommandRow, info: JobContext, color: bool) -> Self {
         let log_path = jobs::trace_file(&row.id);
+        let stderr_log_path = jobs::stderr_trace_file(&row.id);
         let turn_start_ms =
             (row.captured_at > 0.0).then(|| (row.captured_at * 1000.0) as i64 - 1000);
         let turn_end_ms = row
@@ -662,8 +749,12 @@ impl StreamState {
             log_path,
             log_offset: 0,
             log_utf8_carry: Vec::new(),
+            stderr_log_path,
+            stderr_log_offset: 0,
+            stderr_utf8_carry: Vec::new(),
             printed_jsonl: false,
             printed_log: false,
+            printed_stderr: false,
             raw_truncated: false,
             turn_start_ms,
             turn_end_ms,
@@ -683,7 +774,7 @@ impl StreamState {
     }
 
     fn printed_any(&self) -> bool {
-        self.printed_jsonl || self.printed_log
+        self.printed_jsonl || self.printed_log || self.printed_stderr
     }
 
     fn raw_truncated(&self) -> bool {
@@ -716,6 +807,8 @@ impl StreamState {
         self.resolve_jsonl();
         if self.jsonl_path.is_some() {
             self.poll_jsonl();
+            // Keep streaming stderr diagnostics alongside JSONL so warnings/errors are never hidden.
+            self.poll_stderr_log(false);
         } else {
             self.poll_raw_log(false);
         }
@@ -723,6 +816,9 @@ impl StreamState {
 
     fn finish(&mut self) {
         self.poll_once();
+        if self.jsonl_path.is_some() {
+            self.poll_stderr_log(true);
+        }
         if !self.printed_jsonl {
             self.poll_raw_log(true);
         }
@@ -766,6 +862,46 @@ impl StreamState {
         }
     }
 
+    fn process_jsonl_line(&mut self, raw_line: &[u8]) -> bool {
+        let line = String::from_utf8_lossy(raw_line);
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            return false;
+        };
+        if let Some(at) = entry_timestamp_ms(&v) {
+            if self.turn_start_ms.is_some_and(|start| at < start) {
+                if is_displayable_turn_entry(&v) {
+                    self.earlier_skipped += 1;
+                }
+                return false;
+            }
+            if self.turn_end_ms.is_some_and(|end| at > end) {
+                if is_displayable_turn_entry(&v) {
+                    self.later_skipped += 1;
+                }
+                return false;
+            }
+        } else if self.later_skipped > 0 {
+            return false;
+        }
+        let rendered = match self.info.kind.as_str() {
+            "pi" => render_pi_value(&v, self.color),
+            "claude" => render_claude_value(&v, self.color),
+            _ => None,
+        };
+        if let Some(out) = rendered {
+            self.note_earlier_if_needed();
+            println!("{out}");
+            self.printed_jsonl = true;
+            return true;
+        }
+        false
+    }
+
+    /// Streams JSONL in bounded 64 KiB chunks in O(N) time without shifting the buffer per line.
     fn poll_jsonl(&mut self) {
         let Some(path) = self.jsonl_path.clone() else {
             return;
@@ -782,55 +918,75 @@ impl StreamState {
         if f.seek(SeekFrom::Start(self.jsonl_offset)).is_err() {
             return;
         }
-        let mut buf = Vec::new();
-        if f.read_to_end(&mut buf).is_err() || buf.is_empty() {
-            return;
-        }
-        self.jsonl_offset += buf.len() as u64;
-        self.jsonl_partial.extend_from_slice(&buf);
-
         let mut flushed_any = false;
-        while let Some(nl) = self.jsonl_partial.iter().position(|&b| b == b'\n') {
-            let raw_line: Vec<u8> = self.jsonl_partial.drain(..=nl).collect();
-            let line = String::from_utf8_lossy(&raw_line);
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-                continue;
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            let n = match f.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
             };
-            if let Some(at) = entry_timestamp_ms(&v) {
-                if self.turn_start_ms.is_some_and(|start| at < start) {
-                    if is_displayable_turn_entry(&v) {
-                        self.earlier_skipped += 1;
+            self.jsonl_offset += n as u64;
+            let data = &chunk[..n];
+            let mut pos = 0usize;
+            while let Some(rel_nl) = data[pos..].iter().position(|&b| b == b'\n') {
+                let end = pos + rel_nl;
+                if self.jsonl_partial.is_empty() {
+                    if self.process_jsonl_line(&data[pos..end]) {
+                        flushed_any = true;
                     }
-                    continue;
-                }
-                if self.turn_end_ms.is_some_and(|end| at > end) {
-                    if is_displayable_turn_entry(&v) {
-                        self.later_skipped += 1;
+                } else {
+                    self.jsonl_partial.extend_from_slice(&data[pos..end]);
+                    let completed = std::mem::take(&mut self.jsonl_partial);
+                    if self.process_jsonl_line(&completed) {
+                        flushed_any = true;
                     }
-                    continue;
                 }
-            } else if self.later_skipped > 0 {
-                continue;
+                pos = end + 1;
             }
-            let rendered = match self.info.kind.as_str() {
-                "pi" => render_pi_value(&v, self.color),
-                "claude" => render_claude_value(&v, self.color),
-                _ => None,
-            };
-            if let Some(out) = rendered {
-                self.note_earlier_if_needed();
-                println!("{out}");
-                self.printed_jsonl = true;
-                flushed_any = true;
+            if pos < data.len() {
+                self.jsonl_partial.extend_from_slice(&data[pos..]);
             }
         }
         if flushed_any {
             let _ = std::io::stdout().flush();
         }
+    }
+
+    fn poll_stderr_log(&mut self, flush: bool) {
+        let mut chunk = Vec::new();
+        if let Some(path) = self.stderr_log_path.clone()
+            && let Ok(meta) = std::fs::metadata(&path)
+            && meta.is_file()
+            && meta.len() > self.stderr_log_offset
+            && let Ok(mut f) = std::fs::File::open(&path)
+            && f.seek(SeekFrom::Start(self.stderr_log_offset)).is_ok()
+            && f.read_to_end(&mut chunk).is_ok()
+            && !chunk.is_empty()
+        {
+            self.stderr_log_offset += chunk.len() as u64;
+        }
+        if chunk.is_empty() && (!flush || self.stderr_utf8_carry.is_empty()) {
+            return;
+        }
+        let text = decode_utf8_streaming(&mut self.stderr_utf8_carry, &chunk, flush);
+        if text.is_empty() {
+            return;
+        }
+        if text.contains(TRUNCATION_MARKER) {
+            self.raw_truncated = true;
+        }
+        let (dim, reset) = if self.color {
+            ("\x1b[2m", "\x1b[0m")
+        } else {
+            ("", "")
+        };
+        for line in sanitize_terminal_text(&text).lines() {
+            if !line.trim().is_empty() {
+                println!("{dim}[stderr] {line}{reset}");
+                self.printed_stderr = true;
+            }
+        }
+        let _ = std::io::stdout().flush();
     }
 
     fn poll_raw_log(&mut self, flush: bool) {
@@ -1278,11 +1434,11 @@ mod tests {
         let session = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
         assert!(claude_session_in(session, ws.to_str().unwrap(), Some(&cfg_dir)).is_none());
 
-        let canonical = std::fs::canonicalize(&ws).unwrap();
-        let encoded = canonical.to_string_lossy().replace(['/', '\\'], "-");
+        // Fixture uses an independent portable folder name (no `?` or `:` on Windows) to verify
+        // both direct lookup and fallback UUID discovery across platforms.
         let sess_file = cfg_dir
             .join("projects")
-            .join(encoded)
+            .join("project-fixture-dir")
             .join(format!("{session}.jsonl"));
         std::fs::create_dir_all(sess_file.parent().unwrap()).unwrap();
         std::fs::write(&sess_file, "{}\n").unwrap();
@@ -1290,11 +1446,28 @@ mod tests {
             claude_session_in(session, ws.to_str().unwrap(), Some(&cfg_dir)),
             Some(sess_file)
         );
+        assert_eq!(
+            claude_project_folder(r"\\?\C:\work\repo").as_deref(),
+            Some("C--work-repo")
+        );
+        assert_eq!(
+            status::pi_workspace_folder(r"\\?\C:\work\repo").as_deref(),
+            Some("--C--work-repo--")
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
-    fn extracts_custom_pi_session_and_agent_dirs_from_harness() {
+    fn extracts_custom_pi_session_and_agent_dirs_from_harness_and_settings() {
+        let tmp = std::env::temp_dir().join(format!("zora-pi-cfg-{}", uuid::Uuid::new_v4()));
+        let ws = tmp.join("ws");
+        std::fs::create_dir_all(ws.join(".pi")).unwrap();
+        std::fs::write(
+            ws.join(".pi/settings.json"),
+            r#"{"sessionDir": "./from-settings"}"#,
+        )
+        .unwrap();
+
         let mut h = Harness {
             kind: "pi".into(),
             extra_args: vec![
@@ -1304,14 +1477,77 @@ mod tests {
             ],
             ..Harness::default()
         };
-        let (sd, ad) = extract_pi_storage_dirs(&h, Some("/tmp/ws"));
-        assert_eq!(sd, Some(PathBuf::from("/tmp/ws/./custom-sessions")));
+        // Explicit --session-dir flag wins over settings.json.
+        let (sd, ad) = extract_pi_storage_dirs(&h, Some(ws.to_str().unwrap()));
+        assert_eq!(sd, Some(ws.join("./custom-sessions")));
         assert_eq!(ad, Some(PathBuf::from("/tmp/pi-agent")));
 
+        // Env var wins over settings.json.
         h.extra_args.clear();
         h.env
             .insert("PI_CODING_AGENT_SESSION_DIR".into(), "/tmp/env-sess".into());
-        let (sd2, _) = extract_pi_storage_dirs(&h, Some("/tmp/ws"));
+        let (sd2, _) = extract_pi_storage_dirs(&h, Some(ws.to_str().unwrap()));
         assert_eq!(sd2, Some(PathBuf::from("/tmp/env-sess")));
+
+        // Without flag or env, Pi's settings.json sessionDir is honored.
+        h.env.clear();
+        let (sd3, _) = extract_pi_storage_dirs(&h, Some(ws.to_str().unwrap()));
+        assert_eq!(sd3, Some(ws.join("./from-settings")));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn session_idle_blocks_interactive_handoff_while_followup_or_ambiguous_exists() {
+        let tmp = std::env::temp_dir().join(format!("zora-idle-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db = tmp.join("zora.sqlite");
+        let mut store = Store::open(&db, false).unwrap();
+        let sess = "33333333-4444-4555-8666-777777777777";
+        store.record_command_with_meta("job-1", "turn 1", "pi", "succeeded", Some(sess), None);
+        store.record_command_with_meta("job-2", "turn 2", "pi", "running", Some(sess), None);
+        let row1 = store.command_by_id("job-1").unwrap().unwrap();
+        assert!(!session_is_idle(&db, &row1));
+
+        store.finish_command("job-2", "succeeded", Some(0), "done");
+        assert!(session_is_idle(&db, &row1));
+
+        store.set_status("job-2", "ambiguous");
+        assert!(!session_is_idle(&db, &row1));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_trace_logs_only_removes_owned_generated_job_logs() {
+        let tmp = std::env::temp_dir().join(format!("zora-prune-{}", uuid::Uuid::new_v4()));
+        let traces = tmp.join("traces");
+        crate::os::ensure_traces_dir(&traces).unwrap();
+        let live_id = "11111111-2222-4333-8444-555555555555";
+        let dead_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let dead_desk = "desk-bbbbbbbb-cccc-4ddd-8eee-ffffffffffff";
+        std::fs::write(traces.join(format!("{live_id}.log")), "live").unwrap();
+        std::fs::write(traces.join(format!("{dead_id}.log")), "dead").unwrap();
+        std::fs::write(traces.join(format!("{dead_id}.err.log")), "dead err").unwrap();
+        std::fs::write(traces.join(format!("{dead_desk}.log")), "dead desk").unwrap();
+        std::fs::write(traces.join("debug.log"), "unrelated").unwrap();
+
+        let live = std::collections::HashSet::from([live_id.to_string()]);
+        crate::os::prune_trace_logs(&traces, &live);
+
+        assert!(traces.join(format!("{live_id}.log")).exists());
+        assert!(!traces.join(format!("{dead_id}.log")).exists());
+        assert!(!traces.join(format!("{dead_id}.err.log")).exists());
+        assert!(!traces.join(format!("{dead_desk}.log")).exists());
+        assert!(traces.join("debug.log").exists());
+
+        // Symlinked directory is never pruned.
+        let other = tmp.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join(format!("{dead_id}.log")), "keep").unwrap();
+        let link = tmp.join("traces-link");
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        crate::os::prune_trace_logs(&link, &live);
+        assert!(other.join(format!("{dead_id}.log")).exists());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

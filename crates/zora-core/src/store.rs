@@ -513,6 +513,19 @@ impl Store {
             .map_err(|e| e.to_string())
     }
 
+    /// Whether any job sharing `session_id` is still queued, starting, running, or ambiguous.
+    pub fn session_has_non_final_job(&self, session_id: &str) -> Result<bool, String> {
+        if session_id.is_empty() || !self.has_column("commands", "session_id") {
+            return Ok(false);
+        }
+        self.db
+            .prepare(&format!(
+                "SELECT 1 FROM commands WHERE session_id = ?1 AND (status IN {NON_FINAL} OR status = 'ambiguous') LIMIT 1"
+            ))
+            .and_then(|mut s| s.exists([session_id]))
+            .map_err(|e| e.to_string())
+    }
+
     pub fn count(&self, table: &str) -> i64 {
         if !matches!(table, "segments" | "commands") {
             return -1;

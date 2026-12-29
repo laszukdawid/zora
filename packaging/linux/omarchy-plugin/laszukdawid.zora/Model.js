@@ -32,33 +32,13 @@ function isFullJobId(id) {
   )
 }
 
-function resolveUniqueJobId(input, items, activeOnly) {
+// IPC callers do not have access to the full database (only the 10 newest
+// executions are cached in the popup), so require a full canonical job ID
+// rather than expanding a short prefix against a bounded cache.
+function validateIpcJobId(input) {
   var id = String(input === undefined || input === null ? "" : input).trim()
-  if (!validJobId(id)) return { ok: false, reason: "invalid", id: "" }
-  var list = (items && typeof items.length === "number") ? items : []
-  for (var i = 0; i < list.length; i++) {
-    var row = list[i]
-    if (!row || typeof row !== "object") continue
-    if (row.id === id) {
-      if (activeOnly && !isActiveStatus(row.status)) {
-        return { ok: false, reason: "not_active", id: "" }
-      }
-      return { ok: true, reason: "ok", id: row.id }
-    }
-  }
-  if (isFullJobId(id)) {
-    return { ok: true, reason: "ok", id: id }
-  }
-  var matches = []
-  for (var j = 0; j < list.length; j++) {
-    var item = list[j]
-    if (!item || typeof item !== "object" || !validJobId(item.id)) continue
-    if (activeOnly && !isActiveStatus(item.status)) continue
-    if (item.id.indexOf(id) === 0) matches.push(item.id)
-  }
-  if (matches.length === 1) return { ok: true, reason: "ok", id: matches[0] }
-  if (matches.length > 1) return { ok: false, reason: "ambiguous", id: "" }
-  return { ok: false, reason: "invalid", id: "" }
+  if (!isFullJobId(id)) return { ok: false, reason: "invalid", id: "" }
+  return { ok: true, reason: "ok", id: id }
 }
 
 function isActiveStatus(status) {
@@ -308,7 +288,7 @@ if (typeof module !== "undefined") {
     ACTIVE_JOB_STATUSES: ACTIVE_JOB_STATUSES,
     validJobId: validJobId,
     isFullJobId: isFullJobId,
-    resolveUniqueJobId: resolveUniqueJobId,
+    validateIpcJobId: validateIpcJobId,
     isActiveStatus: isActiveStatus,
     isCancelledExecution: isCancelledExecution,
     canStopExecution: canStopExecution,

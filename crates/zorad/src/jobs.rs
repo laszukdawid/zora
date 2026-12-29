@@ -425,6 +425,9 @@ impl JobManager {
             trace_path: trace_file(&job.id)
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default(),
+            stderr_trace_path: stderr_trace_file(&job.id)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
         };
 
         let exe_self = std::env::current_exe().unwrap_or_else(|_| "zorad".into());
@@ -624,27 +627,14 @@ pub fn trace_file(id: &str) -> Option<std::path::PathBuf> {
     marker_name(id).then(|| traces_dir().join(format!("{id}.log")))
 }
 
-/// Removes trace log files whose job id is no longer retained in the `commands` table.
+/// Path to the stderr-only live trace log for job `id` (created lazily when stderr is written).
+pub fn stderr_trace_file(id: &str) -> Option<std::path::PathBuf> {
+    marker_name(id).then(|| traces_dir().join(format!("{id}.err.log")))
+}
+
+/// Removes trace log files owned by Zora whose job id is no longer retained in the `commands` table.
 pub fn prune_traces(live_ids: &HashSet<String>) {
-    let dir = traces_dir();
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let Some(stem) = name.strip_suffix(".log") else {
-            continue;
-        };
-        if !marker_name(stem) || live_ids.contains(stem) {
-            continue;
-        }
-        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
-            let _ = std::fs::remove_file(&path);
-        }
-    }
+    os::prune_trace_logs(&traces_dir(), live_ids);
 }
 
 /// The file `zorad jobs cancel` creates to ask a Unix guard to cancel job `id` (Windows uses a named event).

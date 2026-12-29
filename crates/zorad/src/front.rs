@@ -635,7 +635,7 @@ impl Front {
             return true;
         }
         let id = format!("desk-{}", uuid::Uuid::new_v4());
-        let workspace = spec.workspace.clone();
+        let workspace = absolute_workspace(&spec.workspace);
         let (rid, text, ws) = (id.clone(), cmd.text.clone(), workspace.clone());
         store.send_critical(move |s| {
             s.record_command_with_meta(&rid, &text, "desktop", "queued", None, Some(&ws))
@@ -710,7 +710,7 @@ impl Front {
             "[zorad] route id={} harness={} resume={} answer={} followUp={} carry={}",
             cmd.id, routed.harness, routed.resume, cmd.answer, cmd.follow_up, handing
         );
-        let workspace = routed.spec.workspace.clone();
+        let workspace = absolute_workspace(&routed.spec.workspace);
         let (id, text, h, sess, ws) = (
             cmd.id.clone(),
             cmd.text.clone(),
@@ -833,7 +833,7 @@ impl Front {
             store.send_terminal(|_| {});
             return;
         };
-        let workspace = spec.workspace.clone();
+        let workspace = absolute_workspace(&spec.workspace);
         let (rid, text, ws) = (id.clone(), asked.clone(), workspace.clone());
         store.send_critical(move |s| {
             s.record_command_with_meta(&rid, &text, "talk", "queued", None, Some(&ws))
@@ -1414,4 +1414,16 @@ fn words(s: &str, n: usize) -> String {
     } else {
         format!("{}…", w[..n].join(" "))
     }
+}
+
+/// Resolves relative configured workspaces against the daemon's working directory so persisted
+/// `commands.workspace` rows remain valid when inspected from another terminal directory.
+fn absolute_workspace(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    std::path::absolute(trimmed)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| trimmed.to_string())
 }

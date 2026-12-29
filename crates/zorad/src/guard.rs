@@ -30,6 +30,9 @@ pub struct JobSpec {
     /// Optional private log file where stdout/stderr are tee'd live for `zorad jobs trace`.
     #[serde(default)]
     pub trace_path: String,
+    /// Optional private log file where stderr alone is tee'd live (created lazily on first stderr byte).
+    #[serde(default)]
+    pub stderr_trace_path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -81,19 +84,45 @@ type Captured = Arc<Mutex<(Vec<u8>, bool)>>;
 const MAX_TRACE_BYTES: usize = 2 * 1024 * 1024;
 
 struct TraceSink {
-    file: std::fs::File,
+    path: std::path::PathBuf,
+    file: Option<std::fs::File>,
     written: usize,
     truncated: bool,
+    failed: bool,
 }
 
 impl TraceSink {
-    fn open(path: &str) -> Option<Arc<Mutex<TraceSink>>> {
+    fn open(path: &str, eager: bool) -> Option<Arc<Mutex<TraceSink>>> {
         if path.is_empty() {
             return None;
         }
-        let p = std::path::Path::new(path);
-        if let Some(dir) = p.parent() {
-            zora_core::config::create_private_dir(dir).ok()?;
+        let mut sink = TraceSink {
+            path: std::path::PathBuf::from(path),
+            file: None,
+            written: 0,
+            truncated: false,
+            failed: false,
+        };
+        if eager && !sink.ensure_open() {
+            return None;
+        }
+        Some(Arc::new(Mutex::new(sink)))
+    }
+
+    fn ensure_open(&mut self) -> bool {
+        if self.file.is_some() {
+            return true;
+        }
+        if self.failed {
+            return false;
+        }
+        let Some(dir) = self.path.parent() else {
+            self.failed = true;
+            return false;
+        };
+        if crate::os::ensure_traces_dir(dir).is_err() {
+            self.failed = true;
+            return false;
         }
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
@@ -102,44 +131,52 @@ impl TraceSink {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
-        let file = opts.open(p).ok()?;
-        Some(Arc::new(Mutex::new(TraceSink {
-            file,
-            written: 0,
-            truncated: false,
-        })))
+        match opts.open(&self.path) {
+            Ok(f) => {
+                self.file = Some(f);
+                true
+            }
+            Err(_) => {
+                self.failed = true;
+                false
+            }
+        }
     }
 
     fn append(&mut self, data: &[u8]) {
-        if self.truncated || data.is_empty() {
+        if self.truncated || data.is_empty() || !self.ensure_open() {
             return;
         }
+        let Some(ref mut file) = self.file else {
+            return;
+        };
         let avail = MAX_TRACE_BYTES.saturating_sub(self.written);
         if avail == 0 {
-            let _ = self.file.write_all(b"\n[zora: trace truncated at 2 MiB]\n");
-            let _ = self.file.flush();
+            let _ = file.write_all(b"\n[zora: trace truncated at 2 MiB]\n");
+            let _ = file.flush();
             self.truncated = true;
             return;
         }
         let take = data.len().min(avail);
-        if self.file.write_all(&data[..take]).is_ok() {
+        if file.write_all(&data[..take]).is_ok() {
             self.written += take;
             if data.len() > avail {
-                let _ = self.file.write_all(b"\n[zora: trace truncated at 2 MiB]\n");
+                let _ = file.write_all(b"\n[zora: trace truncated at 2 MiB]\n");
                 self.truncated = true;
             }
-            let _ = self.file.flush();
+            let _ = file.flush();
         }
     }
 }
 
-/// Drains a pipe into a capped buffer (keeping the tail), optionally teeing live output to `trace`.
+/// Drains a pipe into a capped buffer (keeping the tail), optionally teeing live output to trace sinks.
 /// The returned receiver fires at EOF; callers wait on it with a deadline because an escaped process
 /// can hold the pipe open forever.
 fn capped_reader(
     mut r: impl Read + Send + 'static,
     limit: usize,
     trace: Option<Arc<Mutex<TraceSink>>>,
+    extra_trace: Option<Arc<Mutex<TraceSink>>>,
 ) -> (Captured, mpsc::Receiver<()>) {
     let buf: Captured = Arc::new(Mutex::new((Vec::new(), false)));
     let (done_tx, done_rx) = mpsc::channel();
@@ -151,6 +188,11 @@ fn capped_reader(
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     if let Some(ref sink) = trace
+                        && let Ok(mut s) = sink.lock()
+                    {
+                        s.append(&chunk[..n]);
+                    }
+                    if let Some(ref sink) = extra_trace
                         && let Ok(mut s) = sink.lock()
                     {
                         s.append(&chunk[..n]);
@@ -244,9 +286,10 @@ pub fn guard_main() -> i32 {
     let pgid = group.id();
     let grace = Duration::from_millis(spec.kill_grace_ms);
     let (job_out, job_err) = held.take_output();
-    let trace_sink = TraceSink::open(&spec.trace_path);
-    let stdout_h = capped_reader(job_out, spec.capture_limit, trace_sink.clone());
-    let stderr_h = capped_reader(job_err, spec.capture_limit, trace_sink);
+    let trace_sink = TraceSink::open(&spec.trace_path, true);
+    let stderr_sink = TraceSink::open(&spec.stderr_trace_path, false);
+    let stdout_h = capped_reader(job_out, spec.capture_limit, trace_sink.clone(), None);
+    let stderr_h = capped_reader(job_err, spec.capture_limit, trace_sink, stderr_sink);
     let me = std::process::id() as i32;
     send(
         &out,

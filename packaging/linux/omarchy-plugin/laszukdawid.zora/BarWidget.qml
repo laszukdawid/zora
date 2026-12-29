@@ -50,7 +50,15 @@ BarWidget {
   readonly property string statusPath: configuredStatusPath !== "" ? configuredStatusPath : (stateDir + "/zora/status.json")
   readonly property string configuredZoradBin: String(root.setting("zorad", "") || "").trim()
   property string resolvedZoradBin: ""
-  readonly property string zoradBin: resolvedZoradBin !== ""
+  property string resolvedForConfig: ""
+  property int resolveSeq: 0
+  property int activeResolveSeq: 0
+  property string activeResolveTarget: ""
+  property bool resolveRerunNeeded: false
+  property int probeSeq: 0
+  property int activeProbeSeq: 0
+  property string activeProbeBin: ""
+  readonly property string zoradBin: (resolvedZoradBin !== "" && resolvedForConfig === configuredZoradBin)
     ? resolvedZoradBin
     : (configuredZoradBin !== ""
       ? Model.resolveLocalPath(configuredZoradBin, root.homeDir, root.shellCwd, false)
@@ -79,7 +87,10 @@ BarWidget {
     resolveZorad()
   }
   onConfiguredZoradBinChanged: {
+    root.resolveSeq++
     root.resolvedZoradBin = ""
+    root.resolvedForConfig = ""
+    root.probeSeq++
     root.supportsTrace = false
     root.supportsQueuedCancel = false
     resolveZorad()
@@ -91,29 +102,41 @@ BarWidget {
   }
 
   function resolveZorad() {
-    if (resolveProc.running) return
+    if (resolveProc.running) {
+      root.resolveRerunNeeded = true
+      return
+    }
+    root.resolveSeq++
+    root.activeResolveSeq = root.resolveSeq
+    root.activeResolveTarget = root.configuredZoradBin
+    root.resolveRerunNeeded = false
+    // Use `realpath -m -s` so relative paths become absolute without dereferencing binary symlinks.
     resolveProc.command = [
       "bash", "-c",
       'pwd -P; ' +
       'if [ -n "$1" ]; then ' +
         'p="$1"; ' +
         'case "$p" in "~") p="$HOME";; "~/"*) p="$HOME/${p#\\~/}";; esac; ' +
-        'if [[ "$p" == */* ]]; then realpath -m -- "$p" 2>/dev/null || printf "%s\\n" "$p"; ' +
+        'if [[ "$p" == */* ]]; then realpath -m -s -- "$p" 2>/dev/null || printf "%s\\n" "$p"; ' +
         'else command -v "$p" 2>/dev/null || printf "%s\\n" "$p"; fi; ' +
         'exit 0; ' +
       'fi; ' +
       'for c in "$HOME/.local/bin/zorad" "$(command -v zorad 2>/dev/null)"; do ' +
-        '[ -n "$c" ] && [ -x "$c" ] && { realpath -m -- "$c" 2>/dev/null || printf "%s\\n" "$c"; exit 0; }; ' +
+        '[ -n "$c" ] && [ -x "$c" ] && { realpath -m -s -- "$c" 2>/dev/null || printf "%s\\n" "$c"; exit 0; }; ' +
       'done',
       "resolve-zorad",
-      configuredZoradBin
+      root.activeResolveTarget
     ]
     resolveProc.running = true
   }
 
   function probeCapabilities() {
-    if (isPreview || probeProc.running || root.zoradBin === "") return
-    probeProc.command = [root.zoradBin, "--help"]
+    if (isPreview || root.zoradBin === "") return
+    if (probeProc.running) return
+    root.probeSeq++
+    root.activeProbeSeq = root.probeSeq
+    root.activeProbeBin = root.zoradBin
+    probeProc.command = [root.activeProbeBin, "--help"]
     probeProc.running = true
   }
 
@@ -223,7 +246,7 @@ BarWidget {
     var next = {}
     for (var key in root.stoppingJobs) {
       if (root.stoppingJobs[key] && activeIds[key]) {
-        next[key] = true
+        next[key] = root.stoppingJobs[key]
       } else if (root.stoppingJobs[key]) {
         changed = true
       }
@@ -295,11 +318,32 @@ BarWidget {
   function setJobStopping(jobId, stopping) {
     var next = Object.assign({}, root.stoppingJobs)
     if (stopping) {
-      next[jobId] = true
+      next[jobId] = Date.now()
     } else {
       delete next[jobId]
     }
     root.stoppingJobs = next
+  }
+
+  function expireUnconfirmedStops() {
+    var now = Date.now()
+    var expired = false
+    var next = {}
+    for (var key in root.stoppingJobs) {
+      var ts = Number(root.stoppingJobs[key])
+      if (key === root.activeCancelId || root.pendingCancels.indexOf(key) >= 0) {
+        next[key] = ts
+      } else if (isFinite(ts) && (now - ts) < 15000) {
+        next[key] = ts
+      } else {
+        expired = true
+      }
+    }
+    if (expired) {
+      root.stoppingJobs = next
+      root.lastError = strings.t("error.cancelUnconfirmed")
+      if (root.popupOpen && !root.isPreview) root.refreshHistory()
+    }
   }
 
   function pumpCancelQueue() {
@@ -328,15 +372,17 @@ BarWidget {
   }
 
   function cancelJobById(jobId) {
-    var resolved = Model.resolveUniqueJobId(jobId, root.recentResponses, true)
-    if (!resolved.ok) return resolved.reason
+    var checked = Model.validateIpcJobId(jobId)
+    if (!checked.ok) return checked.reason
     for (var i = 0; i < root.recentResponses.length; i++) {
       var item = root.recentResponses[i]
-      if (item && item.id === resolved.id && item.status === "queued" && !root.queuedCancelAvailable) {
-        return "unsupported"
+      if (item && item.id === checked.id) {
+        if (!Model.isActiveStatus(item.status)) return "not_active"
+        if (item.status === "queued" && !root.queuedCancelAvailable) return "unsupported"
+        break
       }
     }
-    enqueueCancel(resolved.id)
+    enqueueCancel(checked.id)
     return "ok"
   }
 
@@ -347,12 +393,12 @@ BarWidget {
 
   function openTraceById(jobId) {
     if (!root.traceAvailable) return "unsupported"
-    var resolved = Model.resolveUniqueJobId(jobId, root.recentResponses, false)
-    if (!resolved.ok) return resolved.reason
+    var checked = Model.validateIpcJobId(jobId)
+    if (!checked.ok) return checked.reason
     var cmd = Model.buildTraceLaunchCommand(
       root.zoradBin,
       root.resolvedZoradConfig,
-      resolved.id,
+      checked.id,
       root.homeDir,
       root.shellCwd
     )
@@ -446,6 +492,15 @@ BarWidget {
     }
   }
 
+  // Expire unconfirmed Stop requests (e.g. if the daemon is down and never consumes a queued marker).
+  Timer {
+    id: stopConfirmTimer
+    interval: 2000
+    repeat: true
+    running: !root.isPreview && Object.keys(root.stoppingJobs).length > 0
+    onTriggered: root.expireUnconfirmedStops()
+  }
+
   // Bounded retry if the status file or its parent directory didn't exist at startup.
   Timer {
     id: retryTimer
@@ -484,10 +539,17 @@ BarWidget {
         if (lines.length > 0 && lines[0].trim().length > 0) {
           root.shellCwd = lines[0].trim()
         }
-        if (lines.length > 1 && lines[1].trim().length > 0) {
+        var stale = root.activeResolveSeq !== root.resolveSeq || root.activeResolveTarget !== root.configuredZoradBin
+        if (!stale && lines.length > 1 && lines[1].trim().length > 0) {
           root.resolvedZoradBin = lines[1].trim()
+          root.resolvedForConfig = root.activeResolveTarget
         }
-        root.probeCapabilities()
+        if (!stale) root.probeCapabilities()
+      }
+    }
+    onRunningChanged: {
+      if (!running && (root.resolveRerunNeeded || root.activeResolveTarget !== root.configuredZoradBin)) {
+        root.resolveZorad()
       }
     }
   }
@@ -498,11 +560,17 @@ BarWidget {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
+        if (root.activeProbeSeq !== root.probeSeq || root.activeProbeBin !== root.zoradBin) return
         var caps = Model.parseZoradHelpCapabilities(text)
         if (caps.known) {
           root.supportsTrace = caps.trace
           root.supportsQueuedCancel = caps.queuedCancel
         }
+      }
+    }
+    onRunningChanged: {
+      if (!running && !root.isPreview && root.zoradBin !== "" && root.activeProbeBin !== root.zoradBin) {
+        root.probeCapabilities()
       }
     }
   }

@@ -173,6 +173,42 @@ pub fn pi_session(session: &str, workspace: &str) -> Option<PathBuf> {
     pi_session_in(session, workspace, None, None)
 }
 
+/// Strips Windows verbatim path prefixes (`\\?\UNC\`, `\\?\`) so path encoding matches external tools.
+pub fn strip_verbatim_prefix(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        path.to_string()
+    }
+}
+
+/// Pi's per-workspace session folder name:
+/// - Unix: `/Users/me/ws` → `--Users-me-ws--`
+/// - Windows: `C:\work\repo` (or `\\?\C:\work\repo`) → `--C--work-repo--`
+pub fn pi_workspace_folder(workspace: &str) -> Option<String> {
+    if workspace.trim().is_empty() {
+        return None;
+    }
+    let resolved = std::fs::canonicalize(workspace)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| workspace.to_string());
+    let cleaned = strip_verbatim_prefix(&resolved);
+    let trimmed = cleaned.trim_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let encoded: String = trimmed
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' => '-',
+            _ => c,
+        })
+        .collect();
+    Some(format!("--{encoded}--"))
+}
+
 /// Resolves a Pi session file honoring optional `--session-dir` / `PI_CODING_AGENT_SESSION_DIR` and
 /// `--agent-dir` / `PI_CODING_AGENT_DIR` overrides.
 pub fn pi_session_in(
@@ -188,13 +224,7 @@ pub fn pi_session_in(
     {
         return None;
     }
-    // Pi names the per-workspace folder after its canonical working folder.
-    let folder = std::fs::canonicalize(workspace).ok().map(|ws| {
-        format!(
-            "--{}--",
-            ws.to_string_lossy().trim_matches('/').replace('/', "-")
-        )
-    });
+    let folder = pi_workspace_folder(workspace);
     let mut dirs = Vec::new();
     if let Some(sd) = session_dir {
         dirs.push(sd.to_path_buf());

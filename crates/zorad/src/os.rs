@@ -648,6 +648,120 @@ pub fn cancel_requested(_id: &str, marker: &Path) -> bool {
 const OWNER_FILE: &str = ".zora-cancel-markers";
 const OWNER_CONTENT: &[u8] = b"zora cancel markers v1\n";
 
+/// The file that marks `traces/` as made by Zora, and its exact contents.
+const TRACES_OWNER_FILE: &str = ".zora-traces";
+const TRACES_OWNER_CONTENT: &[u8] = b"zora traces v1\n";
+
+/// Creates (if absent) and verifies `traces/`: a private directory (not a symlink, mode 0700) owned
+/// by us and marked with `.zora-traces`, so pruning never touches unrelated folders.
+pub fn ensure_traces_dir(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    if let Some(store) = dir.parent() {
+        zora_core::config::create_private_dir(store)
+            .map_err(|e| format!("cannot create {}: {e}", store.display()))?;
+    }
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(dir.join(TRACES_OWNER_FILE))
+                .map_err(|e| format!("cannot mark {}: {e}", dir.display()))?;
+            f.write_all(TRACES_OWNER_CONTENT)
+                .map_err(|e| format!("cannot mark {}: {e}", dir.display()))?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("cannot create {}: {e}", dir.display())),
+    }
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) if m.file_type().is_dir() && m.permissions().mode() & 0o077 == 0 => Ok(()),
+        _ => Err(format!(
+            "refused: {} is not a private folder",
+            dir.display()
+        )),
+    }
+}
+
+/// Removes stale `<job-id>.log` / `<job-id>.err.log` files from a `traces/` folder Zora owns:
+/// opened without following links (`O_DIRECTORY|O_NOFOLLOW`), owned by us with mode 0700, holding
+/// `.zora-traces`. Only regular files named with a generated Zora job ID are removed.
+pub fn prune_trace_logs(dir: &Path, live: &std::collections::HashSet<String>) {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return;
+    };
+    // SAFETY: plain syscalls on descriptors owned here; every buffer is valid for its call.
+    unsafe {
+        let fd = libc::open(
+            path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        );
+        if fd < 0 {
+            return;
+        }
+        let dirfd = OwnedFd::from_raw_fd(fd);
+        let mut st: libc::stat = std::mem::zeroed();
+        if libc::fstat(dirfd.as_raw_fd(), &mut st) != 0
+            || st.st_uid != libc::geteuid()
+            || st.st_mode & 0o777 != 0o700
+            || !owner_marker_ok(dirfd.as_raw_fd(), TRACES_OWNER_FILE, TRACES_OWNER_CONTENT)
+        {
+            return;
+        }
+        let listing = libc::dup(dirfd.as_raw_fd());
+        if listing < 0 {
+            return;
+        }
+        let d = libc::fdopendir(listing);
+        if d.is_null() {
+            libc::close(listing);
+            return;
+        }
+        let mut doomed = Vec::new();
+        loop {
+            let ent = libc::readdir(d);
+            if ent.is_null() {
+                break;
+            }
+            let name = std::ffi::CStr::from_ptr((*ent).d_name.as_ptr());
+            if let Ok(s) = name.to_str()
+                && let Some(stem) = s
+                    .strip_suffix(".err.log")
+                    .or_else(|| s.strip_suffix(".log"))
+                && generated_job_id(stem)
+                && !live.contains(stem)
+            {
+                doomed.push(name.to_owned());
+            }
+        }
+        libc::closedir(d);
+        for name in doomed {
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::fstatat(
+                dirfd.as_raw_fd(),
+                name.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            ) == 0
+                && st.st_mode & libc::S_IFMT == libc::S_IFREG
+            {
+                libc::unlinkat(dirfd.as_raw_fd(), name.as_ptr(), 0);
+            }
+        }
+    }
+}
+
+/// Generated Zora job id: canonical UUIDv4, optionally prefixed with `desk-` or `turn-`.
+fn generated_job_id(name: &str) -> bool {
+    let bare = name
+        .strip_prefix("desk-")
+        .or_else(|| name.strip_prefix("turn-"))
+        .unwrap_or(name);
+    job_id(bare)
+}
+
 /// Removes markers of jobs that are not `live`, from a folder Zora made: opened without following links
 /// (`O_DIRECTORY|O_NOFOLLOW`), owned by us with mode 0700, holding the ownership file. Only regular files named as
 /// canonical UUIDv4 job ids are removed, relative to that folder's descriptor.
@@ -722,7 +836,11 @@ fn job_id(name: &str) -> bool {
 
 /// Whether the ownership file is a regular file with exactly the expected contents.
 fn owner_file_ok(dirfd: i32) -> bool {
-    let name = std::ffi::CString::new(OWNER_FILE).unwrap();
+    owner_marker_ok(dirfd, OWNER_FILE, OWNER_CONTENT)
+}
+
+fn owner_marker_ok(dirfd: i32, filename: &str, expected: &[u8]) -> bool {
+    let name = std::ffi::CString::new(filename).unwrap();
     // SAFETY: the descriptor is owned below; the buffer is valid for the read.
     unsafe {
         let fd = libc::openat(
@@ -740,7 +858,7 @@ fn owner_file_ok(dirfd: i32) -> bool {
         }
         let mut buf = [0u8; 64];
         let n = libc::read(f.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len());
-        n >= 0 && buf[..n as usize] == *OWNER_CONTENT
+        n >= 0 && buf[..n as usize] == *expected
     }
 }
 
