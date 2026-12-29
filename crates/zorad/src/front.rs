@@ -705,21 +705,48 @@ impl Front {
         }
         // The agent is chosen before anything is recorded, so history and the workspace lock see it.
         let routed = self.router.dispatch(&cmd);
+        if routed.resume
+            && crate::os::session_reserved(&crate::jobs::sessions_dir(), &routed.session)
+        {
+            eprintln!(
+                "[zorad] held id={}: session {} is open interactively",
+                cmd.id, routed.session
+            );
+            store.send_terminal(|_| {});
+            let window = self.window_after(&cmd);
+            self.reply(
+                false,
+                "That session is open interactively. Close it first or start a new request.",
+                window,
+                notify,
+            );
+            return;
+        }
         let handing = matches!(carry, Carry::Said { .. });
         eprintln!(
             "[zorad] route id={} harness={} resume={} answer={} followUp={} carry={}",
             cmd.id, routed.harness, routed.resume, cmd.answer, cmd.follow_up, handing
         );
         let workspace = absolute_workspace(&routed.spec.workspace);
-        let (id, text, h, sess, ws) = (
+        let trace_meta = crate::trace::serialize_job_meta(&routed.spec, &workspace, cmd.answer);
+        let (id, text, h, sess, ws, meta_json) = (
             cmd.id.clone(),
             cmd.text.clone(),
             routed.harness.clone(),
             routed.session.clone(),
             workspace.clone(),
+            trace_meta,
         );
         store.send_critical(move |s| {
-            s.record_command_with_meta(&id, &text, &h, "queued", Some(&sess), Some(&ws))
+            s.record_command_full(
+                &id,
+                &text,
+                &h,
+                "queued",
+                Some(&sess),
+                Some(&ws),
+                Some(&meta_json),
+            )
         });
         let t = Instant::now();
         let mut spec = routed.spec;

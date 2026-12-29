@@ -762,6 +762,88 @@ fn generated_job_id(name: &str) -> bool {
     job_id(bare)
 }
 
+/// Exclusive kernel advisory lock held while an interactive `zorad jobs trace` session is open
+/// so the daemon never starts a concurrent background follow-up on the same session.
+pub struct SessionReservation(OwnedFd);
+
+impl SessionReservation {
+    /// Allows an `exec`'d child process (`pi` / `claude`) to keep holding the advisory lock until it exits.
+    pub fn preserve_across_exec(&self) {
+        // SAFETY: valid file descriptor we own.
+        unsafe {
+            libc::fcntl(self.0.as_raw_fd(), libc::F_SETFD, 0);
+        }
+    }
+}
+
+fn valid_lock_id(session_id: &str) -> bool {
+    !session_id.is_empty()
+        && session_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Tries to reserve `session_id` exclusively without blocking.
+pub fn try_reserve_session(dir: &Path, session_id: &str) -> Result<SessionReservation, String> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    if !valid_lock_id(session_id) {
+        return Err("invalid session id".into());
+    }
+    if let Some(parent) = dir.parent() {
+        zora_core::config::create_private_dir(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("cannot create {}: {e}", dir.display())),
+    }
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) if m.file_type().is_dir() && m.permissions().mode() & 0o077 == 0 => {}
+        _ => {
+            return Err(format!(
+                "refused: {} is not a private folder",
+                dir.display()
+            ));
+        }
+    }
+    let path = dir.join(format!("{session_id}.lock"));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(|e| format!("cannot open session lock: {e}"))?;
+    let fd: OwnedFd = file.into();
+    // SAFETY: valid owned file descriptor.
+    let rc = unsafe { libc::flock(fd.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        return Err("session is currently open interactively".into());
+    }
+    Ok(SessionReservation(fd))
+}
+
+/// Whether an interactive Trace session currently holds the advisory lock on `session_id`.
+pub fn session_reserved(dir: &Path, session_id: &str) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+    if !valid_lock_id(session_id) {
+        return false;
+    }
+    let path = dir.join(format!("{session_id}.lock"));
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+    else {
+        return false;
+    };
+    // SAFETY: valid file descriptor.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK)
+}
+
 /// Removes markers of jobs that are not `live`, from a folder Zora made: opened without following links
 /// (`O_DIRECTORY|O_NOFOLLOW`), owned by us with mode 0700, holding the ownership file. Only regular files named as
 /// canonical UUIDv4 job ids are removed, relative to that folder's descriptor.

@@ -185,7 +185,7 @@ pub fn strip_verbatim_prefix(path: &str) -> String {
 }
 
 /// Pi's per-workspace session folder name:
-/// - Unix: `/Users/me/ws` → `--Users-me-ws--`
+/// - Unix: `/Users/me/ws` → `--Users-me-ws--`, `/` → `----`
 /// - Windows: `C:\work\repo` (or `\\?\C:\work\repo`) → `--C--work-repo--`
 pub fn pi_workspace_folder(workspace: &str) -> Option<String> {
     if workspace.trim().is_empty() {
@@ -196,9 +196,6 @@ pub fn pi_workspace_folder(workspace: &str) -> Option<String> {
         .unwrap_or_else(|_| workspace.to_string());
     let cleaned = strip_verbatim_prefix(&resolved);
     let trimmed = cleaned.trim_matches(['/', '\\']);
-    if trimmed.is_empty() {
-        return None;
-    }
     let encoded: String = trimmed
         .chars()
         .map(|c| match c {

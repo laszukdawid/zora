@@ -7,12 +7,13 @@
 //!   used — streams the agent's trace live (Pi/Claude session JSONL when available, plus the guard's per-job
 //!   stdout/stderr log) and optionally hands over to the interactive agent TUI once finished.
 
-use crate::{jobs, service, shell_path, status};
+use crate::{jobs, os, service, shell_path, status};
+use serde::{Deserialize, Serialize};
 use std::io::{BufRead, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use zora_core::config::{Config, Harness, PATH_SEPARATOR, expand_tilde, home_dir};
-use zora_core::harness::resolve_executable;
+use zora_core::harness::{HarnessSpec, resolve_executable};
 use zora_core::store::{CommandRow, Store};
 
 const MAX_TOOL_RESULT_LINES: usize = 30;
@@ -20,6 +21,102 @@ const MAX_TOOL_RESULT_CHARS: usize = 2400;
 const MAX_TOOL_ARGS_CHARS: usize = 500;
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
 const TRUNCATION_MARKER: &str = "[zora: trace truncated at 2 MiB]";
+
+/// Non-secret execution metadata persisted with each worker job so `zorad jobs trace`
+/// can find the original session storage and replay the exact tool/permission restrictions.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TraceMeta {
+    pub kind: String,
+    pub executable: String,
+    pub read_only: bool,
+    /// Non-secret restriction/model flags captured from the job's argv (secrets like `--api-key`
+    /// and non-interactive print/session flags are stripped).
+    pub replay_args: Vec<String>,
+    pub pi_session_dir: Option<String>,
+    pub pi_agent_dir: Option<String>,
+    pub claude_config_dir: Option<String>,
+}
+
+/// Captures non-secret storage paths and restriction flags from a submitted worker `HarnessSpec`.
+pub fn serialize_job_meta(spec: &HarnessSpec, workspace: &str, read_only: bool) -> String {
+    let ws = (!workspace.trim().is_empty()).then_some(workspace);
+    let env_get = |k: &str| {
+        spec.env
+            .iter()
+            .rev()
+            .find(|(ek, _)| ek == k)
+            .map(|(_, v)| v.clone())
+    };
+    let pi_agent_dir = extract_flag_value(&spec.args, "--agent-dir")
+        .and_then(|v| resolve_dir_value(&v, ws))
+        .or_else(|| {
+            env_get("PI_CODING_AGENT_DIR")
+                .or_else(|| std::env::var("PI_CODING_AGENT_DIR").ok())
+                .and_then(|v| resolve_dir_value(&v, ws))
+        });
+    let pi_session_dir = extract_flag_value(&spec.args, "--session-dir")
+        .and_then(|v| resolve_dir_value(&v, ws))
+        .or_else(|| {
+            env_get("PI_CODING_AGENT_SESSION_DIR")
+                .or_else(|| std::env::var("PI_CODING_AGENT_SESSION_DIR").ok())
+                .and_then(|v| resolve_dir_value(&v, ws))
+        })
+        .or_else(|| read_pi_settings_session_dir(ws, pi_agent_dir.as_deref()));
+    let claude_config_dir = env_get("CLAUDE_CONFIG_DIR")
+        .or_else(|| std::env::var("CLAUDE_CONFIG_DIR").ok())
+        .and_then(|v| resolve_dir_value(&v, ws));
+
+    let meta = TraceMeta {
+        kind: spec.kind.clone(),
+        executable: spec.executable.clone(),
+        read_only,
+        replay_args: extract_replay_args(&spec.kind, &spec.args),
+        pi_session_dir: pi_session_dir.map(|p| p.to_string_lossy().into_owned()),
+        pi_agent_dir: pi_agent_dir.map(|p| p.to_string_lossy().into_owned()),
+        claude_config_dir: claude_config_dir.map(|p| p.to_string_lossy().into_owned()),
+    };
+    serde_json::to_string(&meta).unwrap_or_default()
+}
+
+/// Extracts interactive-safe flags from a job's `args`: preserves tool/permission restrictions,
+/// model/thinking settings, and explicit storage flags, while stripping non-interactive flags,
+/// system prompts, session flags, `{prompt}`, and secrets (`--api-key`).
+fn extract_replay_args(kind: &str, args: &[String]) -> Vec<String> {
+    if !matches!(kind, "pi" | "claude") {
+        return Vec::new();
+    }
+    const DROP_WITH_VALUE: [&str; 9] = [
+        "--session-id",
+        "--resume",
+        "--session",
+        "--output-format",
+        "--append-system-prompt",
+        "--system-prompt",
+        "--api-key",
+        "--mode",
+        "-r",
+    ];
+    const DROP_FLAG: [&str; 4] = ["-p", "--print", "-c", "--continue"];
+    let mut out = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "{prompt}" || DROP_FLAG.contains(&a.as_str()) {
+            continue;
+        }
+        if DROP_WITH_VALUE.contains(&a.as_str()) {
+            let _ = it.next();
+            continue;
+        }
+        if let Some((flag, _)) = a.split_once('=')
+            && DROP_WITH_VALUE.contains(&flag)
+        {
+            continue;
+        }
+        out.push(a.clone());
+    }
+    out
+}
 
 pub fn run(config_path: Option<PathBuf>, rest: &[String]) -> i32 {
     let mut id: Option<&str> = None;
@@ -93,23 +190,31 @@ pub fn run(config_path: Option<PathBuf>, rest: &[String]) -> i32 {
     }
 
     let active = is_active(&row.status);
-    let session_idle = session_is_idle(&db, &row);
 
     // Finished Pi / Claude jobs in a real terminal open straight into the interactive agent workflow
-    // only when the entire shared session is idle (no running/queued/ambiguous job on the session)
-    // and the session file actually exists on disk.
-    if session_idle
+    // only when we can reserve the session exclusively, the session is idle, the workspace exists,
+    // and original tool restrictions can be preserved.
+    if !active
         && !no_open
         && !follow
         && tty
-        && let Some(launch) = interactive_session_launch(&row, &info, &config)
+        && let Some((launch, reservation)) = try_prepare_interactive(&db, &row, &info, &config)
     {
-        return exec_interactive(launch, info.workspace.as_deref(), wait);
+        return exec_interactive(launch, reservation, info.workspace.as_deref(), wait);
     }
 
     print_header(&row, &info, active || follow, color);
 
-    let mut state = StreamState::new(row.clone(), info.clone(), color);
+    let neighbors = row
+        .session_id
+        .as_deref()
+        .and_then(|sid| {
+            Store::open(&db, true)
+                .and_then(|s| s.session_neighbor_bounds(sid, &row.id, row.captured_at))
+                .ok()
+        })
+        .unwrap_or((None, None));
+    let mut state = StreamState::new(row.clone(), info.clone(), neighbors, color);
     let mut current_row = row;
     let mut pruned = false;
     let mut last_db_check = Instant::now() - Duration::from_secs(1);
@@ -164,7 +269,7 @@ pub fn run(config_path: Option<PathBuf>, rest: &[String]) -> i32 {
     if wait && tty {
         if !no_open
             && session_is_idle(&db, &current_row)
-            && let Some(launch) = interactive_session_launch(&current_row, &info, &config)
+            && interactive_session_launch(&current_row, &info, &config).is_some()
         {
             let label = match info.kind.as_str() {
                 "pi" => "Pi",
@@ -182,7 +287,22 @@ pub fn run(config_path: Option<PathBuf>, rest: &[String]) -> i32 {
             if std::io::stdin().lock().read_line(&mut line).is_ok() {
                 let ans = line.trim().to_ascii_lowercase();
                 if ans.is_empty() || ans == "o" || ans == "p" || ans == "y" {
-                    return exec_interactive(launch, info.workspace.as_deref(), false);
+                    // Re-check and reserve the session at confirmation time so a voice follow-up
+                    // started while waiting for Enter cannot race with interactive editing.
+                    if let Some((launch, reservation)) =
+                        try_prepare_interactive(&db, &current_row, &info, &config)
+                    {
+                        return exec_interactive(
+                            launch,
+                            reservation,
+                            info.workspace.as_deref(),
+                            false,
+                        );
+                    }
+                    eprintln!(
+                        "zorad: session is now busy or unavailable; keeping trace read-only."
+                    );
+                    wait_for_close();
                 }
             }
             return 0;
@@ -236,48 +356,82 @@ struct JobContext {
     pi_session_dir: Option<PathBuf>,
     pi_agent_dir: Option<PathBuf>,
     claude_config_dir: Option<PathBuf>,
+    recorded_meta: Option<TraceMeta>,
 }
 
 fn resolve_job_context(row: &CommandRow, config: &Config) -> JobContext {
-    if let Some(h) = config.harnesses.get(&row.harness) {
-        let ws = row
-            .workspace
-            .clone()
-            .filter(|w| !w.trim().is_empty())
-            .or_else(|| {
+    let recorded_meta = row
+        .trace_meta
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<TraceMeta>(raw).ok());
+    let harness = config.harnesses.get(&row.harness);
+    let ws = row
+        .workspace
+        .clone()
+        .filter(|w| !w.trim().is_empty())
+        .or_else(|| {
+            harness.and_then(|h| {
                 let expanded = expand_tilde(&h.workspace);
                 (!expanded.trim().is_empty()).then_some(expanded)
-            });
-        let (pi_session_dir, pi_agent_dir) = extract_pi_storage_dirs(h, ws.as_deref());
-        let claude_config_dir = extract_claude_config_dir(h, ws.as_deref());
-        JobContext {
-            kind: h.kind.clone(),
-            executable: h.program().to_string(),
-            workspace: ws,
-            env: h.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-            pi_session_dir,
-            pi_agent_dir,
-            claude_config_dir,
-        }
+            })
+        });
+    let env: Vec<(String, String)> = harness
+        .map(|h| h.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default();
+
+    let (fallback_pi_sd, fallback_pi_ad, fallback_claude_cd) = if let Some(h) = harness {
+        let (sd, ad) = extract_pi_storage_dirs(h, ws.as_deref());
+        let cd = extract_claude_config_dir(h, ws.as_deref());
+        (sd, ad, cd)
     } else {
-        let kind = match row.harness.as_str() {
+        let ad = env_dir_override(None, "PI_CODING_AGENT_DIR", ws.as_deref());
+        let sd = env_dir_override(None, "PI_CODING_AGENT_SESSION_DIR", ws.as_deref())
+            .or_else(|| read_pi_settings_session_dir(ws.as_deref(), ad.as_deref()));
+        let cd = env_dir_override(None, "CLAUDE_CONFIG_DIR", ws.as_deref());
+        (sd, ad, cd)
+    };
+
+    let kind = recorded_meta
+        .as_ref()
+        .filter(|m| !m.kind.is_empty())
+        .map(|m| m.kind.clone())
+        .or_else(|| harness.map(|h| h.kind.clone()))
+        .unwrap_or_else(|| match row.harness.as_str() {
             "pi" | "claude" | "codex" | "agy" => row.harness.clone(),
             _ => "argv".to_string(),
-        };
-        let ws = row.workspace.clone().filter(|w| !w.trim().is_empty());
-        let pi_agent_dir = env_dir_override(None, "PI_CODING_AGENT_DIR", ws.as_deref());
-        let pi_session_dir = env_dir_override(None, "PI_CODING_AGENT_SESSION_DIR", ws.as_deref())
-            .or_else(|| read_pi_settings_session_dir(ws.as_deref(), pi_agent_dir.as_deref()));
-        let claude_config_dir = env_dir_override(None, "CLAUDE_CONFIG_DIR", ws.as_deref());
-        JobContext {
-            kind,
-            executable: row.harness.clone(),
-            workspace: ws,
-            env: Vec::new(),
-            pi_session_dir,
-            pi_agent_dir,
-            claude_config_dir,
-        }
+        });
+    let executable = recorded_meta
+        .as_ref()
+        .filter(|m| !m.executable.is_empty())
+        .map(|m| m.executable.clone())
+        .or_else(|| harness.map(|h| h.program().to_string()))
+        .unwrap_or_else(|| row.harness.clone());
+
+    let pi_session_dir = recorded_meta
+        .as_ref()
+        .and_then(|m| m.pi_session_dir.as_deref())
+        .map(PathBuf::from)
+        .or(fallback_pi_sd);
+    let pi_agent_dir = recorded_meta
+        .as_ref()
+        .and_then(|m| m.pi_agent_dir.as_deref())
+        .map(PathBuf::from)
+        .or(fallback_pi_ad);
+    let claude_config_dir = recorded_meta
+        .as_ref()
+        .and_then(|m| m.claude_config_dir.as_deref())
+        .map(PathBuf::from)
+        .or(fallback_claude_cd);
+
+    JobContext {
+        kind,
+        executable,
+        workspace: ws,
+        env,
+        pi_session_dir,
+        pi_agent_dir,
+        claude_config_dir,
+        recorded_meta,
     }
 }
 
@@ -380,14 +534,44 @@ fn daemon_search_path(config: &Config) -> Vec<String> {
     shell_path::merge(&config.search_path(), &shell_path::user_path_blocking())
 }
 
+/// Atomically reserves the session lock and verifies the session is still idle before returning
+/// the interactive launch specification.
+fn try_prepare_interactive(
+    db: &Path,
+    row: &CommandRow,
+    info: &JobContext,
+    config: &Config,
+) -> Option<(InteractiveLaunch, os::SessionReservation)> {
+    let session = row.session_id.as_deref().filter(|s| valid_session_id(s))?;
+    let launch = interactive_session_launch(row, info, config)?;
+    let reservation = os::try_reserve_session(&jobs::sessions_dir(), session).ok()?;
+    // Re-check DB state AFTER acquiring the lock so a daemon job started just before the lock
+    // was taken prevents opening a second writer.
+    let fresh = Store::open(db, true)
+        .and_then(|s| s.command_by_id(&row.id))
+        .ok()??;
+    if !session_is_idle(db, &fresh) {
+        return None;
+    }
+    Some((launch, reservation))
+}
+
 /// Interactive agent launch spec for opening a finished session in its native TUI.
+/// Requires the recorded workspace directory to exist and recorded `TraceMeta` so original tool
+/// and permission restrictions (including read-only `answer me` turns) are always preserved.
 fn interactive_session_launch(
     row: &CommandRow,
     info: &JobContext,
     config: &Config,
 ) -> Option<InteractiveLaunch> {
     let session = row.session_id.as_deref().filter(|s| valid_session_id(s))?;
-    let ws = info.workspace.as_deref()?;
+    let ws = info
+        .workspace
+        .as_deref()
+        .filter(|w| Path::new(w).is_dir())?;
+    // Without persisted `TraceMeta` we cannot guarantee tool/permission restrictions are preserved;
+    // fall back to the read-only trace viewer instead of opening an unrestricted writable session.
+    let meta = info.recorded_meta.as_ref()?;
     match info.kind.as_str() {
         "pi" => {
             let session_path = status::pi_session_in(
@@ -399,13 +583,19 @@ fn interactive_session_launch(
             let search_path = daemon_search_path(config);
             let exe = resolve_executable(&info.executable, &search_path)?;
             let mut argv = vec![exe];
-            if let Some(ref ad) = info.pi_agent_dir {
-                argv.push("--agent-dir".to_string());
-                argv.push(ad.to_string_lossy().into_owned());
-            }
-            if let Some(ref sd) = info.pi_session_dir {
-                argv.push("--session-dir".to_string());
-                argv.push(sd.to_string_lossy().into_owned());
+            // Replay original non-secret flags (preserving `--tools read --no-mcp`, `--session-dir`,
+            // `--agent-dir`, `--model`, etc. in their original CLI form; env overrides stay in env).
+            argv.extend(meta.replay_args.iter().cloned());
+            if meta.read_only {
+                if !argv
+                    .iter()
+                    .any(|a| a == "--tools" || a.starts_with("--tools="))
+                {
+                    argv.extend(["--tools".to_string(), "read".to_string()]);
+                }
+                if !argv.iter().any(|a| a == "--no-mcp") {
+                    argv.push("--no-mcp".to_string());
+                }
             }
             argv.push("--session".to_string());
             argv.push(session_path.to_string_lossy().into_owned());
@@ -420,8 +610,19 @@ fn interactive_session_launch(
             let _session_path = claude_session_in(session, ws, info.claude_config_dir.as_deref())?;
             let search_path = daemon_search_path(config);
             let exe = resolve_executable(&info.executable, &search_path)?;
+            let mut argv = vec![exe];
+            argv.extend(meta.replay_args.iter().cloned());
+            if meta.read_only
+                && !argv
+                    .iter()
+                    .any(|a| a == "--permission-mode" || a.starts_with("--permission-mode="))
+            {
+                argv.extend(["--permission-mode".to_string(), "plan".to_string()]);
+            }
+            argv.push("--resume".to_string());
+            argv.push(session.to_string());
             Some(InteractiveLaunch {
-                argv: vec![exe, "--resume".to_string(), session.to_string()],
+                argv,
                 search_path,
                 env: info.env.clone(),
             })
@@ -492,29 +693,34 @@ pub fn claude_session_in(
 
 fn exec_interactive(
     launch: InteractiveLaunch,
+    reservation: os::SessionReservation,
     workspace: Option<&str>,
     wait_on_error: bool,
 ) -> i32 {
     let Some((prog, args)) = launch.argv.split_first() else {
         return 1;
     };
+    let Some(ws) = workspace.filter(|w| Path::new(w).is_dir()) else {
+        eprintln!("zorad: job workspace no longer exists");
+        if wait_on_error {
+            wait_for_close();
+        }
+        return 1;
+    };
     let mut cmd = std::process::Command::new(prog);
-    cmd.args(args);
+    cmd.args(args).current_dir(ws);
     if !launch.search_path.is_empty() {
         cmd.env("PATH", launch.search_path.join(PATH_SEPARATOR));
     }
     for (k, v) in &launch.env {
         cmd.env(k, v);
     }
-    if let Some(ws) = workspace
-        && Path::new(ws).is_dir()
-    {
-        cmd.current_dir(ws);
-    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        reservation.preserve_across_exec();
         let err = cmd.exec();
+        drop(reservation);
         eprintln!("zorad: cannot launch {prog}: {err}");
         if wait_on_error {
             wait_for_close();
@@ -523,6 +729,7 @@ fn exec_interactive(
     }
     #[cfg(not(unix))]
     {
+        let _keep_reservation = reservation;
         match cmd.status() {
             Ok(s) => s.code().unwrap_or(0),
             Err(err) => {
@@ -659,48 +866,54 @@ fn sanitize_title(input: &str) -> String {
         .to_string()
 }
 
-/// Decodes streaming UTF-8 chunks without corrupting multibyte characters split across reads.
-/// Incomplete trailing UTF-8 bytes are retained in `carry` until more data arrives (or flushed lossily
-/// when `flush` is true).
+/// Decodes streaming UTF-8 chunks in O(N) time without shifting the buffer on invalid bytes
+/// and without corrupting multibyte characters split across reads.
 pub fn decode_utf8_streaming(carry: &mut Vec<u8>, chunk: &[u8], flush: bool) -> String {
-    if !chunk.is_empty() {
-        carry.extend_from_slice(chunk);
-    }
-    let mut out = String::new();
-    loop {
-        match std::str::from_utf8(carry) {
+    let buf = if carry.is_empty() {
+        chunk
+    } else {
+        if !chunk.is_empty() {
+            carry.extend_from_slice(chunk);
+        }
+        carry.as_slice()
+    };
+    let mut out = String::with_capacity(buf.len());
+    let mut pos = 0usize;
+    let mut remaining: &[u8] = &[];
+    while pos < buf.len() {
+        match std::str::from_utf8(&buf[pos..]) {
             Ok(valid) => {
                 out.push_str(valid);
-                carry.clear();
-                break;
+                pos = buf.len();
             }
             Err(err) => {
                 let valid_len = err.valid_up_to();
                 if valid_len > 0 {
-                    // SAFETY: `valid_up_to` guarantees `&carry[..valid_len]` is valid UTF-8.
-                    let valid = std::str::from_utf8(&carry[..valid_len]).unwrap_or_default();
+                    // SAFETY: `valid_up_to` guarantees `&buf[pos..pos + valid_len]` is valid UTF-8.
+                    let valid = std::str::from_utf8(&buf[pos..pos + valid_len]).unwrap_or_default();
                     out.push_str(valid);
+                    pos += valid_len;
                 }
                 match err.error_len() {
                     Some(invalid_len) => {
                         out.push('\u{FFFD}');
-                        carry.drain(..valid_len + invalid_len);
+                        pos += invalid_len;
                     }
                     None => {
-                        // Incomplete multibyte sequence at the end of the buffer.
-                        if valid_len > 0 {
-                            carry.drain(..valid_len);
-                        }
-                        if flush && !carry.is_empty() {
+                        if flush {
                             out.push('\u{FFFD}');
-                            carry.clear();
+                            pos = buf.len();
+                        } else {
+                            remaining = &buf[pos..];
+                            break;
                         }
-                        break;
                     }
                 }
             }
         }
     }
+    let tail = remaining.to_vec();
+    *carry = tail;
     out
 }
 
@@ -730,15 +943,41 @@ struct StreamState {
 }
 
 impl StreamState {
-    fn new(row: CommandRow, info: JobContext, color: bool) -> Self {
+    fn new(
+        row: CommandRow,
+        info: JobContext,
+        neighbors: (Option<f64>, Option<f64>),
+        color: bool,
+    ) -> Self {
         let log_path = jobs::trace_file(&row.id);
         let stderr_log_path = jobs::stderr_trace_file(&row.id);
-        let turn_start_ms =
-            (row.captured_at > 0.0).then(|| (row.captured_at * 1000.0) as i64 - 1000);
-        let turn_end_ms = row
+        let (prev_neighbor, next_neighbor) = neighbors;
+        // Use strictly non-overlapping boundaries derived from this turn and adjacent turns on
+        // the same session (no padding past a neighbor's timestamp).
+        let captured_ms =
+            (row.captured_at > 0.0).then_some((row.captured_at * 1000.0).floor() as i64);
+        let prev_ms = prev_neighbor
+            .filter(|&t| t > 0.0)
+            .map(|t| (t * 1000.0).floor() as i64);
+        let turn_start_ms = match (captured_ms, prev_ms) {
+            (Some(c), Some(p)) => Some(c.max(p)),
+            (Some(c), None) => Some(c),
+            (None, Some(p)) => Some(p),
+            (None, None) => None,
+        };
+        let finished_ms = row
             .finished_at
             .filter(|&f| f > 0.0)
-            .map(|f| (f * 1000.0) as i64 + 2000);
+            .map(|f| (f * 1000.0).ceil() as i64);
+        let next_ms = next_neighbor
+            .filter(|&t| t > 0.0)
+            .map(|t| (t * 1000.0).floor() as i64);
+        let turn_end_ms = match (finished_ms, next_ms) {
+            (Some(f), Some(n)) => Some(f.min(n)),
+            (Some(f), None) => Some(f),
+            (None, Some(n)) => Some(n),
+            (None, None) => None,
+        };
         Self {
             row,
             info,
@@ -769,7 +1008,8 @@ impl StreamState {
         if let Some(f) = updated.finished_at
             && f > 0.0
         {
-            self.turn_end_ms = Some((f * 1000.0) as i64 + 2000);
+            let fin = (f * 1000.0).ceil() as i64;
+            self.turn_end_ms = Some(self.turn_end_ms.map_or(fin, |cur| cur.min(fin)));
         }
     }
 
@@ -1461,6 +1701,8 @@ mod tests {
     fn extracts_custom_pi_session_and_agent_dirs_from_harness_and_settings() {
         let tmp = std::env::temp_dir().join(format!("zora-pi-cfg-{}", uuid::Uuid::new_v4()));
         let ws = tmp.join("ws");
+        let pi_agent = tmp.join("pi-agent");
+        let env_sess = tmp.join("env-sess");
         std::fs::create_dir_all(ws.join(".pi")).unwrap();
         std::fs::write(
             ws.join(".pi/settings.json"),
@@ -1473,26 +1715,126 @@ mod tests {
             extra_args: vec![
                 "--session-dir".into(),
                 "./custom-sessions".into(),
-                "--agent-dir=/tmp/pi-agent".into(),
+                format!("--agent-dir={}", pi_agent.display()),
             ],
             ..Harness::default()
         };
         // Explicit --session-dir flag wins over settings.json.
         let (sd, ad) = extract_pi_storage_dirs(&h, Some(ws.to_str().unwrap()));
         assert_eq!(sd, Some(ws.join("./custom-sessions")));
-        assert_eq!(ad, Some(PathBuf::from("/tmp/pi-agent")));
+        assert_eq!(ad, Some(pi_agent));
 
         // Env var wins over settings.json.
         h.extra_args.clear();
-        h.env
-            .insert("PI_CODING_AGENT_SESSION_DIR".into(), "/tmp/env-sess".into());
+        h.env.insert(
+            "PI_CODING_AGENT_SESSION_DIR".into(),
+            env_sess.to_string_lossy().into_owned(),
+        );
         let (sd2, _) = extract_pi_storage_dirs(&h, Some(ws.to_str().unwrap()));
-        assert_eq!(sd2, Some(PathBuf::from("/tmp/env-sess")));
+        assert_eq!(sd2, Some(env_sess));
 
         // Without flag or env, Pi's settings.json sessionDir is honored.
         h.env.clear();
         let (sd3, _) = extract_pi_storage_dirs(&h, Some(ws.to_str().unwrap()));
         assert_eq!(sd3, Some(ws.join("./from-settings")));
+        // Root workspace encodes to Pi's `----`.
+        assert_eq!(status::pi_workspace_folder("/").as_deref(), Some("----"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn replay_args_preserves_restrictions_and_strips_secrets() {
+        let spec = HarnessSpec {
+            id: "pi".into(),
+            kind: "pi".into(),
+            workspace: "/tmp".into(),
+            executable: "pi".into(),
+            args: vec![
+                "--append-system-prompt".into(),
+                "secret system".into(),
+                "--tools".into(),
+                "read".into(),
+                "--no-mcp".into(),
+                "--session-id".into(),
+                "sess-1".into(),
+                "--api-key".into(),
+                "sk-super-secret".into(),
+                "--model".into(),
+                "sonnet".into(),
+                "-p".into(),
+                "{prompt}".into(),
+            ],
+            env: vec![("PI_CODING_AGENT_DIR".into(), "/tmp/my-agent".into())],
+            answer: zora_core::harness::Answer::Stdout,
+            dry_run: false,
+            base: vec![],
+            system: vec![],
+        };
+        let raw = serialize_job_meta(&spec, "/tmp", true);
+        assert!(!raw.contains("sk-super-secret"), "{raw}");
+        assert!(!raw.contains("secret system"), "{raw}");
+        let meta: TraceMeta = serde_json::from_str(&raw).unwrap();
+        assert!(meta.read_only);
+        assert_eq!(
+            meta.replay_args,
+            vec!["--tools", "read", "--no-mcp", "--model", "sonnet"]
+        );
+        // Env-based PI_CODING_AGENT_DIR is preserved in storage metadata, NOT synthesized as a flag.
+        assert!(!meta.replay_args.iter().any(|a| a == "--agent-dir"));
+        assert_eq!(meta.pi_agent_dir.as_deref(), Some("/tmp/my-agent"));
+    }
+
+    #[test]
+    fn interactive_handoff_refuses_deleted_workspace_and_missing_meta() {
+        let tmp = std::env::temp_dir().join(format!("zora-ws-gone-{}", uuid::Uuid::new_v4()));
+        let missing_ws = tmp.join("deleted-checkout");
+        let row = CommandRow {
+            id: "job-1".into(),
+            captured_at: 100.0,
+            text: "hi".into(),
+            harness: "pi".into(),
+            status: "succeeded".into(),
+            exit_code: Some(0),
+            finished_at: Some(101.0),
+            summary: Some("ok".into()),
+            session_id: Some("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into()),
+            workspace: Some(missing_ws.to_string_lossy().into_owned()),
+            trace_meta: Some(
+                serde_json::to_string(&TraceMeta {
+                    kind: "pi".into(),
+                    executable: "pi".into(),
+                    read_only: false,
+                    replay_args: vec![],
+                    ..TraceMeta::default()
+                })
+                .unwrap(),
+            ),
+        };
+        let cfg = Config::default();
+        let info = resolve_job_context(&row, &cfg);
+        assert!(interactive_session_launch(&row, &info, &cfg).is_none());
+    }
+
+    #[test]
+    fn decode_utf8_streaming_handles_large_invalid_binary_linearly() {
+        let junk = vec![0xffu8; 64 * 1024];
+        let mut carry = Vec::new();
+        let out = decode_utf8_streaming(&mut carry, &junk, true);
+        assert_eq!(out.chars().count(), 64 * 1024);
+        assert!(carry.is_empty());
+    }
+
+    #[test]
+    fn session_reservation_prevents_concurrent_writers() {
+        let tmp = std::env::temp_dir().join(format!("zora-lock-{}", uuid::Uuid::new_v4()));
+        let locks = tmp.join("sessions");
+        let sid = "44444444-5555-4666-8777-888888888888";
+        assert!(!os::session_reserved(&locks, sid));
+        let guard = os::try_reserve_session(&locks, sid).unwrap();
+        assert!(os::session_reserved(&locks, sid));
+        assert!(os::try_reserve_session(&locks, sid).is_err());
+        drop(guard);
+        assert!(!os::session_reserved(&locks, sid));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

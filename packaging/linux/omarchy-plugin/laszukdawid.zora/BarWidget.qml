@@ -58,6 +58,9 @@ BarWidget {
   property int probeSeq: 0
   property int activeProbeSeq: 0
   property string activeProbeBin: ""
+  property int binGeneration: 0
+  property int commandsGen: 0
+  readonly property bool hasStoppingJobs: Object.keys(stoppingJobs).length > 0
   readonly property string zoradBin: (resolvedZoradBin !== "" && resolvedForConfig === configuredZoradBin)
     ? resolvedZoradBin
     : (configuredZoradBin !== ""
@@ -87,6 +90,7 @@ BarWidget {
     resolveZorad()
   }
   onConfiguredZoradBinChanged: {
+    root.binGeneration++
     root.resolveSeq++
     root.resolvedZoradBin = ""
     root.resolvedForConfig = ""
@@ -110,19 +114,23 @@ BarWidget {
     root.activeResolveSeq = root.resolveSeq
     root.activeResolveTarget = root.configuredZoradBin
     root.resolveRerunNeeded = false
-    // Use `realpath -m -s` so relative paths become absolute without dereferencing binary symlinks.
+    // Preserve symlink traversal: keep absolute paths verbatim (no lexical `..` collapsing
+    // across symlinks) and prepend `pwd -P` only for relative paths containing `/`.
     resolveProc.command = [
       "bash", "-c",
-      'pwd -P; ' +
+      'cwd=$(pwd -P); printf "%s\\n" "$cwd"; ' +
       'if [ -n "$1" ]; then ' +
         'p="$1"; ' +
         'case "$p" in "~") p="$HOME";; "~/"*) p="$HOME/${p#\\~/}";; esac; ' +
-        'if [[ "$p" == */* ]]; then realpath -m -s -- "$p" 2>/dev/null || printf "%s\\n" "$p"; ' +
-        'else command -v "$p" 2>/dev/null || printf "%s\\n" "$p"; fi; ' +
+        'case "$p" in ' +
+          '/*) printf "%s\\n" "$p" ;; ' +
+          '*/*) printf "%s/%s\\n" "$cwd" "${p#./}" ;; ' +
+          '*) command -v "$p" 2>/dev/null || printf "%s\\n" "$p" ;; ' +
+        'esac; ' +
         'exit 0; ' +
       'fi; ' +
       'for c in "$HOME/.local/bin/zorad" "$(command -v zorad 2>/dev/null)"; do ' +
-        '[ -n "$c" ] && [ -x "$c" ] && { realpath -m -s -- "$c" 2>/dev/null || printf "%s\\n" "$c"; exit 0; }; ' +
+        '[ -n "$c" ] && [ -x "$c" ] && { printf "%s\\n" "$c"; exit 0; }; ' +
       'done',
       "resolve-zorad",
       root.activeResolveTarget
@@ -259,12 +267,17 @@ BarWidget {
     if (parsed.ok) root.recentTranscript = parsed.items
   }
 
-  function refreshHistory() {
+  function refreshCommands() {
     if (!commandsProc.running) {
+      root.commandsGen = root.binGeneration
       commandsProc.command = zoradCmd(["commands", "--since", "24h", "--json"])
       commandsProc.running = true
     }
-    if (!transcriptProc.running) {
+  }
+
+  function refreshHistory() {
+    refreshCommands()
+    if (root.popupOpen && !transcriptProc.running) {
       transcriptProc.command = zoradCmd(["transcript", "--since", "1h", "--last", "15", "--json"])
       transcriptProc.running = true
     }
@@ -371,17 +384,11 @@ BarWidget {
     return true
   }
 
+  // IPC callers pass a full canonical job ID; let authoritative `zorad jobs cancel` decide
+  // whether the job is currently cancellable instead of rejecting based on stale popup cache.
   function cancelJobById(jobId) {
     var checked = Model.validateIpcJobId(jobId)
     if (!checked.ok) return checked.reason
-    for (var i = 0; i < root.recentResponses.length; i++) {
-      var item = root.recentResponses[i]
-      if (item && item.id === checked.id) {
-        if (!Model.isActiveStatus(item.status)) return "not_active"
-        if (item.status === "queued" && !root.queuedCancelAvailable) return "unsupported"
-        break
-      }
-    }
     enqueueCancel(checked.id)
     return "ok"
   }
@@ -473,22 +480,24 @@ BarWidget {
     }
   }
 
-  // Live refresh only while the popup is open (zero polling when closed).
+  // Live refresh while the popup is open, or briefly (commands-only) while confirming Stop requests.
   Timer {
     id: liveHistoryTimer
     interval: 2000
     repeat: true
-    running: root.popupOpen && !root.isPreview
-    onTriggered: root.refreshHistory()
+    running: (root.popupOpen || root.hasStoppingJobs) && !root.isPreview
+    onTriggered: root.popupOpen ? root.refreshHistory() : root.refreshCommands()
   }
 
-  // Quick follow-up refresh after stopping a job so the status flips promptly.
+  // Quick follow-up refresh after stopping a job so the status flips promptly (even if popup closed).
   Timer {
     id: quickRefreshTimer
     interval: 400
     repeat: false
     onTriggered: {
-      if (root.popupOpen && !root.isPreview) root.refreshHistory()
+      if (!root.isPreview && (root.popupOpen || root.hasStoppingJobs)) {
+        root.popupOpen ? root.refreshHistory() : root.refreshCommands()
+      }
     }
   }
 
@@ -497,8 +506,25 @@ BarWidget {
     id: stopConfirmTimer
     interval: 2000
     repeat: true
-    running: !root.isPreview && Object.keys(root.stoppingJobs).length > 0
+    running: !root.isPreview && root.hasStoppingJobs
     onTriggered: root.expireUnconfirmedStops()
+  }
+
+  // Bound a hung `zorad jobs cancel` subprocess so queued Stops never block indefinitely.
+  Timer {
+    id: cancelTimeoutTimer
+    interval: 10000
+    repeat: false
+    running: cancelProc.running
+    onTriggered: {
+      var timedOutId = root.activeCancelId
+      root.activeCancelId = ""
+      cancelProc.errText = ""
+      cancelProc.running = false
+      if (timedOutId !== "") root.setJobStopping(timedOutId, false)
+      root.lastError = strings.t("error.cancelTimeout")
+      root.pumpCancelQueue()
+    }
   }
 
   // Bounded retry if the status file or its parent directory didn't exist at startup.
@@ -541,7 +567,9 @@ BarWidget {
         }
         var stale = root.activeResolveSeq !== root.resolveSeq || root.activeResolveTarget !== root.configuredZoradBin
         if (!stale && lines.length > 1 && lines[1].trim().length > 0) {
-          root.resolvedZoradBin = lines[1].trim()
+          var nextBin = lines[1].trim()
+          if (root.resolvedZoradBin !== nextBin) root.binGeneration++
+          root.resolvedZoradBin = nextBin
           root.resolvedForConfig = root.activeResolveTarget
         }
         if (!stale) root.probeCapabilities()
@@ -632,8 +660,8 @@ BarWidget {
           ? strings.t("error.cancel").arg(Model.clampString(msg, 140))
           : strings.t("error.command").arg(code)
       } else {
-        if (root.popupOpen && !root.isPreview) {
-          root.refreshHistory()
+        if (!root.isPreview) {
+          root.popupOpen ? root.refreshHistory() : root.refreshCommands()
           quickRefreshTimer.restart()
         }
       }
@@ -658,7 +686,10 @@ BarWidget {
     running: false
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: root.applyCommands(text)
+      onStreamFinished: {
+        if (root.commandsGen !== root.binGeneration) return
+        root.applyCommands(text)
+      }
     }
   }
 

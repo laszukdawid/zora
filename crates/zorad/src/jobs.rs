@@ -622,6 +622,11 @@ pub fn traces_dir() -> std::path::PathBuf {
     crate::service::database_path().with_file_name("traces")
 }
 
+/// Private folder holding advisory session locks while an interactive Trace session is open.
+pub fn sessions_dir() -> std::path::PathBuf {
+    crate::service::database_path().with_file_name("sessions")
+}
+
 /// Path to the live stdout/stderr trace log for job `id`.
 pub fn trace_file(id: &str) -> Option<std::path::PathBuf> {
     marker_name(id).then(|| traces_dir().join(format!("{id}.log")))

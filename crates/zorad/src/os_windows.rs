@@ -754,14 +754,36 @@ pub fn reap_job(id: &str, _pgid: i32, _gate_start: i64, grace: Duration) -> bool
     }
 }
 
+const CANCEL_OWNER_FILE: &str = ".zora-cancel-markers";
+const CANCEL_OWNER_CONTENT: &[u8] = b"zora cancel markers v1\n";
+
 fn marker_present(marker: &std::path::Path) -> bool {
     std::fs::symlink_metadata(marker).is_ok_and(|m| m.file_type().is_file())
 }
 
 fn request_cancel_marker(marker: &std::path::Path) -> Result<(), String> {
+    use std::io::Write;
     let dir = marker.parent().ok_or("no marker folder")?;
-    zora_core::config::create_private_dir(dir)
-        .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    if let Some(store) = dir.parent() {
+        zora_core::config::create_private_dir(store)
+            .map_err(|e| format!("cannot create {}: {e}", store.display()))?;
+    }
+    match std::fs::create_dir(dir) {
+        Ok(()) => {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dir.join(CANCEL_OWNER_FILE))
+                .map_err(|e| format!("cannot mark {}: {e}", dir.display()))?;
+            f.write_all(CANCEL_OWNER_CONTENT)
+                .map_err(|e| format!("cannot mark {}: {e}", dir.display()))?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("cannot create {}: {e}", dir.display())),
+    }
+    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_dir()) {
+        return Err(format!("refused: {} is not a real folder", dir.display()));
+    }
     match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -860,8 +882,18 @@ pub fn prune_trace_logs(dir: &std::path::Path, live: &std::collections::HashSet<
     }
 }
 
-/// Removes stale queued-job cancel markers whose jobs are no longer live.
+/// Removes stale queued-job cancel markers from a `cancel/` folder Zora owns (refuses symlinks/junctions
+/// and unowned folders).
 pub fn prune_cancel_markers(dir: &std::path::Path, live: &std::collections::HashSet<String>) {
+    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_dir()) {
+        return;
+    }
+    let owner = dir.join(CANCEL_OWNER_FILE);
+    if !std::fs::symlink_metadata(&owner).is_ok_and(|m| m.file_type().is_file())
+        || std::fs::read(&owner).ok().as_deref() != Some(CANCEL_OWNER_CONTENT)
+    {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -879,6 +911,48 @@ pub fn prune_cancel_markers(dir: &std::path::Path, live: &std::collections::Hash
             let _ = std::fs::remove_file(&path);
         }
     }
+}
+
+/// Exclusive Windows kernel reservation held while an interactive `zorad jobs trace` session runs.
+pub struct SessionReservation(OwnedHandle);
+
+impl SessionReservation {
+    pub fn preserve_across_exec(&self) {}
+}
+
+fn session_lock_name(session_id: &str) -> String {
+    format!("Local\\zora-session-{session_id}")
+}
+
+pub fn try_reserve_session(
+    _dir: &std::path::Path,
+    session_id: &str,
+) -> Result<SessionReservation, String> {
+    if session_id.is_empty()
+        || !session_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err("invalid session id".into());
+    }
+    let name = wide(&session_lock_name(session_id));
+    // SAFETY: NUL-terminated name; manual-reset event exists only while the handle stays open.
+    let handle = unsafe {
+        let h = CreateEventW(std::ptr::null(), 1, 0, name.as_ptr());
+        let existed = GetLastError() == ERROR_ALREADY_EXISTS;
+        match owned(h) {
+            Some(h) if !existed => h,
+            _ => return Err("session is currently open interactively".into()),
+        }
+    };
+    Ok(SessionReservation(handle))
+}
+
+pub fn session_reserved(_dir: &std::path::Path, session_id: &str) -> bool {
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    let name = wide(&session_lock_name(session_id));
+    // SAFETY: NUL-terminated name.
+    owned(unsafe { OpenEventW(SYNCHRONIZE, 0, name.as_ptr()) }).is_some()
 }
 
 /// Asks the job's guard to cancel it, or marks a queued job for cancellation before its guard starts.

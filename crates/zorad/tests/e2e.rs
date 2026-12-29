@@ -2574,24 +2574,8 @@ fn jobs_trace_shows_failure_reason_even_with_trace_output_and_separates_shared_s
 
     let sess_id = "22222222-3333-4444-8555-666666666666";
     let sess_file = custom_sessions.join(format!("2026-12-28T23-00-00-000Z_{sess_id}.jsonl"));
-    // Turn 1 happened at 2020-01-01T00:00:00Z, turn 2 (the selected job) happens "now",
-    // and turn 3 happens far in the future.
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs_f64();
-    let jsonl = [
-        json!({"type":"message","timestamp":"2020-01-01T00:00:00.000Z","message":{"role":"assistant","content":[{"type":"text","text":"OLD_TURN_SECRET"}]}}),
-        json!({"type":"message","message":{"role":"assistant","timestamp":(now * 1000.0) as i64,"content":[{"type":"text","text":"CURRENT_TURN_OUTPUT"}]}}),
-        json!({"type":"message","timestamp":"2099-01-01T00:00:00.000Z","message":{"role":"assistant","content":[{"type":"text","text":"FUTURE_TURN_SECRET"}]}}),
-    ]
-    .iter()
-    .map(ToString::to_string)
-    .collect::<Vec<_>>()
-    .join("\n")
-        + "\n";
-    std::fs::write(&sess_file, jsonl).unwrap();
-
+    // Turn 1 happened at 2020-01-01T00:00:00Z, turn 2 (the selected job) happens between
+    // `record_command_with_meta` and `finish_command`, and turn 3 happens far in the future.
     let mut store = zora_core::store::Store::open(&env.db(), false).unwrap();
     store.record_command_with_meta(
         "77777777-aaaa-4bbb-8ccc-dddddddddddd",
@@ -2601,6 +2585,12 @@ fn jobs_trace_shows_failure_reason_even_with_trace_output_and_separates_shared_s
         Some(sess_id),
         Some(ws.to_str().unwrap()),
     );
+    std::thread::sleep(Duration::from_millis(5));
+    let mid_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    std::thread::sleep(Duration::from_millis(5));
     store.finish_command(
         "77777777-aaaa-4bbb-8ccc-dddddddddddd",
         "failed",
@@ -2608,6 +2598,18 @@ fn jobs_trace_shows_failure_reason_even_with_trace_output_and_separates_shared_s
         "timed out after 900s",
     );
     drop(store);
+
+    let jsonl = [
+        json!({"type":"message","timestamp":"2020-01-01T00:00:00.000Z","message":{"role":"assistant","content":[{"type":"text","text":"OLD_TURN_SECRET"}]}}),
+        json!({"type":"message","message":{"role":"assistant","timestamp":mid_ms,"content":[{"type":"text","text":"CURRENT_TURN_OUTPUT"}]}}),
+        json!({"type":"message","timestamp":"2099-01-01T00:00:00.000Z","message":{"role":"assistant","content":[{"type":"text","text":"FUTURE_TURN_SECRET"}]}}),
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n";
+    std::fs::write(&sess_file, jsonl).unwrap();
 
     let out = env
         .cmd()
