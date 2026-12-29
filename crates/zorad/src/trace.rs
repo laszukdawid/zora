@@ -11,9 +11,9 @@ use crate::{jobs, os, service, shell_path, status};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use zora_core::config::{Config, Harness, PATH_SEPARATOR, expand_tilde, home_dir};
-use zora_core::harness::{HarnessSpec, resolve_executable};
+use zora_core::harness::{HarnessSpec, resolve_command};
 use zora_core::store::{CommandRow, Store};
 
 const MAX_TOOL_RESULT_LINES: usize = 30;
@@ -30,15 +30,19 @@ pub struct TraceMeta {
     pub kind: String,
     pub executable: String,
     pub read_only: bool,
-    /// Non-secret restriction/model flags captured from the job's argv (secrets like `--api-key`
-    /// and non-interactive print/session flags are stripped).
+    /// True only when every CLI argument from the job was either a known non-interactive flag
+    /// or an allowlisted secret-free flag preserved in `replay_args`. When false, interactive
+    /// handoff is declined so unknown restrictions are never dropped and inline secrets are
+    /// never persisted to SQLite.
+    pub replay_safe: bool,
+    /// Allowlisted non-secret restriction/model flags captured from the job's argv.
     pub replay_args: Vec<String>,
     pub pi_session_dir: Option<String>,
     pub pi_agent_dir: Option<String>,
     pub claude_config_dir: Option<String>,
 }
 
-/// Captures non-secret storage paths and restriction flags from a submitted worker `HarnessSpec`.
+/// Captures non-secret storage paths and allowlisted restriction flags from a submitted worker `HarnessSpec`.
 pub fn serialize_job_meta(spec: &HarnessSpec, workspace: &str, read_only: bool) -> String {
     let ws = (!workspace.trim().is_empty()).then_some(workspace);
     let env_get = |k: &str| {
@@ -67,11 +71,13 @@ pub fn serialize_job_meta(spec: &HarnessSpec, workspace: &str, read_only: bool) 
         .or_else(|| std::env::var("CLAUDE_CONFIG_DIR").ok())
         .and_then(|v| resolve_dir_value(&v, ws));
 
+    let (replay_args, replay_safe) = extract_replay_args(&spec.kind, &spec.args);
     let meta = TraceMeta {
         kind: spec.kind.clone(),
         executable: spec.executable.clone(),
         read_only,
-        replay_args: extract_replay_args(&spec.kind, &spec.args),
+        replay_safe,
+        replay_args,
         pi_session_dir: pi_session_dir.map(|p| p.to_string_lossy().into_owned()),
         pi_agent_dir: pi_agent_dir.map(|p| p.to_string_lossy().into_owned()),
         claude_config_dir: claude_config_dir.map(|p| p.to_string_lossy().into_owned()),
@@ -79,43 +85,130 @@ pub fn serialize_job_meta(spec: &HarnessSpec, workspace: &str, read_only: bool) 
     serde_json::to_string(&meta).unwrap_or_default()
 }
 
-/// Extracts interactive-safe flags from a job's `args`: preserves tool/permission restrictions,
-/// model/thinking settings, and explicit storage flags, while stripping non-interactive flags,
-/// system prompts, session flags, `{prompt}`, and secrets (`--api-key`).
-fn extract_replay_args(kind: &str, args: &[String]) -> Vec<String> {
+/// Allowlists interactive-safe, secret-free flags from a job's `args`:
+/// - Strips known non-interactive, per-turn, session, and system-prompt flags.
+/// - Preserves only explicitly allowlisted restriction/model/storage flags.
+/// - Rejects any unrecognized or secret-bearing flag (such as `--settings`, `--mcp-config`,
+///   `--api-key`), returning `(Vec::new(), false)` so secrets are never written to SQLite and
+///   interactive launch falls back cleanly to the read-only trace viewer.
+fn extract_replay_args(kind: &str, args: &[String]) -> (Vec<String>, bool) {
     if !matches!(kind, "pi" | "claude") {
-        return Vec::new();
+        return (Vec::new(), false);
     }
-    const DROP_WITH_VALUE: [&str; 9] = [
+    const DROP_WITH_VALUE: [&str; 8] = [
         "--session-id",
         "--resume",
         "--session",
         "--output-format",
         "--append-system-prompt",
         "--system-prompt",
-        "--api-key",
         "--mode",
         "-r",
     ];
     const DROP_FLAG: [&str; 4] = ["-p", "--print", "-c", "--continue"];
+
+    const PI_BARE: [&str; 9] = [
+        "--no-mcp",
+        "--no-tools",
+        "--no-extensions",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--no-context-files",
+        "--offline",
+        "--no-session",
+        "--verbose",
+    ];
+    const PI_VALUE: [&str; 6] = [
+        "--tools",
+        "--model",
+        "--provider",
+        "--thinking",
+        "--session-dir",
+        "--agent-dir",
+    ];
+
+    const CLAUDE_BARE: [&str; 2] = ["--strict-mcp-config", "--verbose"];
+    const CLAUDE_VALUE: [&str; 8] = [
+        "--permission-mode",
+        "--model",
+        "--fallback-model",
+        "--effort",
+        "--max-turns",
+        "--add-dir",
+        "--agent",
+        "--betas",
+    ];
+    const CLAUDE_VARIADIC: [&str; 5] = [
+        "--allowedTools",
+        "--allowed-tools",
+        "--disallowedTools",
+        "--disallowed-tools",
+        "--tools",
+    ];
+
+    let (allow_bare, allow_value, allow_variadic): (&[&str], &[&str], &[&str]) = match kind {
+        "pi" => (&PI_BARE, &PI_VALUE, &[]),
+        "claude" => (&CLAUDE_BARE, &CLAUDE_VALUE, &CLAUDE_VARIADIC),
+        _ => return (Vec::new(), false),
+    };
+
     let mut out = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
         if a == "{prompt}" || DROP_FLAG.contains(&a.as_str()) {
+            i += 1;
             continue;
         }
         if DROP_WITH_VALUE.contains(&a.as_str()) {
-            let _ = it.next();
+            i = (i + 2).min(args.len());
             continue;
         }
-        if let Some((flag, _)) = a.split_once('=')
-            && DROP_WITH_VALUE.contains(&flag)
-        {
+        if let Some((flag, _)) = a.split_once('=') {
+            if DROP_WITH_VALUE.contains(&flag) {
+                i += 1;
+                continue;
+            }
+            if allow_value.contains(&flag) || allow_variadic.contains(&flag) {
+                out.push(a.clone());
+                i += 1;
+                continue;
+            }
+            return (Vec::new(), false);
+        }
+        if allow_bare.contains(&a.as_str()) {
+            out.push(a.clone());
+            i += 1;
             continue;
         }
-        out.push(a.clone());
+        if allow_value.contains(&a.as_str()) {
+            let Some(val) = args.get(i + 1) else {
+                return (Vec::new(), false);
+            };
+            out.push(a.clone());
+            out.push(val.clone());
+            i += 2;
+            continue;
+        }
+        if allow_variadic.contains(&a.as_str()) {
+            out.push(a.clone());
+            i += 1;
+            let mut count = 0;
+            while i < args.len() && !args[i].starts_with('-') && args[i] != "{prompt}" {
+                out.push(args[i].clone());
+                i += 1;
+                count += 1;
+            }
+            if count == 0 {
+                return (Vec::new(), false);
+            }
+            continue;
+        }
+        // Any unknown or potentially secret-bearing flag (e.g. `--settings`, `--mcp-config`, `--api-key`)
+        // is refused so it is never copied into SQLite and unknown restrictions are never dropped.
+        return (Vec::new(), false);
     }
-    out
+    (out, true)
 }
 
 pub fn run(config_path: Option<PathBuf>, rest: &[String]) -> i32 {
@@ -217,47 +310,27 @@ pub fn run(config_path: Option<PathBuf>, rest: &[String]) -> i32 {
     let mut state = StreamState::new(row.clone(), info.clone(), neighbors, color);
     let mut current_row = row;
     let mut pruned = false;
-    let mut last_db_check = Instant::now() - Duration::from_secs(1);
 
-    // Initial read of whatever trace exists already.
-    state.poll_once();
+    // Initial read of whatever trace exists already, refreshing DB bounds after reading JSONL so
+    // any completion or follow-up that wrote to the shared session file is already reflected.
+    state.poll_with_db(&db, &mut current_row, &mut pruned);
 
     if active || follow {
         let mut final_drain = false;
         loop {
             std::thread::sleep(POLL_INTERVAL);
-            state.poll_once();
-            if last_db_check.elapsed() >= Duration::from_millis(300) {
-                last_db_check = Instant::now();
-                if let Ok(store) = Store::open(&db, true) {
-                    match store.command_by_id(&current_row.id) {
-                        Ok(Some(updated)) => {
-                            state.update_turn_bounds(&updated);
-                            current_row = updated;
-                            if !is_active(&current_row.status) {
-                                if final_drain {
-                                    break;
-                                }
-                                final_drain = true;
-                            }
-                        }
-                        Ok(None) => {
-                            // Retention removed the record after completion; drain once and exit.
-                            pruned = true;
-                            if final_drain {
-                                break;
-                            }
-                            final_drain = true;
-                        }
-                        Err(_) => {}
-                    }
+            state.poll_with_db(&db, &mut current_row, &mut pruned);
+            if pruned || !is_active(&current_row.status) {
+                if final_drain {
+                    break;
                 }
+                final_drain = true;
             }
         }
     }
 
     // Drain any remaining bytes and flush partial UTF-8 sequences cleanly.
-    state.finish();
+    state.finish(&db, &mut current_row, &mut pruned);
     print_footer(
         &current_row,
         state.printed_any(),
@@ -556,9 +629,17 @@ fn try_prepare_interactive(
     Some((launch, reservation))
 }
 
+fn set_env_var(env: &mut Vec<(String, String)>, key: &str, val: String) {
+    if let Some((_, existing)) = env.iter_mut().find(|(k, _)| k == key) {
+        *existing = val;
+    } else {
+        env.push((key.to_string(), val));
+    }
+}
+
 /// Interactive agent launch spec for opening a finished session in its native TUI.
-/// Requires the recorded workspace directory to exist and recorded `TraceMeta` so original tool
-/// and permission restrictions (including read-only `answer me` turns) are always preserved.
+/// Requires the recorded workspace directory to exist and allowlisted `TraceMeta` (`replay_safe`)
+/// so original tool and permission restrictions (including read-only `answer me` turns) are always preserved.
 fn interactive_session_launch(
     row: &CommandRow,
     info: &JobContext,
@@ -569,9 +650,9 @@ fn interactive_session_launch(
         .workspace
         .as_deref()
         .filter(|w| Path::new(w).is_dir())?;
-    // Without persisted `TraceMeta` we cannot guarantee tool/permission restrictions are preserved;
-    // fall back to the read-only trace viewer instead of opening an unrestricted writable session.
-    let meta = info.recorded_meta.as_ref()?;
+    // Without persisted, allowlist-verified `TraceMeta` we cannot guarantee tool/permission
+    // restrictions are preserved; fall back to the read-only trace viewer.
+    let meta = info.recorded_meta.as_ref().filter(|m| m.replay_safe)?;
     match info.kind.as_str() {
         "pi" => {
             let session_path = status::pi_session_in(
@@ -581,10 +662,9 @@ fn interactive_session_launch(
                 info.pi_agent_dir.as_deref(),
             )?;
             let search_path = daemon_search_path(config);
-            let exe = resolve_executable(&info.executable, &search_path)?;
-            let mut argv = vec![exe];
-            // Replay original non-secret flags (preserving `--tools read --no-mcp`, `--session-dir`,
-            // `--agent-dir`, `--model`, etc. in their original CLI form; env overrides stay in env).
+            let mut argv = resolve_command(&info.executable, &search_path).ok()?;
+            // Replay original allowlisted non-secret flags (preserving `--tools read --no-mcp`,
+            // `--session-dir`, `--agent-dir`, `--model`, etc.).
             argv.extend(meta.replay_args.iter().cloned());
             if meta.read_only {
                 if !argv
@@ -599,18 +679,29 @@ fn interactive_session_launch(
             }
             argv.push("--session".to_string());
             argv.push(session_path.to_string_lossy().into_owned());
+            let mut env = info.env.clone();
+            if let Some(dir) = &info.pi_agent_dir
+                && !argv
+                    .iter()
+                    .any(|a| a == "--agent-dir" || a.starts_with("--agent-dir="))
+            {
+                set_env_var(
+                    &mut env,
+                    "PI_CODING_AGENT_DIR",
+                    dir.to_string_lossy().into_owned(),
+                );
+            }
             Some(InteractiveLaunch {
                 argv,
                 search_path,
-                env: info.env.clone(),
+                env,
             })
         }
         "claude" => {
             // Only hand off to `claude --resume` if Claude actually created a session file on disk.
             let _session_path = claude_session_in(session, ws, info.claude_config_dir.as_deref())?;
             let search_path = daemon_search_path(config);
-            let exe = resolve_executable(&info.executable, &search_path)?;
-            let mut argv = vec![exe];
+            let mut argv = resolve_command(&info.executable, &search_path).ok()?;
             argv.extend(meta.replay_args.iter().cloned());
             if meta.read_only
                 && !argv
@@ -621,10 +712,18 @@ fn interactive_session_launch(
             }
             argv.push("--resume".to_string());
             argv.push(session.to_string());
+            let mut env = info.env.clone();
+            if let Some(dir) = &info.claude_config_dir {
+                set_env_var(
+                    &mut env,
+                    "CLAUDE_CONFIG_DIR",
+                    dir.to_string_lossy().into_owned(),
+                );
+            }
             Some(InteractiveLaunch {
                 argv,
                 search_path,
-                env: info.env.clone(),
+                env,
             })
         }
         _ => None,
@@ -1004,12 +1103,43 @@ impl StreamState {
         }
     }
 
-    fn update_turn_bounds(&mut self, updated: &CommandRow) {
+    fn update_bounds(&mut self, updated: &CommandRow, neighbors: (Option<f64>, Option<f64>)) {
         if let Some(f) = updated.finished_at
             && f > 0.0
         {
             let fin = (f * 1000.0).ceil() as i64;
             self.turn_end_ms = Some(self.turn_end_ms.map_or(fin, |cur| cur.min(fin)));
+        }
+        if let Some(next) = neighbors.1
+            && next > 0.0
+        {
+            let next_ms = (next * 1000.0).floor() as i64;
+            self.turn_end_ms = Some(self.turn_end_ms.map_or(next_ms, |cur| cur.min(next_ms)));
+        }
+    }
+
+    fn refresh_db_bounds(&mut self, db: &Path, current_row: &mut CommandRow, pruned: &mut bool) {
+        let Ok(store) = Store::open(db, true) else {
+            return;
+        };
+        match store.command_by_id(&current_row.id) {
+            Ok(Some(updated)) => {
+                let neighbors = updated
+                    .session_id
+                    .as_deref()
+                    .and_then(|sid| {
+                        store
+                            .session_neighbor_bounds(sid, &updated.id, updated.captured_at)
+                            .ok()
+                    })
+                    .unwrap_or((None, None));
+                self.update_bounds(&updated, neighbors);
+                *current_row = updated;
+            }
+            Ok(None) => {
+                *pruned = true;
+            }
+            Err(_) => {}
         }
     }
 
@@ -1043,19 +1173,24 @@ impl StreamState {
         };
     }
 
-    fn poll_once(&mut self) {
+    /// Reads newly appended JSONL lines FIRST, then refreshes DB turn/neighbor bounds BEFORE
+    /// rendering them so follow-up turns on the same session can never leak into this turn's view.
+    fn poll_with_db(&mut self, db: &Path, current_row: &mut CommandRow, pruned: &mut bool) {
         self.resolve_jsonl();
         if self.jsonl_path.is_some() {
-            self.poll_jsonl();
+            let lines = self.read_new_jsonl_lines();
+            self.refresh_db_bounds(db, current_row, pruned);
+            self.render_jsonl_lines(&lines);
             // Keep streaming stderr diagnostics alongside JSONL so warnings/errors are never hidden.
             self.poll_stderr_log(false);
         } else {
+            self.refresh_db_bounds(db, current_row, pruned);
             self.poll_raw_log(false);
         }
     }
 
-    fn finish(&mut self) {
-        self.poll_once();
+    fn finish(&mut self, db: &Path, current_row: &mut CommandRow, pruned: &mut bool) {
+        self.poll_with_db(db, current_row, pruned);
         if self.jsonl_path.is_some() {
             self.poll_stderr_log(true);
         }
@@ -1141,24 +1276,25 @@ impl StreamState {
         false
     }
 
-    /// Streams JSONL in bounded 64 KiB chunks in O(N) time without shifting the buffer per line.
-    fn poll_jsonl(&mut self) {
+    /// Streams JSONL in bounded 64 KiB chunks in O(N) time without shifting the buffer per line,
+    /// returning complete raw lines so callers can refresh DB bounds before rendering.
+    fn read_new_jsonl_lines(&mut self) -> Vec<Vec<u8>> {
         let Some(path) = self.jsonl_path.clone() else {
-            return;
+            return Vec::new();
         };
         let Ok(meta) = std::fs::metadata(&path) else {
-            return;
+            return Vec::new();
         };
         if !meta.is_file() || meta.len() <= self.jsonl_offset {
-            return;
+            return Vec::new();
         }
         let Ok(mut f) = std::fs::File::open(&path) else {
-            return;
+            return Vec::new();
         };
         if f.seek(SeekFrom::Start(self.jsonl_offset)).is_err() {
-            return;
+            return Vec::new();
         }
-        let mut flushed_any = false;
+        let mut lines = Vec::new();
         let mut chunk = [0u8; 64 * 1024];
         loop {
             let n = match f.read(&mut chunk) {
@@ -1171,20 +1307,25 @@ impl StreamState {
             while let Some(rel_nl) = data[pos..].iter().position(|&b| b == b'\n') {
                 let end = pos + rel_nl;
                 if self.jsonl_partial.is_empty() {
-                    if self.process_jsonl_line(&data[pos..end]) {
-                        flushed_any = true;
-                    }
+                    lines.push(data[pos..end].to_vec());
                 } else {
                     self.jsonl_partial.extend_from_slice(&data[pos..end]);
-                    let completed = std::mem::take(&mut self.jsonl_partial);
-                    if self.process_jsonl_line(&completed) {
-                        flushed_any = true;
-                    }
+                    lines.push(std::mem::take(&mut self.jsonl_partial));
                 }
                 pos = end + 1;
             }
             if pos < data.len() {
                 self.jsonl_partial.extend_from_slice(&data[pos..]);
+            }
+        }
+        lines
+    }
+
+    fn render_jsonl_lines(&mut self, lines: &[Vec<u8>]) {
+        let mut flushed_any = false;
+        for line in lines {
+            if self.process_jsonl_line(line) {
+                flushed_any = true;
             }
         }
         if flushed_any {
@@ -1743,8 +1884,8 @@ mod tests {
     }
 
     #[test]
-    fn replay_args_preserves_restrictions_and_strips_secrets() {
-        let spec = HarnessSpec {
+    fn replay_args_allowlists_safe_flags_and_rejects_secrets_or_unknown_flags() {
+        let pi_spec = HarnessSpec {
             id: "pi".into(),
             kind: "pi".into(),
             workspace: "/tmp".into(),
@@ -1757,10 +1898,10 @@ mod tests {
                 "--no-mcp".into(),
                 "--session-id".into(),
                 "sess-1".into(),
-                "--api-key".into(),
-                "sk-super-secret".into(),
                 "--model".into(),
                 "sonnet".into(),
+                "--thinking".into(),
+                "high".into(),
                 "-p".into(),
                 "{prompt}".into(),
             ],
@@ -1770,18 +1911,162 @@ mod tests {
             base: vec![],
             system: vec![],
         };
-        let raw = serialize_job_meta(&spec, "/tmp", true);
-        assert!(!raw.contains("sk-super-secret"), "{raw}");
+        let raw = serialize_job_meta(&pi_spec, "/tmp", true);
         assert!(!raw.contains("secret system"), "{raw}");
         let meta: TraceMeta = serde_json::from_str(&raw).unwrap();
         assert!(meta.read_only);
+        assert!(meta.replay_safe);
         assert_eq!(
             meta.replay_args,
-            vec!["--tools", "read", "--no-mcp", "--model", "sonnet"]
+            vec![
+                "--tools",
+                "read",
+                "--no-mcp",
+                "--model",
+                "sonnet",
+                "--thinking",
+                "high"
+            ]
         );
         // Env-based PI_CODING_AGENT_DIR is preserved in storage metadata, NOT synthesized as a flag.
         assert!(!meta.replay_args.iter().any(|a| a == "--agent-dir"));
         assert_eq!(meta.pi_agent_dir.as_deref(), Some("/tmp/my-agent"));
+
+        // Claude variadic `--allowedTools` and `--permission-mode` are allowlisted cleanly.
+        let claude_spec = HarnessSpec {
+            id: "claude".into(),
+            kind: "claude".into(),
+            workspace: "/tmp".into(),
+            executable: "claude".into(),
+            args: vec![
+                "--append-system-prompt".into(),
+                "prompt".into(),
+                "--session-id".into(),
+                "sess-2".into(),
+                "-p".into(),
+                "{prompt}".into(),
+                "--output-format".into(),
+                "text".into(),
+                "--permission-mode".into(),
+                "acceptEdits".into(),
+                "--allowedTools".into(),
+                "Read".into(),
+                "Bash".into(),
+            ],
+            env: vec![],
+            answer: zora_core::harness::Answer::Claude,
+            dry_run: false,
+            base: vec![],
+            system: vec![],
+        };
+        let claude_meta: TraceMeta =
+            serde_json::from_str(&serialize_job_meta(&claude_spec, "/tmp", false)).unwrap();
+        assert!(claude_meta.replay_safe);
+        assert_eq!(
+            claude_meta.replay_args,
+            vec![
+                "--permission-mode",
+                "acceptEdits",
+                "--allowedTools",
+                "Read",
+                "Bash"
+            ]
+        );
+
+        // Secret-bearing or unknown flags (`--settings`, `--mcp-config`, `--api-key`) are NEVER
+        // persisted into SQLite and disable interactive replay (`replay_safe == false`).
+        for bad_args in [
+            vec![
+                "--settings",
+                r#"{"env":{"TOKEN":"topsecret"}}"#,
+                "-p",
+                "{prompt}",
+            ],
+            vec![
+                "--mcp-config",
+                r#"{"headers":{"Authorization":"Bearer secret"}}"#,
+                "-p",
+                "{prompt}",
+            ],
+            vec!["--api-key", "sk-super-secret", "-p", "{prompt}"],
+        ] {
+            let mut spec = claude_spec.clone();
+            spec.args = bad_args.into_iter().map(String::from).collect();
+            let serialized = serialize_job_meta(&spec, "/tmp", false);
+            assert!(!serialized.contains("topsecret"), "{serialized}");
+            assert!(!serialized.contains("Bearer secret"), "{serialized}");
+            assert!(!serialized.contains("sk-super-secret"), "{serialized}");
+            let parsed: TraceMeta = serde_json::from_str(&serialized).unwrap();
+            assert!(!parsed.replay_safe);
+            assert!(parsed.replay_args.is_empty());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_interactive_launch_passes_recorded_config_dir_and_respects_replay_safe() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = std::env::temp_dir().join(format!("zora-claude-env-{}", uuid::Uuid::new_v4()));
+        let ws = tmp.join("ws");
+        let cfg_dir = tmp.join("recorded-claude-cfg");
+        let bin_dir = tmp.join("bin");
+        let fake_claude = bin_dir.join("claude");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(&fake_claude, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let session = "55555555-6666-4777-8888-999999999999";
+        let sess_file = cfg_dir
+            .join("projects")
+            .join("project-fixture")
+            .join(format!("{session}.jsonl"));
+        std::fs::create_dir_all(sess_file.parent().unwrap()).unwrap();
+        std::fs::write(&sess_file, "{}\n").unwrap();
+
+        let make_row = |replay_safe: bool| CommandRow {
+            id: "job-claude".into(),
+            captured_at: 100.0,
+            text: "hi".into(),
+            harness: "claude".into(),
+            status: "succeeded".into(),
+            exit_code: Some(0),
+            finished_at: Some(101.0),
+            summary: Some("ok".into()),
+            session_id: Some(session.into()),
+            workspace: Some(ws.to_string_lossy().into_owned()),
+            trace_meta: Some(
+                serde_json::to_string(&TraceMeta {
+                    kind: "claude".into(),
+                    executable: fake_claude.to_string_lossy().into_owned(),
+                    read_only: false,
+                    replay_safe,
+                    replay_args: vec!["--permission-mode".into(), "acceptEdits".into()],
+                    pi_session_dir: None,
+                    pi_agent_dir: None,
+                    claude_config_dir: Some(cfg_dir.to_string_lossy().into_owned()),
+                })
+                .unwrap(),
+            ),
+        };
+
+        let cfg = Config::default();
+        let unsafe_row = make_row(false);
+        let unsafe_info = resolve_job_context(&unsafe_row, &cfg);
+        assert!(interactive_session_launch(&unsafe_row, &unsafe_info, &cfg).is_none());
+
+        let safe_row = make_row(true);
+        let safe_info = resolve_job_context(&safe_row, &cfg);
+        let launch = interactive_session_launch(&safe_row, &safe_info, &cfg).unwrap();
+        assert!(
+            launch
+                .env
+                .iter()
+                .any(|(k, v)| k == "CLAUDE_CONFIG_DIR" && v == cfg_dir.to_str().unwrap()),
+            "expected recorded CLAUDE_CONFIG_DIR in child env: {:?}",
+            launch.env
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -1804,6 +2089,7 @@ mod tests {
                     kind: "pi".into(),
                     executable: "pi".into(),
                     read_only: false,
+                    replay_safe: true,
                     replay_args: vec![],
                     ..TraceMeta::default()
                 })
@@ -1829,12 +2115,13 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("zora-lock-{}", uuid::Uuid::new_v4()));
         let locks = tmp.join("sessions");
         let sid = "44444444-5555-4666-8777-888888888888";
-        assert!(!os::session_reserved(&locks, sid));
         let guard = os::try_reserve_session(&locks, sid).unwrap();
-        assert!(os::session_reserved(&locks, sid));
-        assert!(os::try_reserve_session(&locks, sid).is_err());
+        assert_eq!(
+            os::try_reserve_session(&locks, sid).err(),
+            Some(os::ReserveError::Busy)
+        );
         drop(guard);
-        assert!(!os::session_reserved(&locks, sid));
+        assert!(os::try_reserve_session(&locks, sid).is_ok());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

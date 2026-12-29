@@ -312,3 +312,41 @@ test("capability gating and IPC full-ID validation prevent unsupported or ambigu
     id: "",
   });
 });
+
+test("parseCommands tracks activeIds beyond the 10-row view and reconcileStoppingJobs keeps them", () => {
+  const commands = [
+    { id: "old-queued-1", text: "older queued", harness: "pi", status: "queued" },
+  ];
+  for (let i = 0; i < 12; i++) {
+    commands.push({
+      id: `done-${i}`,
+      text: `finished ${i}`,
+      harness: "pi",
+      status: "succeeded",
+    });
+  }
+  const parsed = Model.parseCommands(JSON.stringify({ commands }));
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.items.length, 10);
+  // `old-queued-1` is outside the 10 newest visible rows, yet still tracked as active.
+  assert.equal(parsed.activeIds["old-queued-1"], true);
+  assert.equal(parsed.activeIds["done-0"], undefined);
+
+  const reconciled = Model.reconcileStoppingJobs(
+    {
+      "old-queued-1": 1000,
+      "done-0": 1000,
+      "in-flight-id": 1000,
+      "pending-id": 1000,
+    },
+    parsed.activeIds,
+    "in-flight-id",
+    ["pending-id"]
+  );
+  assert.equal(reconciled.changed, true);
+  assert.deepEqual(reconciled.next, {
+    "old-queued-1": 1000,
+    "in-flight-id": 1000,
+    "pending-id": 1000,
+  });
+});

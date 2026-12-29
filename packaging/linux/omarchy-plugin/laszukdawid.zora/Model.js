@@ -155,8 +155,14 @@ function parseStatus(raw) {
 }
 
 function parseCommands(raw, formatTimeFn) {
+  var empty = {
+    ok: false,
+    items: [],
+    activeIds: {},
+    capabilities: { known: false, trace: false, queuedCancel: false }
+  }
   if (typeof raw !== "string" || raw.length === 0 || raw.length > MAX_COMMANDS_BYTES) {
-    return { ok: false, items: [], capabilities: { known: false, trace: false, queuedCancel: false } }
+    return empty
   }
   var fmt = typeof formatTimeFn === "function" ? formatTimeFn : function() { return "" }
   try {
@@ -169,6 +175,18 @@ function parseCommands(raw, formatTimeFn) {
           queuedCancel: data.capabilities.queuedCancel === true
         }
       : { known: false, trace: false, queuedCancel: false }
+    var activeIds = {}
+    var activeCount = 0
+    for (var j = 0; j < list.length; j++) {
+      var row = list[j]
+      if (!row || typeof row !== "object") continue
+      var rowStatus = clampString(row.status || "", 24)
+      var rowId = clampString(String(row.id || "").trim(), 80)
+      if (isActiveStatus(rowStatus) && validJobId(rowId) && activeCount < 1024) {
+        if (!activeIds[rowId]) activeCount++
+        activeIds[rowId] = true
+      }
+    }
     var out = []
     var start = Math.max(0, list.length - MAX_COMMANDS)
     for (var i = list.length - 1; i >= start; i--) {
@@ -187,10 +205,30 @@ function parseCommands(raw, formatTimeFn) {
         workspace: clampString(String(c.workspace || "").trim(), 240)
       })
     }
-    return { ok: true, items: out, capabilities: caps }
+    return { ok: true, items: out, activeIds: activeIds, capabilities: caps }
   } catch (e) {
-    return { ok: false, items: [], capabilities: { known: false, trace: false, queuedCancel: false } }
+    return empty
   }
+}
+
+// Keep a stop tracked while its CLI request is still queued/running or while the full
+// `commands --json` payload still reports the job as active (even if outside the 10-row view).
+function reconcileStoppingJobs(stoppingJobs, activeIds, activeCancelId, pendingCancels) {
+  var next = {}
+  var changed = false
+  var active = activeIds && typeof activeIds === "object" ? activeIds : {}
+  var pending = Array.isArray(pendingCancels) ? pendingCancels : []
+  var src = stoppingJobs && typeof stoppingJobs === "object" ? stoppingJobs : {}
+  for (var key in src) {
+    if (!src[key]) continue
+    var inFlight = key === activeCancelId || pending.indexOf(key) >= 0
+    if (inFlight || active[key] === true) {
+      next[key] = src[key]
+    } else {
+      changed = true
+    }
+  }
+  return { next: next, changed: changed }
 }
 
 function parseTranscript(raw, formatTimeFn) {
@@ -300,6 +338,7 @@ if (typeof module !== "undefined") {
     defaultStatus: defaultStatus,
     parseStatus: parseStatus,
     parseCommands: parseCommands,
+    reconcileStoppingJobs: reconcileStoppingJobs,
     parseTranscript: parseTranscript,
     parseSettingsProblems: parseSettingsProblems,
     buildZoradCommand: buildZoradCommand,

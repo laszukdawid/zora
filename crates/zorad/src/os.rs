@@ -783,28 +783,45 @@ fn valid_lock_id(session_id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+/// Why `try_reserve_session` could not reserve a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReserveError {
+    /// Another process (interactive Trace or daemon admission) holds the reservation.
+    Busy,
+    /// Filesystem or validation error while opening the lock file.
+    Io(String),
+}
+
 /// Tries to reserve `session_id` exclusively without blocking.
-pub fn try_reserve_session(dir: &Path, session_id: &str) -> Result<SessionReservation, String> {
+pub fn try_reserve_session(
+    dir: &Path,
+    session_id: &str,
+) -> Result<SessionReservation, ReserveError> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
     if !valid_lock_id(session_id) {
-        return Err("invalid session id".into());
+        return Err(ReserveError::Io("invalid session id".into()));
     }
     if let Some(parent) = dir.parent() {
         zora_core::config::create_private_dir(parent)
-            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+            .map_err(|e| ReserveError::Io(format!("cannot create {}: {e}", parent.display())))?;
     }
     match std::fs::DirBuilder::new().mode(0o700).create(dir) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(format!("cannot create {}: {e}", dir.display())),
+        Err(e) => {
+            return Err(ReserveError::Io(format!(
+                "cannot create {}: {e}",
+                dir.display()
+            )));
+        }
     }
     match std::fs::symlink_metadata(dir) {
         Ok(m) if m.file_type().is_dir() && m.permissions().mode() & 0o077 == 0 => {}
         _ => {
-            return Err(format!(
+            return Err(ReserveError::Io(format!(
                 "refused: {} is not a private folder",
                 dir.display()
-            ));
+            )));
         }
     }
     let path = dir.join(format!("{session_id}.lock"));
@@ -812,36 +829,22 @@ pub fn try_reserve_session(dir: &Path, session_id: &str) -> Result<SessionReserv
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(&path)
-        .map_err(|e| format!("cannot open session lock: {e}"))?;
+        .map_err(|e| ReserveError::Io(format!("cannot open session lock: {e}")))?;
     let fd: OwnedFd = file.into();
     // SAFETY: valid owned file descriptor.
     let rc = unsafe { libc::flock(fd.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc != 0 {
-        return Err("session is currently open interactively".into());
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            return Err(ReserveError::Busy);
+        }
+        return Err(ReserveError::Io(format!("cannot lock session: {err}")));
     }
     Ok(SessionReservation(fd))
-}
-
-/// Whether an interactive Trace session currently holds the advisory lock on `session_id`.
-pub fn session_reserved(dir: &Path, session_id: &str) -> bool {
-    use std::os::unix::fs::OpenOptionsExt;
-    if !valid_lock_id(session_id) {
-        return false;
-    }
-    let path = dir.join(format!("{session_id}.lock"));
-    let Ok(file) = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)
-    else {
-        return false;
-    };
-    // SAFETY: valid file descriptor.
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK)
 }
 
 /// Removes markers of jobs that are not `live`, from a folder Zora made: opened without following links

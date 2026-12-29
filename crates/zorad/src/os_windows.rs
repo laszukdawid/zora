@@ -924,35 +924,38 @@ fn session_lock_name(session_id: &str) -> String {
     format!("Local\\zora-session-{session_id}")
 }
 
+/// Why `try_reserve_session` could not reserve a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReserveError {
+    /// Another process (interactive Trace or daemon admission) holds the reservation.
+    Busy,
+    /// Kernel or validation error while opening the reservation event.
+    Io(String),
+}
+
 pub fn try_reserve_session(
     _dir: &std::path::Path,
     session_id: &str,
-) -> Result<SessionReservation, String> {
+) -> Result<SessionReservation, ReserveError> {
     if session_id.is_empty()
         || !session_id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
-        return Err("invalid session id".into());
+        return Err(ReserveError::Io("invalid session id".into()));
     }
     let name = wide(&session_lock_name(session_id));
     // SAFETY: NUL-terminated name; manual-reset event exists only while the handle stays open.
     let handle = unsafe {
         let h = CreateEventW(std::ptr::null(), 1, 0, name.as_ptr());
-        let existed = GetLastError() == ERROR_ALREADY_EXISTS;
+        let err = GetLastError();
         match owned(h) {
-            Some(h) if !existed => h,
-            _ => return Err("session is currently open interactively".into()),
+            Some(h) if err != ERROR_ALREADY_EXISTS => h,
+            Some(_) => return Err(ReserveError::Busy),
+            None => return Err(ReserveError::Io(format!("CreateEventW failed ({err})"))),
         }
     };
     Ok(SessionReservation(handle))
-}
-
-pub fn session_reserved(_dir: &std::path::Path, session_id: &str) -> bool {
-    const SYNCHRONIZE: u32 = 0x0010_0000;
-    let name = wide(&session_lock_name(session_id));
-    // SAFETY: NUL-terminated name.
-    owned(unsafe { OpenEventW(SYNCHRONIZE, 0, name.as_ptr()) }).is_some()
 }
 
 /// Asks the job's guard to cancel it, or marks a queued job for cancellation before its guard starts.

@@ -34,6 +34,7 @@ BarWidget {
   property var stoppingJobs: ({})
   property var pendingCancels: []
   property string activeCancelId: ""
+  property bool cancelTimedOut: false
   property bool supportsTrace: false
   property bool supportsQueuedCancel: false
   readonly property bool traceAvailable: isPreview || supportsTrace
@@ -58,6 +59,7 @@ BarWidget {
   property int probeSeq: 0
   property int activeProbeSeq: 0
   property string activeProbeBin: ""
+  property bool probeRerunNeeded: false
   property int binGeneration: 0
   property int commandsGen: 0
   readonly property bool hasStoppingJobs: Object.keys(stoppingJobs).length > 0
@@ -140,7 +142,11 @@ BarWidget {
 
   function probeCapabilities() {
     if (isPreview || root.zoradBin === "") return
-    if (probeProc.running) return
+    if (probeProc.running) {
+      root.probeRerunNeeded = true
+      return
+    }
+    root.probeRerunNeeded = false
     root.probeSeq++
     root.activeProbeSeq = root.probeSeq
     root.activeProbeBin = root.zoradBin
@@ -243,23 +249,15 @@ BarWidget {
       root.supportsQueuedCancel = parsed.capabilities.queuedCancel
     }
     root.recentResponses = parsed.items
-    // Clear stopping flags once a job leaves active state or disappears from recent results.
-    var activeIds = {}
-    for (var i = 0; i < parsed.items.length; i++) {
-      if (Model.isActiveStatus(parsed.items[i].status) && parsed.items[i].id !== "") {
-        activeIds[parsed.items[i].id] = true
-      }
-    }
-    var changed = false
-    var next = {}
-    for (var key in root.stoppingJobs) {
-      if (root.stoppingJobs[key] && activeIds[key]) {
-        next[key] = root.stoppingJobs[key]
-      } else if (root.stoppingJobs[key]) {
-        changed = true
-      }
-    }
-    if (changed) root.stoppingJobs = next
+    // Reconcile against all active jobs in the full commands payload (not just the 10 visible rows),
+    // keeping in-flight and queued CLI cancel requests tracked until zorad reports them terminal.
+    var reconciled = Model.reconcileStoppingJobs(
+      root.stoppingJobs,
+      parsed.activeIds,
+      root.activeCancelId,
+      root.pendingCancels
+    )
+    if (reconciled.changed) root.stoppingJobs = reconciled.next
   }
 
   function applyTranscript(raw) {
@@ -370,9 +368,12 @@ BarWidget {
       return
     }
     root.activeCancelId = nextId
+    root.cancelTimedOut = false
     cancelProc.errText = ""
     cancelProc.command = cmd
     cancelProc.running = true
+    cancelKillTimer.stop()
+    cancelTimeoutTimer.restart()
   }
 
   function enqueueCancel(id) {
@@ -510,20 +511,41 @@ BarWidget {
     onTriggered: root.expireUnconfirmedStops()
   }
 
-  // Bound a hung `zorad jobs cancel` subprocess so queued Stops never block indefinitely.
+  // Bound a hung `zorad jobs cancel` subprocess (explicitly restarted per subprocess) so
+  // consecutive cancels each get a full budget and hung wrappers escalate to SIGKILL.
   Timer {
     id: cancelTimeoutTimer
     interval: 10000
     repeat: false
-    running: cancelProc.running
+    running: false
     onTriggered: {
       var timedOutId = root.activeCancelId
       root.activeCancelId = ""
+      root.cancelTimedOut = true
       cancelProc.errText = ""
-      cancelProc.running = false
       if (timedOutId !== "") root.setJobStopping(timedOutId, false)
       root.lastError = strings.t("error.cancelTimeout")
-      root.pumpCancelQueue()
+      if (cancelProc.running) {
+        cancelProc.signal(15)
+        cancelKillTimer.restart()
+      } else {
+        root.cancelTimedOut = false
+        root.pumpCancelQueue()
+      }
+    }
+  }
+
+  // Force-kill a cancel subprocess that ignored SIGTERM so the cancel queue never stalls.
+  Timer {
+    id: cancelKillTimer
+    interval: 2000
+    repeat: false
+    running: false
+    onTriggered: {
+      if (cancelProc.running) {
+        cancelProc.signal(9)
+        cancelProc.running = false
+      }
     }
   }
 
@@ -597,7 +619,8 @@ BarWidget {
       }
     }
     onRunningChanged: {
-      if (!running && !root.isPreview && root.zoradBin !== "" && root.activeProbeBin !== root.zoradBin) {
+      if (!running && !root.isPreview && root.zoradBin !== "" &&
+          (root.probeRerunNeeded || root.activeProbeSeq !== root.probeSeq || root.activeProbeBin !== root.zoradBin)) {
         root.probeCapabilities()
       }
     }
@@ -650,32 +673,46 @@ BarWidget {
       onStreamFinished: cancelProc.errText = String(text || "").trim()
     }
     onExited: function(code) {
+      cancelTimeoutTimer.stop()
+      cancelKillTimer.stop()
+      var wasTimedOut = root.cancelTimedOut
+      root.cancelTimedOut = false
       var id = root.activeCancelId
       root.activeCancelId = ""
       var msg = cancelProc.errText
       cancelProc.errText = ""
-      if (code !== 0) {
-        if (id !== "") root.setJobStopping(id, false)
-        root.lastError = msg !== ""
-          ? strings.t("error.cancel").arg(Model.clampString(msg, 140))
-          : strings.t("error.command").arg(code)
-      } else {
-        if (!root.isPreview) {
-          root.popupOpen ? root.refreshHistory() : root.refreshCommands()
-          quickRefreshTimer.restart()
+      if (!wasTimedOut) {
+        if (code !== 0) {
+          if (id !== "") root.setJobStopping(id, false)
+          root.lastError = msg !== ""
+            ? strings.t("error.cancel").arg(Model.clampString(msg, 140))
+            : strings.t("error.command").arg(code)
+        } else {
+          // Start the 15s confirmation window from CLI acceptance, not from enqueue time.
+          if (id !== "") root.setJobStopping(id, true)
+          if (!root.isPreview) {
+            root.popupOpen ? root.refreshHistory() : root.refreshCommands()
+            quickRefreshTimer.restart()
+          }
         }
       }
       root.pumpCancelQueue()
     }
     onRunningChanged: {
-      // If the binary is missing or not executable, Process flips running=false
-      // without emitting exited; clear the stuck stopping state and drain the queue.
-      if (!running && root.activeCancelId !== "") {
-        var failedId = root.activeCancelId
-        root.activeCancelId = ""
-        cancelProc.errText = ""
-        root.setJobStopping(failedId, false)
-        root.lastError = strings.t("error.cancelStart")
+      if (!running) {
+        cancelTimeoutTimer.stop()
+        cancelKillTimer.stop()
+        if (root.cancelTimedOut) {
+          root.cancelTimedOut = false
+        } else if (root.activeCancelId !== "") {
+          // If the binary is missing or not executable, Process flips running=false
+          // without emitting exited; clear the stuck stopping state and drain the queue.
+          var failedId = root.activeCancelId
+          root.activeCancelId = ""
+          cancelProc.errText = ""
+          root.setJobStopping(failedId, false)
+          root.lastError = strings.t("error.cancelStart")
+        }
         root.pumpCancelQueue()
       }
     }

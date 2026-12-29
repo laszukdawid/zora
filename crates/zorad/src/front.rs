@@ -705,23 +705,37 @@ impl Front {
         }
         // The agent is chosen before anything is recorded, so history and the workspace lock see it.
         let routed = self.router.dispatch(&cmd);
-        if routed.resume
-            && crate::os::session_reserved(&crate::jobs::sessions_dir(), &routed.session)
-        {
-            eprintln!(
-                "[zorad] held id={}: session {} is open interactively",
-                cmd.id, routed.session
-            );
-            store.send_terminal(|_| {});
-            let window = self.window_after(&cmd);
-            self.reply(
-                false,
-                "That session is open interactively. Close it first or start a new request.",
-                window,
-                notify,
-            );
-            return;
-        }
+        // Reserve the session across DB admission so an interactive `zorad jobs trace` cannot
+        // observe an idle session between this check and the queued row commit.
+        let session_guard = if routed.resume {
+            match crate::os::try_reserve_session(&crate::jobs::sessions_dir(), &routed.session) {
+                Ok(guard) => Some(guard),
+                Err(crate::os::ReserveError::Busy) => {
+                    eprintln!(
+                        "[zorad] held id={}: session {} is open interactively",
+                        cmd.id, routed.session
+                    );
+                    store.send_terminal(|_| {});
+                    let window = self.window_after(&cmd);
+                    self.reply(
+                        false,
+                        "That session is open interactively. Close it first or start a new request.",
+                        window,
+                        notify,
+                    );
+                    return;
+                }
+                Err(crate::os::ReserveError::Io(why)) => {
+                    eprintln!(
+                        "[zorad] warning: session reservation unavailable for {}: {why}",
+                        routed.session
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let handing = matches!(carry, Carry::Said { .. });
         eprintln!(
             "[zorad] route id={} harness={} resume={} answer={} followUp={} carry={}",
@@ -746,7 +760,8 @@ impl Front {
                 Some(&sess),
                 Some(&ws),
                 Some(&meta_json),
-            )
+            );
+            drop(session_guard);
         });
         let t = Instant::now();
         let mut spec = routed.spec;
