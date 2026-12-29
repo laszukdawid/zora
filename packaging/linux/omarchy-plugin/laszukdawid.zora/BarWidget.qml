@@ -49,6 +49,9 @@ BarWidget {
   property bool calibrationCancelling: false
   property bool calibrationStarted: false
   property string calibrationErr: ""
+  property string calibrationStdoutBuf: ""
+  property int calibrationStdoutChars: 0
+  property bool calibrationOverflowed: false
   property bool hasCalibrationResult: false
   property real calibrationResultThreshold: 0.5
   property real calibrationResultMin: 0
@@ -90,6 +93,8 @@ BarWidget {
   property int commandsGen: 0
   property int transcriptGen: 0
   property bool statusReadQueued: false
+  property bool statusReadPreserveError: false
+  property bool statusReadQueuedPreserveError: false
   property bool statusMissingOrFailed: true
 
   readonly property int statusReadTimeoutMs: 3000
@@ -217,17 +222,23 @@ BarWidget {
     return Model.buildZoradCommand(root.zoradBin, root.resolvedZoradConfig, args)
   }
 
-  function readStatusFile() {
+  function readStatusFile(preserveError) {
     if (root.isPreview) return
+    var keepErr = preserveError === true
     var cmd = Model.buildStatusReadCommand(root.statusPath)
     if (cmd.length === 0) {
       root.handleStatusLoadFailed("")
       return
     }
     if (statusReadProc.running) {
+      if (keepErr) {
+        root.statusReadPreserveError = true
+        root.statusReadQueuedPreserveError = true
+      }
       root.statusReadQueued = true
       return
     }
+    root.statusReadPreserveError = keepErr
     statusReadProc.start(cmd, root.statusReadTimeoutMs)
   }
 
@@ -249,7 +260,7 @@ BarWidget {
     if (!retryTimer.running) retryTimer.start()
   }
 
-  function applyStatus(raw) {
+  function applyStatus(raw, preserveError) {
     var parsed = Model.parseStatus(raw)
     if (!parsed.ok) return
     var recovered = root.statusMissingOrFailed
@@ -287,7 +298,7 @@ BarWidget {
       root.voiceKnown = false
     }
     root.activeStep = parsed.activeStep
-    root.lastError = ""
+    if (!preserveError) root.lastError = ""
     retryTimer.stop()
     if (recovered) {
       // Re-arm watcher if the status directory was created after startup.
@@ -469,7 +480,7 @@ BarWidget {
     }
     root.queuedVoiceThreshold = -1
     if (!applyVoiceSetting({ threshold: v })) {
-      root.readStatusFile()
+      root.readStatusFile(true)
       return false
     }
     return true
@@ -482,13 +493,13 @@ BarWidget {
     if (!root.zoraRunning || voiceSettingsProc.running || voiceForgetProc.running) {
       root.voicePending = false
       voicePendingFallbackTimer.stop()
-      if (!root.isPreview) root.readStatusFile()
+      if (!root.isPreview) root.readStatusFile(true)
       return false
     }
     if (!applyVoiceSetting({ threshold: next })) {
       root.voicePending = false
       voicePendingFallbackTimer.stop()
-      if (!root.isPreview) root.readStatusFile()
+      if (!root.isPreview) root.readStatusFile(true)
       return false
     }
     return true
@@ -513,6 +524,9 @@ BarWidget {
     root.confirmForget = false
     root.hasCalibrationResult = false
     root.calibrationErr = ""
+    root.calibrationStdoutBuf = ""
+    root.calibrationStdoutChars = 0
+    root.calibrationOverflowed = false
     root.calibrationCancelling = false
     root.calibrationStarted = false
     root.calibrationPhase = "downloading"
@@ -563,7 +577,7 @@ BarWidget {
   }
 
   function forgetVoice() {
-    if (!root.voiceEnrolled || voiceSettingsProc.running || voiceForgetProc.running) return false
+    if (!root.voiceEnrolled || root.calibrating || enrollProc.running || voiceSettingsProc.running || voiceForgetProc.running) return false
     root.confirmForget = false
     confirmForgetTimer.stop()
     if (root.isPreview) {
@@ -828,7 +842,7 @@ BarWidget {
     onTriggered: {
       if (root.voicePending && !voiceSettingsProc.running && !voiceForgetProc.running && root.queuedVoiceThreshold < 0) {
         root.voicePending = false
-        if (!root.isPreview) root.readStatusFile()
+        if (!root.isPreview) root.readStatusFile(true)
       }
     }
   }
@@ -881,9 +895,13 @@ BarWidget {
     timeoutMs: root.statusReadTimeoutMs
     onCompleted: function(ok, exitCode, out, err, failureReason) {
       var queued = root.statusReadQueued
+      var preserveErr = root.statusReadPreserveError
+      var queuedPreserveErr = root.statusReadQueuedPreserveError
       root.statusReadQueued = false
+      root.statusReadPreserveError = false
+      root.statusReadQueuedPreserveError = false
       if (ok) {
-        root.applyStatus(out)
+        root.applyStatus(out, preserveErr)
       } else if (failureReason === "tooLarge") {
         root.handleStatusLoadFailed(strings.t("error.statusTooLarge"))
       } else if (failureReason === "timeout") {
@@ -894,7 +912,7 @@ BarWidget {
         root.handleStatusLoadFailed("")
       }
       if (queued && (ok || failureReason === "cancelled")) {
-        root.readStatusFile()
+        root.readStatusFile(queuedPreserveErr)
       }
     }
   }
@@ -992,6 +1010,34 @@ BarWidget {
     }
   }
 
+  function handleVoiceProgressLine(line) {
+    var ev = Model.parseVoiceProgress(line)
+    if (!ev.ok) return
+    root.calibrationPhase = ev.phase
+    if (ev.phase === "recording") {
+      root.calibrationElapsed = ev.elapsed
+      root.calibrationMaxSeconds = ev.maxSeconds
+      root.calibrationSpeechSeconds = ev.speechSeconds
+      root.calibrationTargetSeconds = ev.targetSpeechSeconds
+      root.calibrationLevel = ev.level
+      root.calibrationCanFinish = ev.canFinish
+    } else if (ev.phase === "calibrating") {
+      root.calibrationSpeechSeconds = ev.speechSeconds
+      root.calibrationLevel = 0
+    } else if (ev.phase === "done") {
+      root.voiceEnrolled = true
+      root.voiceEnrolledSeconds = ev.seconds
+      root.voiceThreshold = ev.threshold
+      root.voiceCommands = ev.commands
+      root.calibrationResultThreshold = ev.threshold
+      root.calibrationResultMin = ev.scoreMin
+      root.calibrationResultMax = ev.scoreMax
+      root.hasCalibrationResult = true
+    } else if (ev.phase === "error") {
+      root.calibrationErr = ev.error
+    }
+  }
+
   BoundedProcess {
     id: voiceSettingsProc
     maxStdoutChars: Model.MAX_SETTINGS_BYTES
@@ -1005,7 +1051,7 @@ BarWidget {
           root.voicePending = false
           voicePendingFallbackTimer.stop()
           root.lastError = strings.t("error.notApplied").arg(problems.join("; "))
-          if (!root.isPreview) root.readStatusFile()
+          if (!root.isPreview) root.readStatusFile(true)
           return
         }
         if (root.queuedVoiceThreshold >= 0) {
@@ -1019,7 +1065,6 @@ BarWidget {
       root.queuedVoiceThreshold = -1
       root.voicePending = false
       voicePendingFallbackTimer.stop()
-      if (!root.isPreview) root.readStatusFile()
       if (failureReason === "timeout") {
         root.lastError = strings.t("error.commandTimeout")
       } else if (failureReason === "tooLarge") {
@@ -1029,6 +1074,7 @@ BarWidget {
       } else {
         root.lastError = strings.t("error.command").arg(exitCode)
       }
+      if (!root.isPreview) root.readStatusFile(true)
     }
   }
 
@@ -1053,7 +1099,6 @@ BarWidget {
       root.queuedVoiceThreshold = -1
       root.voicePending = false
       voicePendingFallbackTimer.stop()
-      if (!root.isPreview) root.readStatusFile()
       if (failureReason === "timeout") {
         root.lastError = strings.t("error.commandTimeout")
       } else if (failureReason === "startFailed") {
@@ -1064,6 +1109,7 @@ BarWidget {
           ? Model.clampString(msg, 160)
           : strings.t("error.command").arg(exitCode)
       }
+      if (!root.isPreview) root.readStatusFile(true)
     }
   }
 
@@ -1075,6 +1121,10 @@ BarWidget {
     onRunningChanged: {
       if (!running && !root.calibrationStarted && root.calibrating) {
         root.calibrating = false
+        root.calibrationCancelling = false
+        root.calibrationOverflowed = false
+        root.calibrationStdoutBuf = ""
+        root.calibrationStdoutChars = 0
         root.calibrationPhase = ""
         enrollDeadlineTimer.stop()
         enrollKillTimer.stop()
@@ -1082,32 +1132,31 @@ BarWidget {
       }
     }
     stdout: SplitParser {
-      splitMarker: "\n"
-      onRead: function(line) {
-        var ev = Model.parseVoiceProgress(line)
-        if (!ev.ok) return
-        root.calibrationPhase = ev.phase
-        if (ev.phase === "recording") {
-          root.calibrationElapsed = ev.elapsed
-          root.calibrationMaxSeconds = ev.maxSeconds
-          root.calibrationSpeechSeconds = ev.speechSeconds
-          root.calibrationTargetSeconds = ev.targetSpeechSeconds
-          root.calibrationLevel = ev.level
-          root.calibrationCanFinish = ev.canFinish
-        } else if (ev.phase === "calibrating") {
-          root.calibrationSpeechSeconds = ev.speechSeconds
-          root.calibrationLevel = 0
-        } else if (ev.phase === "done") {
-          root.voiceEnrolled = true
-          root.voiceEnrolledSeconds = ev.seconds
-          root.voiceThreshold = ev.threshold
-          root.voiceCommands = ev.commands
-          root.calibrationResultThreshold = ev.threshold
-          root.calibrationResultMin = ev.scoreMin
-          root.calibrationResultMax = ev.scoreMax
-          root.hasCalibrationResult = true
-        } else if (ev.phase === "error") {
-          root.calibrationErr = ev.error
+      splitMarker: ""
+      onRead: function(chunk) {
+        if (root.calibrationOverflowed || root.calibrationCancelling) return
+        var piece = String(chunk || "")
+        root.calibrationStdoutChars += piece.length
+        if (root.calibrationStdoutChars > Model.MAX_VOICE_STDOUT_CHARS) {
+          root.calibrationOverflowed = true
+          root.calibrationStdoutBuf = ""
+          enrollDeadlineTimer.stop()
+          enrollKillTimer.stop()
+          if (enrollProc.running) enrollProc.signal(9)
+          return
+        }
+        var res = Model.consumeBoundedLines(root.calibrationStdoutBuf, piece, Model.MAX_VOICE_LINE_CHARS)
+        if (!res.ok) {
+          root.calibrationOverflowed = true
+          root.calibrationStdoutBuf = ""
+          enrollDeadlineTimer.stop()
+          enrollKillTimer.stop()
+          if (enrollProc.running) enrollProc.signal(9)
+          return
+        }
+        root.calibrationStdoutBuf = res.buffer
+        for (var i = 0; i < res.lines.length; i++) {
+          root.handleVoiceProgressLine(res.lines[i])
         }
       }
     }
@@ -1119,18 +1168,30 @@ BarWidget {
     }
     onExited: function(exitCode, exitStatus) {
       var cancelled = root.calibrationCancelling
+      var overflowed = root.calibrationOverflowed
+      var trailing = root.calibrationStdoutBuf
+      if (!cancelled && !overflowed && trailing.trim() !== "") {
+        root.handleVoiceProgressLine(trailing)
+      }
       var errText = root.calibrationErr.trim()
       root.calibrating = false
       root.calibrationCancelling = false
+      root.calibrationOverflowed = false
+      root.calibrationStdoutBuf = ""
+      root.calibrationStdoutChars = 0
       root.calibrationPhase = ""
       root.calibrationLevel = 0
       root.calibrationErr = ""
       enrollDeadlineTimer.stop()
       enrollKillTimer.stop()
-      if (!cancelled && (exitStatus !== 0 || exitCode !== 0)) {
+      if (overflowed) {
+        root.lastError = strings.t("error.commandTooLarge")
+        if (!root.isPreview) root.readStatusFile(true)
+      } else if (!cancelled && (exitStatus !== 0 || exitCode !== 0)) {
         root.lastError = errText !== ""
           ? strings.t("error.voiceCalibration").arg(Model.clampString(errText, 160))
           : strings.t("error.command").arg(exitCode)
+        if (!root.isPreview) root.readStatusFile(true)
       } else if (!cancelled && !root.isPreview) {
         root.readStatusFile()
       }

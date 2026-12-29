@@ -549,3 +549,27 @@ test("voice capability detection and command builders produce safe argv arrays",
     []
   );
 });
+
+test("consumeBoundedLines splits chunked lines and rejects oversized lines", () => {
+  const first = Model.consumeBoundedLines("", '{"a":1}\n{"b":', 32);
+  assert.equal(first.ok, true);
+  assert.deepEqual(first.lines, ['{"a":1}']);
+  assert.equal(first.buffer, '{"b":');
+
+  const second = Model.consumeBoundedLines(first.buffer, '2}\n{"c":3}\n', 32);
+  assert.equal(second.ok, true);
+  assert.deepEqual(second.lines, ['{"b":2}', '{"c":3}']);
+  assert.equal(second.buffer, "");
+
+  // Reject an unterminated line exceeding maxLineChars without buffering it.
+  const huge = Model.consumeBoundedLines("abc", "x".repeat(40), 32);
+  assert.equal(huge.ok, false);
+  assert.deepEqual(huge.lines, []);
+  assert.equal(huge.buffer, "");
+
+  // Reject a newline-terminated line exceeding maxLineChars even after a valid line.
+  const mixed = Model.consumeBoundedLines("", "ok\n" + "y".repeat(33) + "\n", 32);
+  assert.equal(mixed.ok, false);
+  assert.deepEqual(mixed.lines, []);
+  assert.equal(mixed.buffer, "");
+});

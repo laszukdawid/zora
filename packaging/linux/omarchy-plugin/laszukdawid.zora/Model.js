@@ -5,6 +5,7 @@ var MAX_HELP_BYTES = 65536
 var MAX_SETTINGS_BYTES = 65536
 var MAX_RESOLVE_BYTES = 8192
 var MAX_VOICE_LINE_CHARS = 4096
+var MAX_VOICE_STDOUT_CHARS = 1048576
 var MAX_STDERR_CHARS = 1024
 var MAX_COMMANDS = 10
 var MAX_TRANSCRIPT = 15
@@ -28,6 +29,36 @@ function appendTruncated(current, chunk, maxChars) {
   if (piece.length === 0) return base
   var remaining = limit - base.length
   return base + (piece.length > remaining ? piece.slice(0, remaining) : piece)
+}
+
+function consumeBoundedLines(buffer, chunk, maxLineChars) {
+  var limit = maxLineChars > 0 ? maxLineChars : MAX_VOICE_LINE_CHARS
+  var buf = String(buffer === undefined || buffer === null ? "" : buffer)
+  if (buf.length > limit) {
+    return { ok: false, lines: [], buffer: "" }
+  }
+  var s = String(chunk === undefined || chunk === null ? "" : chunk)
+  var lines = []
+  var pos = 0
+  while (pos < s.length) {
+    var nl = s.indexOf("\n", pos)
+    if (nl === -1) {
+      var remLen = s.length - pos
+      if (buf.length + remLen > limit) {
+        return { ok: false, lines: [], buffer: "" }
+      }
+      buf += s.slice(pos)
+      break
+    }
+    var partLen = nl - pos
+    if (buf.length + partLen > limit) {
+      return { ok: false, lines: [], buffer: "" }
+    }
+    lines.push(buf + s.slice(pos, nl))
+    buf = ""
+    pos = nl + 1
+  }
+  return { ok: true, lines: lines, buffer: buf }
 }
 
 function buildStatusReadCommand(statusPath) {
@@ -490,9 +521,11 @@ if (typeof module !== "undefined") {
     MAX_SETTINGS_BYTES: MAX_SETTINGS_BYTES,
     MAX_RESOLVE_BYTES: MAX_RESOLVE_BYTES,
     MAX_VOICE_LINE_CHARS: MAX_VOICE_LINE_CHARS,
+    MAX_VOICE_STDOUT_CHARS: MAX_VOICE_STDOUT_CHARS,
     MAX_STDERR_CHARS: MAX_STDERR_CHARS,
     appendBounded: appendBounded,
     appendTruncated: appendTruncated,
+    consumeBoundedLines: consumeBoundedLines,
     buildStatusReadCommand: buildStatusReadCommand,
     ALLOWED_STATES: ALLOWED_STATES,
     ALLOWED_SPEAKERS: ALLOWED_SPEAKERS,
