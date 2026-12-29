@@ -115,6 +115,16 @@ pub struct View {
     pub speech_available: Option<bool>,
     /// Latest allowlisted tool step of a running worker job (e.g. `"ran the tests"`).
     pub active_step: Option<String>,
+    /// Applied `voice.commands` (`"anyone"` or `"owner"`), if reported by the core.
+    pub voice_commands: Option<String>,
+    /// Applied `voice.threshold` cosine similarity threshold, if reported by the core.
+    pub voice_threshold: Option<f32>,
+    /// Applied `voice.blockWhilePlaying` toggle, if reported by the core.
+    pub voice_block_while_playing: Option<bool>,
+    /// Whether an owner voiceprint (`owner.json`) is currently enrolled.
+    pub voice_enrolled: Option<bool>,
+    /// Voiced seconds captured in the enrolled owner voiceprint, if enrolled.
+    pub voice_enrolled_seconds: Option<f64>,
 }
 
 /// The pause action the tray asks `zorad` for.
@@ -153,6 +163,11 @@ pub struct TrayModel {
     speak_replies: Option<bool>,
     speech_available: Option<bool>,
     active_step: Option<String>,
+    voice_commands: Option<String>,
+    voice_threshold: Option<f32>,
+    voice_block_while_playing: Option<bool>,
+    voice_enrolled: Option<bool>,
+    voice_enrolled_seconds: Option<f64>,
 }
 
 impl Default for TrayModel {
@@ -176,6 +191,11 @@ impl TrayModel {
             speak_replies: None,
             speech_available: None,
             active_step: None,
+            voice_commands: None,
+            voice_threshold: None,
+            voice_block_while_playing: None,
+            voice_enrolled: None,
+            voice_enrolled_seconds: None,
         }
     }
 
@@ -189,6 +209,36 @@ impl TrayModel {
         self.speak_replies = Some(speak_replies);
         self.speech_available = Some(speech_available);
         self.active_step = active_step;
+    }
+
+    /// Updates voice-ID state from the daemon's `state` protocol message.
+    pub fn set_voice_state(
+        &mut self,
+        commands: Option<String>,
+        threshold: Option<f32>,
+        block_while_playing: Option<bool>,
+        enrolled: Option<bool>,
+        enrolled_seconds: Option<f64>,
+    ) {
+        if commands.is_some() {
+            self.voice_commands = commands;
+        }
+        if threshold.is_some() {
+            self.voice_threshold = threshold;
+        }
+        if block_while_playing.is_some() {
+            self.voice_block_while_playing = block_while_playing;
+        }
+        if enrolled.is_some() {
+            self.voice_enrolled = enrolled;
+        }
+        self.voice_enrolled_seconds = if enrolled == Some(true) {
+            enrolled_seconds
+        } else if enrolled == Some(false) {
+            None
+        } else {
+            self.voice_enrolled_seconds
+        };
     }
 
     pub fn state(&self) -> State {
@@ -354,6 +404,11 @@ impl TrayModel {
             speak_replies: self.speak_replies,
             speech_available: self.speech_available,
             active_step: self.active_step.clone(),
+            voice_commands: self.voice_commands.clone(),
+            voice_threshold: self.voice_threshold,
+            voice_block_while_playing: self.voice_block_while_playing,
+            voice_enrolled: self.voice_enrolled,
+            voice_enrolled_seconds: self.voice_enrolled_seconds,
         }
     }
 

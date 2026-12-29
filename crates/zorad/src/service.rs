@@ -172,6 +172,40 @@ fn modified(path: &std::path::Path) -> Option<std::time::SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
+fn file_stamp(path: &std::path::Path) -> Option<(std::time::SystemTime, u64)> {
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok().map(|t| (t, m.len())))
+}
+
+#[derive(Clone, PartialEq)]
+struct PushedState {
+    speak_replies: bool,
+    speech_available: bool,
+    active_step: Option<String>,
+    voice_commands: String,
+    voice_threshold: f32,
+    voice_block_while_playing: bool,
+    voice_enrolled: bool,
+    voice_enrolled_seconds: Option<f64>,
+}
+
+impl PushedState {
+    fn to_line(&self) -> String {
+        ToPlugin::State {
+            speak_replies: self.speak_replies,
+            speech_available: self.speech_available,
+            active_step: self.active_step.clone(),
+            voice_commands: self.voice_commands.clone(),
+            voice_threshold: ((self.voice_threshold as f64) * 100.0).round() / 100.0,
+            voice_block_while_playing: self.voice_block_while_playing,
+            voice_enrolled: self.voice_enrolled,
+            voice_enrolled_seconds: self.voice_enrolled_seconds,
+        }
+        .line()
+    }
+}
+
 pub async fn run(config: Config, opts: Options) -> i32 {
     let store = match StoreHandle::open(&database_path()) {
         Ok(s) => s,
@@ -349,13 +383,16 @@ pub async fn run(config: Config, opts: Options) -> i32 {
     );
     let retention = config.retention_hours * 3600.0;
     let mut applied_config = config.clone();
+    let voice_profile_path = zora_core::config::voice_profile_path();
+    let mut voice_profile_stamp = file_stamp(&voice_profile_path);
+    let mut voice_profile = zora_core::config::read_voice_profile_summary(&voice_profile_path);
     let mut last_maintenance = Instant::now();
     // None: the first check always reloads, so a save between the startup read and here is never missed.
     let mut config_mtime = None;
     let mut last_config_check = Instant::now();
     let mut last_pause_check = Instant::now();
     let mut last_progress_check = Instant::now();
-    let mut last_pushed_state: Option<(bool, bool, Option<String>)> = None;
+    let mut last_pushed_state: Option<PushedState> = None;
     let failure_check = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut notices: HashMap<String, Instant> = HashMap::new();
     let mut shutting_down: Option<(Instant, HashSet<String>)> = None;
@@ -497,12 +534,17 @@ pub async fn run(config: Config, opts: Options) -> i32 {
                     tracker.up(&id, Instant::now() + PAUSE_CONFIRM);
                 }
                 if capabilities.iter().any(|c| c == "status") {
-                    let state_line = ToPlugin::State {
+                    let state_line = PushedState {
                         speak_replies: front.speak_enabled(),
                         speech_available: front.speech_available(),
                         active_step: front.active_step().map(String::from),
+                        voice_commands: applied_config.voice.commands.clone(),
+                        voice_threshold: applied_config.voice.threshold,
+                        voice_block_while_playing: applied_config.voice.block_while_playing,
+                        voice_enrolled: voice_profile.is_some(),
+                        voice_enrolled_seconds: voice_profile.as_ref().map(|p| p.seconds),
                     }
-                    .line();
+                    .to_line();
                     let _ = tx.try_send(state_line);
                 }
                 plugins.insert(
@@ -614,6 +656,11 @@ pub async fn run(config: Config, opts: Options) -> i32 {
         // `speakReplies` never wipes an open follow-up window or synchronously re-probes `zora-platform info`).
         if last_config_check.elapsed() >= Duration::from_secs(1) {
             last_config_check = Instant::now();
+            let v_stamp = file_stamp(&voice_profile_path);
+            if v_stamp != voice_profile_stamp {
+                voice_profile_stamp = v_stamp;
+                voice_profile = zora_core::config::read_voice_profile_summary(&voice_profile_path);
+            }
             let m = modified(&opts.config_path);
             if m != config_mtime {
                 config_mtime = m;
@@ -690,20 +737,20 @@ pub async fn run(config: Config, opts: Options) -> i32 {
                 });
             }
         }
-        // Push coalescible daemon state snapshot to `status`-capable plugins whenever applied speech state
-        // or the active step changes.
-        let current_state = (
-            front.speak_enabled(),
-            front.speech_available(),
-            front.active_step().map(String::from),
-        );
+        // Push coalescible daemon state snapshot to `status`-capable plugins whenever applied speech,
+        // voice-ID state, or the active step changes.
+        let current_state = PushedState {
+            speak_replies: front.speak_enabled(),
+            speech_available: front.speech_available(),
+            active_step: front.active_step().map(String::from),
+            voice_commands: applied_config.voice.commands.clone(),
+            voice_threshold: applied_config.voice.threshold,
+            voice_block_while_playing: applied_config.voice.block_while_playing,
+            voice_enrolled: voice_profile.is_some(),
+            voice_enrolled_seconds: voice_profile.as_ref().map(|p| p.seconds),
+        };
         if shutting_down.is_none() && last_pushed_state.as_ref() != Some(&current_state) {
-            let line = ToPlugin::State {
-                speak_replies: current_state.0,
-                speech_available: current_state.1,
-                active_step: current_state.2.clone(),
-            }
-            .line();
+            let line = current_state.to_line();
             let mut all_sent = true;
             for p in plugins.values() {
                 if p.capabilities.iter().any(|c| c == "status")

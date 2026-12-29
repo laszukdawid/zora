@@ -231,7 +231,7 @@ or turn the monitor off (below).
   For `"openai"` (any server implementing `POST /v1/audio/transcriptions`, such as Voxtype's local API at
   `http://127.0.0.1:8573/v1/audio/transcriptions`, `whisper.cpp` server, or hosted OpenAI-compatible APIs):
   `url`, `model` (default `"whisper-1"`), optional `language`, optional `apiKeyEnv` or `apiKeyFile`,
-  `endpointSeconds` (default 1.0), `vadThreshold` (default 0.015), `maxUtteranceSeconds` (default 30), and
+  `endpointSeconds` (default 1.0), `vadThreshold` (default 0.008, with 0.5× sustain hysteresis), `maxUtteranceSeconds` (default 30), and
   `timeoutSeconds` (default 15).
 - `linuxApps` names the program that actually records for your dictation tool, by process binary, application name
   or id. That is often not the tool itself: Nerd Dictation, for one, records through a helper such as `parec` by
@@ -352,7 +352,8 @@ its output file (nothing is linked).
 | `zorad simulate script.txt` | Feed a scripted transcript through the command logic (dry run) |
 | `zora setup [--project <dir>]` (macOS) | Permissions, speech model, config and project folder |
 | `zora status` (macOS) | Permissions, speech model, login item, dictation monitor |
-| `zora voice enroll\|record\|score\|status\|forget` (macOS) | [Owner voice](#owner-voice-experimental) (experimental) |
+| `zorad voice [setup\|enroll\|status\|score\|record\|forget]` (Linux, Windows) | [Owner voice](#owner-voice-experimental): calibrate who is `me` vs `them`, inspect status, score recordings, or delete the voiceprint |
+| `zora voice enroll\|record\|score\|status\|forget` (macOS) | [Owner voice](#owner-voice-experimental) (macOS) |
 | `zora install` / `uninstall` (macOS) | Start Zora at login, or stop doing so |
 
 On macOS both live in `Zora.app/Contents/MacOS/`: `/Applications` for a release, `~/Applications` for a
@@ -667,36 +668,56 @@ finish.
 
 ## Owner voice (experimental)
 
-On macOS, Zora can tell your voice from other people's. Once you enrol, the app scores every transcript line against
-your voiceprint and the transcript shows `[me]`, `[them]` or `[mixed]`. With `"voice": {"commands": "owner"}`, only
-your lines reach the command detector: someone else's "Hey Zora … do it Zora" does nothing, and their words are left
-out of a command you're giving. Unscored lines (no voiceprint, too little speech, Linux) count as not yours, so in
-`owner` mode nothing runs until you enrol; the exception is a line too short to score while your own command is open,
-so a quick "Do it, Zora" still runs it. `blockWhilePlaying` (on by default) also ignores speech heard while this
-Mac's built-in or display speakers are playing, which covers calls and videos, including recordings of you.
-Headphones don't count as playing.
+On macOS, Linux, and Windows, Zora can tell your voice from other people's. Once you enrol/calibrate, the speech
+plugin scores every transcript line against your voiceprint and the transcript shows `[me]`, `[them]` or `[mixed]`
+(and color-coded **Me** / **Them** / **Mixed** badges in the Omarchy widget's **Transcript** tab). With
+`"voice": {"commands": "owner"}`, only your lines reach the command detector: someone else's "Hey Zora … do it Zora"
+does nothing, and their words are left out of a command you're giving. Unscored lines (no voiceprint, too little
+speech) count as not yours, so in `owner` mode nothing runs until you enrol; the exception is a line too short to
+score while your own command is open, so a quick "Do it, Zora" still runs it. `blockWhilePlaying` (on by default) also
+ignores speech heard while media or speakers are playing (built-in/display speakers on macOS; MPRIS2 and active
+PipeWire playback on Linux).
 
-```bash
-Z=~/Applications/Zora.app/Contents/MacOS/zora
-$Z voice enroll                    # about a minute of you talking; downloads the 8 MB model the first time
-$Z voice record ~/voice/office.wav # record a test (Enter stops), e.g. you and a colleague taking turns
-$Z voice score ~/voice/office.wav  # each line with its score and me/them/mixed
-$Z voice status                    # voiceprint, settings, speakers
-$Z voice forget                    # delete the voiceprint
-```
+Calibrating from the tray or CLI:
+
+- **Omarchy bar widget (`omarchy-zora`)**: open the popup → **Voice** tab → **Calibrate My Voice** (live guided
+  recording with mic meter and speech progress bar), **Only My Voice** switch, **Match Threshold** slider,
+  **Block While Media Plays** switch, and **Forget**.
+- **Linux system tray (`zora-desktop`)**: open **Settings** → **Calibrate My Voice…**, **Only My Voice**,
+  **Voice Match Threshold…**, **Block While Media Plays**, or **Forget Voiceprint…**.
+- **CLI (Linux / Windows)**:
+  ```bash
+  zorad voice enroll                    # guided calibration; downloads the ~25 MB WeSpeaker ONNX model on first use
+  zorad voice record ~/voice/office.wav # record a test (Enter stops), e.g. you and a colleague taking turns
+  zorad voice score ~/voice/office.wav  # each line with its score and me/them/mixed
+  zorad voice status                    # model, voiceprint, and current voice settings
+  zorad voice forget                    # delete the voiceprint (pass --reset-mode to also switch back to anyone)
+  ```
+- **CLI (macOS)**:
+  ```bash
+  Z=~/Applications/Zora.app/Contents/MacOS/zora
+  $Z voice enroll                    # about a minute of you talking; downloads the 8 MB model the first time
+  $Z voice record ~/voice/office.wav # record a test (Enter stops), e.g. you and a colleague taking turns
+  $Z voice score ~/voice/office.wav  # each line with its score and me/them/mixed
+  $Z voice status                    # voiceprint, settings, speakers
+  $Z voice forget                    # delete the voiceprint
+  ```
 
 Enrolling needs only you. It pauses Zora while you read, talk freely and say a few short commands, then sets
 `voice.threshold` from your own speech: it scores 0.75 s pieces (about the voiced part of a short command) against a
-voiceprint built without them and takes the 10th percentile minus 0.05, kept between 0.2 and 0.5. It then offers to
-turn on `owner` mode. The running app picks up a new voiceprint within a few seconds. **Settings → Voice** has the
-switch and a slider for the threshold: lower it if Zora misses you, raise it if it reacts to other people. `score`
-shows the numbers behind it, and `enroll --file` takes a recording of only you instead of the microphone.
+voiceprint built without them and takes the 10th percentile minus 0.05. The running listener picks up a new or removed
+voiceprint within ~2 seconds without a restart. Adjust the threshold any time in **Settings → Voice** (macOS), the
+**Voice** tab (Omarchy), or **Settings → Voice Match Threshold…** (Linux tray): lower it if Zora misses you, raise it
+if it reacts to other people. `score` shows the numbers behind it, and `enroll --file` takes a recording of only you
+instead of the microphone.
 
-How it works: the app keeps the last minute of microphone audio in memory, cuts each final line's audio to its
-voiced part, and runs it through a WeSpeaker speaker-embedding model (CoreML, from
-[FluidInference/speaker-diarization-coreml](https://huggingface.co/FluidInference/speaker-diarization-coreml),
-CC-BY-4.0) in windows of about 3 seconds. The lowest and highest cosine similarity to your voiceprint go to the core
-as the segment's `voice`; the core turns them into the label and decides. The voiceprint (256 numbers) is in
-`~/Library/Application Support/Zora/voice/owner.json`; audio is never written to disk except by `voice record`.
-It catches people talking near you and audio from the speakers; it is not protection against someone playing a
-recording of you through another device.
+How it works: the speech plugin keeps the last minute of 16 kHz mono microphone audio in memory, cuts each final
+line's audio to its voiced part, and runs it through a local WeSpeaker speaker-embedding model — CoreML
+(`wespeaker_v2.mlmodelc`, CC-BY-4.0) on macOS, or `sherpa-onnx` (`wespeaker_en_voxceleb_resnet34_LM.onnx`, works with
+both the local Zipformer and OpenAI-compatible STT backends) on Linux and Windows — in windows of about 3 seconds. The
+lowest and highest cosine similarity to your voiceprint go to the core as the segment's `voice`; the core turns them
+into `me` / `them` / `mixed` and enforces `voice.commands`. The voiceprint (256 floats, mode `0600`) lives at
+`~/.local/share/zora/voice/owner.json` on Linux, `~/Library/Application Support/Zora/voice/owner.json` on macOS, and
+`%LOCALAPPDATA%\Zora\voice\owner.json` on Windows (`ZORA_VOICE_DIR` overrides it). Audio is never written to disk
+except by `voice record`. It catches people talking near you and audio from speakers; it is not protection against
+someone playing a recording of you through another device.

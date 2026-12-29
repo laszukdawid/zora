@@ -6,6 +6,8 @@ mod capture;
 mod openai;
 #[cfg(any(target_os = "linux", windows))]
 mod stt;
+#[cfg(any(target_os = "linux", windows))]
+mod voice;
 
 use std::path::PathBuf;
 use zora_plugin::listen::{FileInput, ScriptedRecognizer, run_listen_plugin};
@@ -14,6 +16,7 @@ const USAGE: &str = "usage: zora-listen [--file <wav>] [--fake-stt <script>]
        zora-listen setup [--force]       download the speech model (about 130 MB, once)
        zora-listen prune                 remove older model versions (run while Zora is stopped)
        zora-listen transcribe <wav>      print what the model hears in a WAV file
+       zora-listen voice <command>       owner voice verification (setup|enroll|status|score|record|forget)
 
 With no arguments it is a zorad plugin (docs/protocol.md) that listens to the default microphone.
 --file plays a WAV file instead of the microphone, in real time. --fake-stt (tests only) replaces the
@@ -41,6 +44,7 @@ fn main() {
                 2
             }
         },
+        Some("voice") => native::voice(&args[1..]),
         _ => plugin(&args),
     };
     std::process::exit(code);
@@ -83,9 +87,12 @@ mod native {
     use crate::capture::CpalInput;
     use crate::openai::OpenAiRecognizer;
     use crate::stt::{self, Sherpa};
+    use crate::voice::{self, LiveVoiceScorer};
     use serde_json::{Value, json};
     use std::path::Path;
-    use zora_plugin::listen::{FileInput, Recognizer, Utterance, run_listen_plugin};
+    use zora_plugin::listen::{
+        FileInput, Recognizer, Utterance, VoiceScorer, run_listen_plugin_with_voice,
+    };
 
     enum BackendRecognizer {
         Sherpa(Sherpa),
@@ -149,11 +156,19 @@ mod native {
         }
     }
 
+    fn make_voice(cfg: &Value) -> Option<Box<dyn VoiceScorer>> {
+        Some(Box::new(LiveVoiceScorer::new(cfg)))
+    }
+
     pub fn run(file: Option<FileInput>) -> i32 {
         match file {
-            Some(input) => run_listen_plugin(move || input, load_recognizer),
-            None => run_listen_plugin(CpalInput::default, load_recognizer),
+            Some(input) => run_listen_plugin_with_voice(move || input, load_recognizer, make_voice),
+            None => run_listen_plugin_with_voice(CpalInput::default, load_recognizer, make_voice),
         }
+    }
+
+    pub fn voice(args: &[String]) -> i32 {
+        voice::run_cli(args)
     }
 
     pub fn prune() -> i32 {
@@ -232,6 +247,10 @@ mod native {
         1
     }
     pub fn transcribe(_: &Path) -> i32 {
+        eprintln!("{ONLY}");
+        1
+    }
+    pub fn voice(_: &[String]) -> i32 {
         eprintln!("{ONLY}");
         1
     }

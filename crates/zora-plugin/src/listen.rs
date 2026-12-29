@@ -23,6 +23,94 @@ pub struct Utterance {
     pub end: u64,
 }
 
+/// Cosine similarity to the enrolled owner's voiceprint over an utterance's windows (lowest and highest).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VoiceScore {
+    pub min: f32,
+    pub max: f32,
+}
+
+/// Optional speaker-verification scorer hooked into `Engine`. Runs on the engine thread.
+pub trait VoiceScorer: Send {
+    /// Checks whether the enrolled voiceprint changed on disk (hot-reload). Called periodically.
+    fn refresh(&mut self) {}
+    /// Whether an owner voiceprint is currently loaded and ready to score segments.
+    fn active(&self) -> bool;
+    /// Scores 16 kHz mono audio for one final utterance; `None` when unscored (e.g. too short).
+    fn score(&mut self, samples: &[f32]) -> Option<VoiceScore>;
+}
+
+/// Keeps the last ~60 s of 16 kHz mono samples in memory, indexed by the engine's sample counter `fed`,
+/// so any finished utterance `[start..end]` can be sliced sample-accurately for voice scoring.
+#[derive(Debug, Default)]
+pub struct VoiceRing {
+    samples: std::collections::VecDeque<f32>,
+    /// Sample index (`fed` coordinate) of `samples[0]`.
+    start: u64,
+}
+
+/// Retain 135 s of 16 kHz mono audio (~8.6 MB, only populated while voice scoring is active) — covers the
+/// maximum supported OpenAI utterance length (120 s) plus endpoint silence (10 s) and slice padding.
+const VOICE_RING_CAPACITY: usize = RATE as usize * 135;
+/// Pad utterance slices slightly so tight recognizer timestamps don't clip leading/trailing phonemes;
+/// voiced-frame gating strips silence anyway.
+const VOICE_SLICE_PAD: u64 = (RATE as u64) / 10; // 100 ms
+
+impl VoiceRing {
+    pub fn push(&mut self, fed_before: u64, chunk: &[f32]) {
+        if chunk.is_empty() {
+            return;
+        }
+        let expected = self.start + self.samples.len() as u64;
+        if self.samples.is_empty() || expected != fed_before {
+            self.samples.clear();
+            self.start = fed_before;
+        }
+        self.samples.extend(chunk.iter().copied());
+        if self.samples.len() > VOICE_RING_CAPACITY {
+            let drop = self.samples.len() - VOICE_RING_CAPACITY;
+            self.samples.drain(..drop);
+            self.start += drop as u64;
+        }
+    }
+
+    /// Returns the full utterance audio `[from..to]` (optionally expanded up to `pad` samples on each side
+    /// where available), or `None` if any part of `[from..to]` is missing from the ring. Failing closed
+    /// ensures a truncated tail can never misclassify a multi-speaker utterance as fully owner-spoken.
+    pub fn slice_complete(&self, from: u64, to: u64, pad: u64, fed: u64) -> Option<Vec<f32>> {
+        if self.samples.is_empty() || to <= from {
+            return None;
+        }
+        let end_avail = self.start + self.samples.len() as u64;
+        if from < self.start || to > end_avail {
+            return None;
+        }
+        let lo = from.saturating_sub(pad).max(self.start);
+        let hi = to.saturating_add(pad).min(fed).min(end_avail);
+        if hi <= lo {
+            return None;
+        }
+        let a = (lo - self.start) as usize;
+        let b = (hi - self.start) as usize;
+        let (s1, s2) = self.samples.as_slices();
+        let mut out = Vec::with_capacity(b - a);
+        if b <= s1.len() {
+            out.extend_from_slice(&s1[a..b]);
+        } else if a >= s1.len() {
+            out.extend_from_slice(&s2[a - s1.len()..b - s1.len()]);
+        } else {
+            out.extend_from_slice(&s1[a..]);
+            out.extend_from_slice(&s2[..b - s1.len()]);
+        }
+        Some(out)
+    }
+
+    pub fn clear(&mut self) {
+        self.samples.clear();
+        self.start = 0;
+    }
+}
+
 /// A streaming recognizer fed 16 kHz mono.
 pub trait Recognizer {
     fn accept(&mut self, samples: &[f32]);
@@ -43,6 +131,7 @@ pub enum Event {
         start_ns: Ns,
         end_ns: Ns,
         text: String,
+        voice: Option<VoiceScore>,
     },
     Partial {
         session: u64,
@@ -62,8 +151,13 @@ impl Event {
                 start_ns,
                 end_ns,
                 text,
+                voice,
             } => {
-                json!({"t": "segment", "session": session, "start_ns": start_ns, "end_ns": end_ns, "text": text})
+                let mut v = json!({"t": "segment", "session": session, "start_ns": start_ns, "end_ns": end_ns, "text": text});
+                if let Some(score) = voice {
+                    v["voice"] = json!({"min": score.min, "max": score.max});
+                }
+                v
             }
             Event::Partial { session, text } => {
                 json!({"t": "partial", "session": session, "text": text})
@@ -145,6 +239,9 @@ pub struct Engine<R: Recognizer> {
     last_partial_at: Ns,
     pub partials: bool,
     buf: Vec<f32>,
+    voice: Option<Box<dyn VoiceScorer>>,
+    ring: VoiceRing,
+    last_voice_refresh: Ns,
 }
 
 /// Longest segment text sent; the protocol's line limit is 64 KiB and escaping can double the size.
@@ -152,6 +249,9 @@ const MAX_TEXT: usize = 16 * 1024;
 
 /// More than this between two chunks is a discontinuity (suspend, stalled device).
 const MAX_JUMP: Ns = 500 * MILLI;
+
+/// How often the engine asks the voice scorer to check for a newly enrolled or deleted voiceprint.
+const VOICE_REFRESH_INTERVAL: Ns = 2 * SECOND;
 
 impl<R: Recognizer> Engine<R> {
     pub fn new(rec: R, live: Arc<Live>) -> Self {
@@ -169,7 +269,15 @@ impl<R: Recognizer> Engine<R> {
             last_partial_at: 0,
             partials: true,
             buf: Vec::new(),
+            voice: None,
+            ring: VoiceRing::default(),
+            last_voice_refresh: Ns::MIN,
         }
+    }
+
+    pub fn with_voice(mut self, scorer: Option<Box<dyn VoiceScorer>>) -> Self {
+        self.voice = scorer;
+        self
     }
 
     pub fn session(&self) -> u64 {
@@ -193,6 +301,20 @@ impl<R: Recognizer> Engine<R> {
         self.last_end_ns = None;
         self.resampler = None;
         self.last_partial.clear();
+        self.ring.clear();
+    }
+
+    fn refresh_voice(&mut self, now: Ns) {
+        let Some(scorer) = self.voice.as_mut() else {
+            return;
+        };
+        if now.saturating_sub(self.last_voice_refresh) >= VOICE_REFRESH_INTERVAL {
+            self.last_voice_refresh = now;
+            scorer.refresh();
+            if !scorer.active() {
+                self.ring.clear();
+            }
+        }
     }
 
     pub fn handle(&mut self, audio: Audio, emit: &mut dyn FnMut(Event)) {
@@ -238,6 +360,11 @@ impl<R: Recognizer> Engine<R> {
                 self.buf.clear();
                 if let Some(r) = self.resampler.as_mut() {
                     r.process(&data, channels, &mut self.buf);
+                }
+                self.refresh_voice(end_ns);
+                let fed_before = self.fed;
+                if self.voice.as_ref().is_some_and(|v| v.active()) {
+                    self.ring.push(fed_before, &self.buf);
                 }
                 self.rec.accept(&self.buf);
                 self.fed += self.buf.len() as u64;
@@ -313,11 +440,22 @@ impl<R: Recognizer> Engine<R> {
             });
             return;
         }
+        self.refresh_voice(now);
+        let voice = if let Some(scorer) = self.voice.as_mut()
+            && scorer.active()
+        {
+            self.ring
+                .slice_complete(u.start, u.end, VOICE_SLICE_PAD, self.fed)
+                .and_then(|audio| scorer.score(&audio))
+        } else {
+            None
+        };
         emit(Event::Segment {
             session: self.session,
             start_ns,
             end_ns,
             text: text.to_lowercase(),
+            voice,
         });
     }
 }
@@ -533,6 +671,20 @@ where
     I: AudioInput,
     R: Recognizer + 'static,
 {
+    run_listen_plugin_with_voice(make_input, make_recognizer, |_| None)
+}
+
+/// Like `run_listen_plugin`, with an optional `VoiceScorer` created on the engine thread to score final
+/// utterances against the enrolled owner's voiceprint.
+pub fn run_listen_plugin_with_voice<I, R>(
+    make_input: impl FnOnce() -> I + Send + 'static,
+    make_recognizer: impl FnOnce(&Value) -> Result<R, String> + Send + 'static,
+    make_voice: impl FnOnce(&Value) -> Option<Box<dyn VoiceScorer>> + Send + 'static,
+) -> i32
+where
+    I: AudioInput,
+    R: Recognizer + 'static,
+{
     let stdin = std::io::stdin();
     let mut input = stdin.lock();
     let out = Arc::new(Out::stdout());
@@ -553,9 +705,10 @@ where
         let partials = config["partials"].as_bool().unwrap_or(true);
         std::thread::spawn(move || match make_recognizer(&config) {
             Ok(rec) => {
+                let voice = make_voice(&config);
                 out.send(json!({"t": "status", "ready": true, "reason": "speech ready"}));
                 let _ = mic_tx.send(MicEvent::Ready);
-                let mut engine = Engine::new(rec, live.clone());
+                let mut engine = Engine::new(rec, live.clone()).with_voice(voice);
                 engine.partials = partials;
                 run_engine(engine, audio_rx, |ev, epoch| {
                     let mut v = ev.to_json();
@@ -949,10 +1102,26 @@ mod tests {
             start_ns: 1,
             end_ns: 2,
             text: "hi".into(),
+            voice: None,
         }
         .to_json();
         assert_eq!(v["t"], "segment");
         assert_eq!(v["start_ns"], 1);
+        assert!(v.get("voice").is_none());
+
+        let scored = Event::Segment {
+            session: 2,
+            start_ns: 1,
+            end_ns: 2,
+            text: "hi".into(),
+            voice: Some(VoiceScore {
+                min: 0.42,
+                max: 0.71,
+            }),
+        }
+        .to_json();
+        assert!((scored["voice"]["min"].as_f64().unwrap() - 0.42).abs() < 1e-5);
+        assert!((scored["voice"]["max"].as_f64().unwrap() - 0.71).abs() < 1e-5);
         assert_eq!(
             Event::Gap {
                 at_ns: 5,
@@ -961,5 +1130,66 @@ mod tests {
             .to_json()["t"],
             "gap"
         );
+    }
+
+    #[test]
+    fn engine_scores_utterances_from_voice_ring() {
+        struct MockScorer {
+            active: bool,
+            seen_len: Arc<Mutex<usize>>,
+        }
+        impl VoiceScorer for MockScorer {
+            fn active(&self) -> bool {
+                self.active
+            }
+            fn score(&mut self, samples: &[f32]) -> Option<VoiceScore> {
+                *self.seen_len.lock().unwrap() = samples.len();
+                Some(VoiceScore {
+                    min: 0.61,
+                    max: 0.78,
+                })
+            }
+        }
+        let seen = Arc::new(Mutex::new(0usize));
+        let (e, _) = engine(&["hey zora"]);
+        let mut e = e.with_voice(Some(Box::new(MockScorer {
+            active: true,
+            seen_len: seen.clone(),
+        })));
+        let t0 = now_ns() - 10 * SECOND;
+        let mut audio = vec![0.0; 16_000];
+        audio.extend(tone(1.0, RATE, 0.3));
+        audio.extend(vec![0.0; 16_000]);
+        let evs = feed(&mut e, &audio, t0, 1);
+        let seg = evs
+            .iter()
+            .find_map(|ev| match ev {
+                Event::Segment { voice, .. } => Some(*voice),
+                _ => None,
+            })
+            .expect("expected segment");
+        assert_eq!(
+            seg,
+            Some(VoiceScore {
+                min: 0.61,
+                max: 0.78
+            })
+        );
+        // 1.0 s utterance + 100 ms pad on each side = ~19200 samples.
+        let n = *seen.lock().unwrap();
+        assert!((16_000..=20_000).contains(&n), "unexpected slice len {n}");
+    }
+
+    #[test]
+    fn voice_ring_rejects_incomplete_utterance_slices() {
+        let mut ring = VoiceRing::default();
+        ring.push(1000, &[0.5; 2000]); // covers [1000..3000)
+        // Beginning before ring start -> must return None (fail closed).
+        assert!(ring.slice_complete(500, 2500, 100, 3000).is_none());
+        // End past ring end -> must return None.
+        assert!(ring.slice_complete(1500, 3500, 100, 3500).is_none());
+        // Fully contained utterance succeeds and clamps padding to available range.
+        let got = ring.slice_complete(1000, 2000, 500, 3000).unwrap();
+        assert_eq!(got.len(), 1500);
     }
 }

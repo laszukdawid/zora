@@ -169,7 +169,7 @@ pub enum ToPlugin {
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
-    /// Coalescible daemon state snapshot for `status`-capable plugins (applied speech toggle, capability, live step).
+    /// Coalescible daemon state snapshot for `status`-capable plugins (applied speech toggle, capability, live step, voice ID).
     #[serde(rename = "state")]
     State {
         #[serde(rename = "speakReplies")]
@@ -178,6 +178,19 @@ pub enum ToPlugin {
         speech_available: bool,
         #[serde(rename = "activeStep", skip_serializing_if = "Option::is_none")]
         active_step: Option<String>,
+        #[serde(rename = "voiceCommands")]
+        voice_commands: String,
+        #[serde(rename = "voiceThreshold")]
+        voice_threshold: f64,
+        #[serde(rename = "voiceBlockWhilePlaying")]
+        voice_block_while_playing: bool,
+        #[serde(rename = "voiceEnrolled")]
+        voice_enrolled: bool,
+        #[serde(
+            rename = "voiceEnrolledSeconds",
+            skip_serializing_if = "Option::is_none"
+        )]
+        voice_enrolled_seconds: Option<f64>,
     },
     Clock {
         id: u64,

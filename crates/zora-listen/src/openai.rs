@@ -12,13 +12,15 @@ use std::time::Duration;
 use zora_plugin::listen::{RATE, Recognizer, Utterance};
 
 const FRAME_SAMPLES: usize = (RATE / 100) as usize; // 10 ms at 16 kHz (160 samples)
-const PRE_ROLL_SAMPLES: usize = (RATE as usize * 3) / 10; // 300 ms pre-roll
-const TRAIL_SAMPLES: usize = (RATE as usize * 15) / 100; // keep 150 ms after last voice
+const PRE_ROLL_SAMPLES: usize = (RATE as usize * 6) / 10; // 600 ms pre-roll so soft starts aren't clipped
+const TRAIL_SAMPLES: usize = (RATE as usize * 35) / 100; // keep 350 ms after last voice for soft endings
 const MIN_VOICE_SAMPLES: u64 = (RATE as u64 * 2) / 10; // ignore < 200 ms pops/clicks
 
 const DEFAULT_MODEL: &str = "whisper-1";
 const DEFAULT_ENDPOINT_SECS: f64 = 1.0;
-const DEFAULT_VAD_THRESHOLD: f32 = 0.015;
+const DEFAULT_VAD_THRESHOLD: f32 = 0.008;
+/// Once an utterance is active, quieter syllables down to `vad_threshold * SUSTAIN_RATIO` keep it open.
+const VAD_SUSTAIN_RATIO: f32 = 0.5;
 const DEFAULT_MAX_UTTERANCE_SECS: f64 = 30.0;
 const DEFAULT_TIMEOUT_SECS: f64 = 15.0;
 
@@ -241,7 +243,12 @@ impl Recognizer for OpenAiRecognizer {
                 let rms =
                     (self.frame.iter().map(|x| x * x).sum::<f32>() / FRAME_SAMPLES as f32).sqrt();
                 let frame_start = self.total - FRAME_SAMPLES as u64;
-                if rms >= self.cfg.vad_threshold {
+                let threshold = if self.start.is_some() {
+                    self.cfg.vad_threshold * VAD_SUSTAIN_RATIO
+                } else {
+                    self.cfg.vad_threshold
+                };
+                if rms >= threshold {
                     if self.start.is_none() {
                         let pre_len = self.pre_roll.len() as u64;
                         self.start = Some(frame_start.saturating_sub(pre_len));
@@ -499,5 +506,40 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.api_key.as_deref(), Some("secret-token"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pre_roll_and_sustain_hysteresis_preserve_soft_starts_and_endings() {
+        let (url, server) = spawn_mock_server(r#"{"text": "hey zora do it zora"}"#);
+        let mut rec = OpenAiRecognizer::load(&json!({
+            "url": url,
+            "endpointSeconds": 0.5,
+            "vadThreshold": 0.01,
+        }))
+        .unwrap();
+
+        // Quiet room floor (~0.0014) should not trigger speech.
+        rec.accept(&tone(0.3, 0.002));
+        assert!(rec.start.is_none());
+
+        // Soft lead-in (~0.006 RMS) for 0.4s (< 600ms pre-roll), followed by louder speech,
+        // then a softer ending (~0.006 RMS, >= sustain 0.005) for 0.8s that must NOT split early.
+        rec.accept(&tone(0.4, 0.008)); // rms ~ 0.0057 (< 0.01)
+        assert!(rec.start.is_none());
+        rec.accept(&tone(0.4, 0.04)); // rms ~ 0.028 (>= 0.01) -> triggers with 600ms pre-roll
+        assert!(rec.start.is_some());
+        rec.accept(&tone(0.8, 0.009)); // rms ~ 0.0064 (>= sustain 0.005) -> keeps utterance open
+        assert!(rec.endpoint().is_none(), "soft tail must not split early");
+
+        // Now silence ends the utterance cleanly as one segment covering the soft start + soft tail.
+        rec.accept(&silence(0.6));
+        let u = rec.endpoint().expect("expected single combined utterance");
+        assert_eq!(u.text, "hey zora do it zora");
+        let dur_secs = (u.end - u.start) as f64 / RATE as f64;
+        assert!(
+            dur_secs >= 1.6,
+            "expected pre-roll + loud + soft tail (>= 1.6s), got {dur_secs:.2}s"
+        );
+        let _ = server.join().unwrap();
     }
 }
