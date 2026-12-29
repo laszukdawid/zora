@@ -36,6 +36,12 @@ pub struct CommandRow {
     pub exit_code: Option<i64>,
     pub finished_at: Option<f64>,
     pub summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    #[serde(skip_serializing)]
+    pub trace_meta: Option<String>,
 }
 
 pub struct Store {
@@ -87,6 +93,9 @@ impl Store {
                 "guard_start INTEGER",
                 "job_pgid INTEGER",
                 "gate_start INTEGER",
+                "session_id TEXT",
+                "workspace TEXT",
+                "trace_meta TEXT",
             ] {
                 let name = col.split(' ').next().unwrap_or_default();
                 let exists: bool = db
@@ -197,10 +206,36 @@ impl Store {
     }
 
     pub fn record_command(&mut self, id: &str, text: &str, harness: &str, status: &str) {
+        self.record_command_with_meta(id, text, harness, status, None, None);
+    }
+
+    pub fn record_command_with_meta(
+        &mut self,
+        id: &str,
+        text: &str,
+        harness: &str,
+        status: &str,
+        session_id: Option<&str>,
+        workspace: Option<&str>,
+    ) {
+        self.record_command_full(id, text, harness, status, session_id, workspace, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_command_full(
+        &mut self,
+        id: &str,
+        text: &str,
+        harness: &str,
+        status: &str,
+        session_id: Option<&str>,
+        workspace: Option<&str>,
+        trace_meta: Option<&str>,
+    ) {
         self.run(
             "record",
-            "INSERT OR REPLACE INTO commands(id,captured_wall,text,harness,status) VALUES(?1,?2,?3,?4,?5)",
-            params![id, wall_now(), text, harness, status],
+            "INSERT OR REPLACE INTO commands(id,captured_wall,text,harness,status,session_id,workspace,trace_meta) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![id, wall_now(), text, harness, status, session_id, workspace, trace_meta],
         );
     }
 
@@ -286,18 +321,44 @@ impl Store {
         let _ = self.db.execute_batch("PRAGMA wal_checkpoint(PASSIVE)");
     }
 
+    fn has_column(&self, table: &str, col: &str) -> bool {
+        if !matches!(table, "segments" | "commands") {
+            return false;
+        }
+        self.db
+            .prepare(&format!(
+                "SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1"
+            ))
+            .and_then(|mut s| s.exists([col]))
+            .unwrap_or(false)
+    }
+
     /// The speaker column, or a stand-in on a database the daemon hasn't migrated yet (read-only CLI).
     fn speaker_col(&self) -> &'static str {
-        let has = self
-            .db
-            .prepare("SELECT 1 FROM pragma_table_info('segments') WHERE name = 'speaker'")
-            .and_then(|mut s| s.exists([]))
-            .unwrap_or(false);
-        if has {
+        if self.has_column("segments", "speaker") {
             "COALESCE(speaker,'unknown')"
         } else {
             "'unknown'"
         }
+    }
+
+    fn command_meta_cols(&self) -> (&'static str, &'static str, &'static str) {
+        let session = if self.has_column("commands", "session_id") {
+            "session_id"
+        } else {
+            "NULL"
+        };
+        let workspace = if self.has_column("commands", "workspace") {
+            "workspace"
+        } else {
+            "NULL"
+        };
+        let trace_meta = if self.has_column("commands", "trace_meta") {
+            "trace_meta"
+        } else {
+            "NULL"
+        };
+        (session, workspace, trace_meta)
     }
 
     pub fn segments_since(&mut self, since_wall: f64) -> Vec<StoredSegment> {
@@ -363,28 +424,150 @@ impl Store {
 
     /// Commands captured since `since_wall`, plus every unfinished or ambiguous one whatever its age; oldest first.
     pub fn command_rows(&self, since_wall: f64) -> Result<Vec<CommandRow>, String> {
+        let (session_col, workspace_col, trace_meta_col) = self.command_meta_cols();
         let mut stmt = self
             .db
             .prepare(&format!(
-                "SELECT id,captured_wall,text,harness,status,exit_code,finished_wall,summary FROM commands \
+                "SELECT id,captured_wall,text,harness,status,exit_code,finished_wall,summary,{session_col},{workspace_col},{trace_meta_col} FROM commands \
                  WHERE captured_wall >= ?1 OR status IN {NON_FINAL} OR status='ambiguous' ORDER BY captured_wall"
             ))
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map([since_wall], |r| {
-                Ok(CommandRow {
-                    id: r.get(0)?,
-                    captured_at: r.get(1)?,
-                    text: r.get(2)?,
-                    harness: r.get(3)?,
-                    status: r.get(4)?,
-                    exit_code: r.get(5)?,
-                    finished_at: r.get(6)?,
-                    summary: r.get(7)?,
-                })
-            })
+            .query_map([since_wall], Self::map_command_row)
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    /// Looks up a single command by its exact id.
+    pub fn command_by_id(&self, id: &str) -> Result<Option<CommandRow>, String> {
+        if id.is_empty() {
+            return Ok(None);
+        }
+        let (session_col, workspace_col, trace_meta_col) = self.command_meta_cols();
+        let mut exact = self
+            .db
+            .prepare(&format!(
+                "SELECT id,captured_wall,text,harness,status,exit_code,finished_wall,summary,{session_col},{workspace_col},{trace_meta_col} \
+                 FROM commands WHERE id = ?1 LIMIT 1"
+            ))
+            .map_err(|e| e.to_string())?;
+        match exact
+            .query_map([id], Self::map_command_row)
+            .map_err(|e| e.to_string())?
+            .next()
+        {
+            Some(row) => row.map(Some).map_err(|e| e.to_string()),
+            None => Ok(None),
+        }
+    }
+
+    /// Looks up a single command by exact id or unambiguous prefix match.
+    /// Returns an error if multiple commands share the given prefix.
+    pub fn command_by_prefix(&self, id_prefix: &str) -> Result<Option<CommandRow>, String> {
+        if id_prefix.is_empty() {
+            return Ok(None);
+        }
+        if let Some(exact) = self.command_by_id(id_prefix)? {
+            return Ok(Some(exact));
+        }
+        let (session_col, workspace_col, trace_meta_col) = self.command_meta_cols();
+        let mut prefix = self
+            .db
+            .prepare(&format!(
+                "SELECT id,captured_wall,text,harness,status,exit_code,finished_wall,summary,{session_col},{workspace_col},{trace_meta_col} \
+                 FROM commands WHERE SUBSTR(id, 1, LENGTH(?1)) = ?1 ORDER BY captured_wall DESC LIMIT 2"
+            ))
+            .map_err(|e| e.to_string())?;
+        let matches: Vec<CommandRow> = prefix
+            .query_map([id_prefix], Self::map_command_row)
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        match matches.as_slice() {
+            [] => Ok(None),
+            [one] => Ok(Some(one.clone())),
+            [a, b, ..] => Err(format!(
+                "ambiguous job id '{id_prefix}': matches {} and {}",
+                a.id, b.id
+            )),
+        }
+    }
+
+    fn map_command_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CommandRow> {
+        Ok(CommandRow {
+            id: r.get(0)?,
+            captured_at: r.get(1)?,
+            text: r.get(2)?,
+            harness: r.get(3)?,
+            status: r.get(4)?,
+            exit_code: r.get(5)?,
+            finished_at: r.get(6)?,
+            summary: r.get(7)?,
+            session_id: r.get(8)?,
+            workspace: r.get(9)?,
+            trace_meta: r.get(10)?,
+        })
+    }
+
+    /// Non-overlapping neighbor timestamps `(prev_finished_or_captured, next_captured)` for other
+    /// jobs sharing `session_id` around `captured_at`, used to keep shared-session traces scoped
+    /// strictly to the selected turn.
+    pub fn session_neighbor_bounds(
+        &self,
+        session_id: &str,
+        job_id: &str,
+        captured_at: f64,
+    ) -> Result<(Option<f64>, Option<f64>), String> {
+        if session_id.is_empty() || !self.has_column("commands", "session_id") {
+            return Ok((None, None));
+        }
+        let prev: Option<f64> = self
+            .db
+            .query_row(
+                "SELECT COALESCE(finished_wall, captured_wall) FROM commands \
+                 WHERE session_id = ?1 AND id != ?2 AND captured_wall <= ?3 \
+                 ORDER BY captured_wall DESC LIMIT 1",
+                params![session_id, job_id, captured_at],
+                |r| r.get(0),
+            )
+            .ok();
+        let next: Option<f64> = self
+            .db
+            .query_row(
+                "SELECT captured_wall FROM commands \
+                 WHERE session_id = ?1 AND id != ?2 AND captured_wall > ?3 \
+                 ORDER BY captured_wall ASC LIMIT 1",
+                params![session_id, job_id, captured_at],
+                |r| r.get(0),
+            )
+            .ok();
+        Ok((prev, next))
+    }
+
+    /// All command ids currently retained in the store (used to prune stale trace files).
+    pub fn command_ids(&self) -> Result<std::collections::HashSet<String>, String> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT id FROM commands")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<std::collections::HashSet<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    /// Whether any job sharing `session_id` is still queued, starting, running, or ambiguous.
+    pub fn session_has_non_final_job(&self, session_id: &str) -> Result<bool, String> {
+        if session_id.is_empty() || !self.has_column("commands", "session_id") {
+            return Ok(false);
+        }
+        self.db
+            .prepare(&format!(
+                "SELECT 1 FROM commands WHERE session_id = ?1 AND (status IN {NON_FINAL} OR status = 'ambiguous') LIMIT 1"
+            ))
+            .and_then(|mut s| s.exists([session_id]))
             .map_err(|e| e.to_string())
     }
 

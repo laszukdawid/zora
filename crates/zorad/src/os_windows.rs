@@ -267,6 +267,8 @@ pub struct Group {
     console: bool,
     /// Set by `zorad jobs cancel` (guard jobs only).
     cancel: Option<Arc<OwnedHandle>>,
+    /// Cancel marker file created when cancelling a queued job before its guard started.
+    cancel_marker: Option<std::path::PathBuf>,
 }
 
 impl Group {
@@ -319,10 +321,11 @@ impl Group {
 
     /// Whether `zorad jobs cancel` asked for this job to stop.
     pub fn cancel_requested(&self) -> bool {
-        self.cancel.as_ref().is_some_and(|e| {
+        let by_event = self.cancel.as_ref().is_some_and(|e| {
             // SAFETY: valid event handle.
             unsafe { WaitForSingleObject(e.as_raw_handle(), 0) == WAIT_OBJECT_0 }
-        })
+        });
+        by_event || self.cancel_marker.as_deref().is_some_and(marker_present)
     }
 }
 
@@ -622,12 +625,15 @@ pub fn spawn_held(spec: &JobSpec) -> Result<Held, String> {
         CREATE_NEW_PROCESS_GROUP,
     )
     .map_err(|e| format!("cannot execute {}: {e}", spec.argv[0]))?;
+    let cancel_marker =
+        (!spec.cancel_marker.is_empty()).then(|| std::path::PathBuf::from(&spec.cancel_marker));
     Ok(Held {
         group: Group {
             job: Arc::new(job),
             leader: s.pid,
             console: true,
             cancel: Some(Arc::new(cancel)),
+            cancel_marker,
         },
         process: s.process,
         thread: s.thread,
@@ -729,6 +735,7 @@ pub fn spawn_plugin(exe: &str, args: &[String]) -> io::Result<(PluginChild, Grou
             leader: s.pid,
             console: false,
             cancel: None,
+            cancel_marker: None,
         },
     ))
 }
@@ -747,8 +754,52 @@ pub fn reap_job(id: &str, _pgid: i32, _gate_start: i64, grace: Duration) -> bool
     }
 }
 
-/// Whether job `id`'s cancel event is set (the core's own check, independent of the guard).
-pub fn cancel_requested(id: &str, _marker: &std::path::Path) -> bool {
+const CANCEL_OWNER_FILE: &str = ".zora-cancel-markers";
+const CANCEL_OWNER_CONTENT: &[u8] = b"zora cancel markers v1\n";
+
+fn marker_present(marker: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(marker).is_ok_and(|m| m.file_type().is_file())
+}
+
+fn request_cancel_marker(marker: &std::path::Path) -> Result<(), String> {
+    use std::io::Write;
+    let dir = marker.parent().ok_or("no marker folder")?;
+    if let Some(store) = dir.parent() {
+        zora_core::config::create_private_dir(store)
+            .map_err(|e| format!("cannot create {}: {e}", store.display()))?;
+    }
+    match std::fs::create_dir(dir) {
+        Ok(()) => {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dir.join(CANCEL_OWNER_FILE))
+                .map_err(|e| format!("cannot mark {}: {e}", dir.display()))?;
+            f.write_all(CANCEL_OWNER_CONTENT)
+                .map_err(|e| format!("cannot mark {}: {e}", dir.display()))?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("cannot create {}: {e}", dir.display())),
+    }
+    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_dir()) {
+        return Err(format!("refused: {} is not a real folder", dir.display()));
+    }
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(marker)
+    {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && marker_present(marker) => Ok(()),
+        Err(e) => Err(format!("cannot create {}: {e}", marker.display())),
+    }
+}
+
+/// Whether job `id`'s cancel event or queued cancel marker is set (the core's own check, independent of the guard).
+pub fn cancel_requested(id: &str, marker: &std::path::Path) -> bool {
+    if marker_present(marker) {
+        return true;
+    }
     const SYNCHRONIZE: u32 = 0x0010_0000;
     let name = wide(&cancel_name(id));
     // SAFETY: the name is NUL-terminated; the handle is owned below.
@@ -759,14 +810,162 @@ pub fn cancel_requested(id: &str, _marker: &std::path::Path) -> bool {
     unsafe { WaitForSingleObject(event.as_raw_handle(), 0) == WAIT_OBJECT_0 }
 }
 
-/// Windows keeps no marker files (the cancel event goes away with its guard).
-pub fn prune_cancel_markers(_dir: &std::path::Path, _live: &std::collections::HashSet<String>) {}
+const TRACES_OWNER_FILE: &str = ".zora-traces";
+const TRACES_OWNER_CONTENT: &[u8] = b"zora traces v1\n";
 
-/// Asks the job's guard to cancel it, so the outcome is recorded as cancelled.
+fn generated_job_id(name: &str) -> bool {
+    let bare = name
+        .strip_prefix("desk-")
+        .or_else(|| name.strip_prefix("turn-"))
+        .unwrap_or(name);
+    uuid::Uuid::parse_str(bare)
+        .is_ok_and(|u| u.get_version_num() == 4 && u.hyphenated().to_string() == bare)
+}
+
+/// Creates (if absent) and marks `traces/` as owned by Zora without following directory symlinks.
+pub fn ensure_traces_dir(dir: &std::path::Path) -> Result<(), String> {
+    use std::io::Write;
+    if let Some(store) = dir.parent() {
+        zora_core::config::create_private_dir(store)
+            .map_err(|e| format!("cannot create {}: {e}", store.display()))?;
+    }
+    match std::fs::create_dir(dir) {
+        Ok(()) => {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dir.join(TRACES_OWNER_FILE))
+                .map_err(|e| format!("cannot mark {}: {e}", dir.display()))?;
+            f.write_all(TRACES_OWNER_CONTENT)
+                .map_err(|e| format!("cannot mark {}: {e}", dir.display()))?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("cannot create {}: {e}", dir.display())),
+    }
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) if m.file_type().is_dir() => Ok(()),
+        _ => Err(format!("refused: {} is not a real folder", dir.display())),
+    }
+}
+
+/// Removes stale Zora-owned `<job-id>.log` / `<job-id>.err.log` trace files.
+pub fn prune_trace_logs(dir: &std::path::Path, live: &std::collections::HashSet<String>) {
+    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_dir()) {
+        return;
+    }
+    let owner = dir.join(TRACES_OWNER_FILE);
+    if !std::fs::symlink_metadata(&owner).is_ok_and(|m| m.file_type().is_file())
+        || std::fs::read(&owner).ok().as_deref() != Some(TRACES_OWNER_CONTENT)
+    {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(stem) = name
+            .strip_suffix(".err.log")
+            .or_else(|| name.strip_suffix(".log"))
+        else {
+            continue;
+        };
+        if generated_job_id(stem)
+            && !live.contains(stem)
+            && std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file())
+        {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// Removes stale queued-job cancel markers from a `cancel/` folder Zora owns (refuses symlinks/junctions
+/// and unowned folders).
+pub fn prune_cancel_markers(dir: &std::path::Path, live: &std::collections::HashSet<String>) {
+    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_dir()) {
+        return;
+    }
+    let owner = dir.join(CANCEL_OWNER_FILE);
+    if !std::fs::symlink_metadata(&owner).is_ok_and(|m| m.file_type().is_file())
+        || std::fs::read(&owner).ok().as_deref() != Some(CANCEL_OWNER_CONTENT)
+    {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let is_uuid = uuid::Uuid::parse_str(name)
+            .is_ok_and(|u| u.get_version_num() == 4 && u.hyphenated().to_string() == name);
+        if is_uuid
+            && !live.contains(name)
+            && std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file())
+        {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// Exclusive Windows kernel reservation held while an interactive `zorad jobs trace` session runs.
+pub struct SessionReservation(OwnedHandle);
+
+impl SessionReservation {
+    pub fn preserve_across_exec(&self) {}
+}
+
+fn session_lock_name(session_id: &str) -> String {
+    format!("Local\\zora-session-{session_id}")
+}
+
+/// Why `try_reserve_session` could not reserve a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReserveError {
+    /// Another process (interactive Trace or daemon admission) holds the reservation.
+    Busy,
+    /// Kernel or validation error while opening the reservation event.
+    Io(String),
+}
+
+pub fn try_reserve_session(
+    _dir: &std::path::Path,
+    session_id: &str,
+) -> Result<SessionReservation, ReserveError> {
+    if session_id.is_empty()
+        || !session_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(ReserveError::Io("invalid session id".into()));
+    }
+    let name = wide(&session_lock_name(session_id));
+    // SAFETY: NUL-terminated name; manual-reset event exists only while the handle stays open.
+    let handle = unsafe {
+        let h = CreateEventW(std::ptr::null(), 1, 0, name.as_ptr());
+        let err = GetLastError();
+        match owned(h) {
+            Some(h) if err != ERROR_ALREADY_EXISTS => h,
+            Some(_) => return Err(ReserveError::Busy),
+            None => return Err(ReserveError::Io(format!("CreateEventW failed ({err})"))),
+        }
+    };
+    Ok(SessionReservation(handle))
+}
+
+/// Asks the job's guard to cancel it, or marks a queued job for cancellation before its guard starts.
 pub fn cancel_job(
     job: &zora_core::store::JobRecord,
-    _marker: &std::path::Path,
+    marker: &std::path::Path,
 ) -> Result<(), String> {
+    if job.status == "queued" && job.guard_pid.is_none() && job.job_pgid.is_none() {
+        return request_cancel_marker(marker);
+    }
     let name = wide(&cancel_name(&job.id));
     // SAFETY: the name is NUL-terminated; the handle is owned below.
     let event = owned(unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) })

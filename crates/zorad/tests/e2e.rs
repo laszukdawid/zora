@@ -2318,3 +2318,321 @@ fn stop_everything_also_stops_a_command_still_with_the_desktop_helper() {
         "the stopped command reached a worker: {rows:?}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn jobs_cancel_drops_a_queued_job_without_starting_it() {
+    let env = Env::new();
+    let ran_second = env.home.join("second-ran");
+    let rs = ran_second.display().to_string();
+    let cfg = env.config(
+        json!([
+            {"delayMs": 3500, "say": "Hey Zora, first task. Do it, Zora.", "durMs": 600},
+            {"delayMs": 900, "say": "Hey Zora, second task. Do it, Zora.", "durMs": 600}
+        ]),
+        sh(
+            &format!("case \"$1\" in *second*) echo ran > {rs};; esac; sleep 20; echo done"),
+            &[],
+        ),
+    );
+    let child = env.start(&cfg);
+    let queued_id = wait_for(Duration::from_secs(20), || {
+        let jobs = env.jobs();
+        let has_running = jobs.iter().any(|j| j.status == "running");
+        let queued = jobs.iter().find(|j| j.status == "queued")?;
+        has_running.then(|| queued.id.clone())
+    });
+    let out = queued_id
+        .as_ref()
+        .map(|id| env.cmd().args(["jobs", "cancel", id]).output().unwrap());
+    let cancelled = wait_for(Duration::from_secs(15), || {
+        let qid = queued_id.as_deref()?;
+        env.commands()
+            .into_iter()
+            .find(|c| c.0 == qid && c.2 == "failed" && c.3.as_deref() == Some("cancelled"))
+    });
+    let (_, err) = term_and_collect(child);
+    let out = out.unwrap_or_else(|| panic!("second job never queued:\n{err}"));
+    assert!(
+        out.status.success(),
+        "cancel failed: {}\n{err}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(cancelled.is_some(), "queued job was not cancelled:\n{err}");
+    assert!(
+        !ran_second.exists(),
+        "cancelled queued job still executed:\n{err}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn jobs_trace_and_commands_json_expose_session_workspace_and_output() {
+    let env = Env::new();
+    let cfg = env.config(
+        json!([{"delayMs": 3500, "say": "Hey Zora, run diagnostic. Do it, Zora.", "durMs": 600}]),
+        sh(
+            "echo TRACE_STEP_ONE; echo TRACE_ERR_TWO >&2; echo FINAL_ANSWER",
+            &[],
+        ),
+    );
+    let child = env.start(&cfg);
+    let done = wait_for(Duration::from_secs(20), || {
+        env.commands()
+            .into_iter()
+            .find(|c| c.2 == "succeeded")
+            .map(|c| c.0)
+    });
+    let (_, err) = term_and_collect(child);
+    let id = done.unwrap_or_else(|| panic!("job never succeeded:\n{err}"));
+
+    let cmds_out = env
+        .cmd()
+        .args(["--config", cfg.to_str().unwrap(), "commands", "--json"])
+        .output()
+        .unwrap();
+    assert!(cmds_out.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&cmds_out.stdout).unwrap();
+    let row = &parsed["commands"][0];
+    assert_eq!(row["id"].as_str(), Some(id.as_str()));
+    assert!(
+        row["session_id"].as_str().is_some_and(|s| !s.is_empty()),
+        "missing session_id: {row}"
+    );
+    assert!(
+        row["workspace"].as_str().is_some_and(|w| !w.is_empty()),
+        "missing workspace: {row}"
+    );
+
+    let short: String = id.chars().take(8).collect();
+    let trace_out = env
+        .cmd()
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "jobs",
+            "trace",
+            &short,
+            "--no-open",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        trace_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&trace_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&trace_out.stdout);
+    assert!(stdout.contains("run diagnostic"), "{stdout}");
+    assert!(stdout.contains("TRACE_STEP_ONE"), "{stdout}");
+    assert!(stdout.contains("TRACE_ERR_TWO"), "{stdout}");
+    assert!(stdout.contains("FINAL_ANSWER"), "{stdout}");
+    assert!(stdout.contains("Finished (succeeded)"), "{stdout}");
+}
+
+#[cfg(unix)]
+#[test]
+fn jobs_trace_renders_pi_session_jsonl_with_no_open() {
+    let env = Env::new();
+    let cfg = env.config(json!([]), sh("echo ok", &[]));
+    let ws = env.home.join("pi-ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let canonical_ws = std::fs::canonicalize(&ws).unwrap();
+    let folder = format!(
+        "--{}--",
+        canonical_ws
+            .to_string_lossy()
+            .trim_matches('/')
+            .replace('/', "-")
+    );
+    let sess_id = "11111111-2222-4333-8444-555555555555";
+    let sess_dir = env.home.join(".pi/agent/sessions").join(folder);
+    std::fs::create_dir_all(&sess_dir).unwrap();
+    let sess_file = sess_dir.join(format!("2026-12-28T23-00-00-000Z_{sess_id}.jsonl"));
+    let jsonl = [
+        json!({"type":"model_change","provider":"local","modelId":"inkling-pi"}),
+        json!({"type":"message","message":{"role":"user","content":[{"type":"text","text":"check git status"}]}}),
+        json!({"type":"message","message":{"role":"assistant","content":[
+            {"type":"thinking","thinking":"Inspecting the repository"},
+            {"type":"toolCall","name":"bash","arguments":{"command":"git status --short"}}
+        ]}}),
+        json!({"type":"message","message":{"role":"toolResult","toolName":"bash","isError":false,"content":[{"type":"text","text":"M src/main.rs"}]}}),
+        json!({"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"One file modified."}]}}),
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n";
+    std::fs::write(&sess_file, jsonl).unwrap();
+
+    let mut store = zora_core::store::Store::open(&env.db(), false).unwrap();
+    store.record_command_with_meta(
+        "99999999-aaaa-4bbb-8ccc-dddddddddddd",
+        "check git status",
+        "pi",
+        "succeeded",
+        Some(sess_id),
+        Some(canonical_ws.to_str().unwrap()),
+    );
+    store.finish_command(
+        "99999999-aaaa-4bbb-8ccc-dddddddddddd",
+        "succeeded",
+        Some(0),
+        "One file modified.",
+    );
+    drop(store);
+
+    let out = env
+        .cmd()
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "jobs",
+            "trace",
+            "99999999",
+            "--no-open",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("model: local/inkling-pi"), "{stdout}");
+    assert!(
+        stdout.contains("[thinking] Inspecting the repository"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("▸ $ git status --short"), "{stdout}");
+    assert!(stdout.contains("↳ bash:"), "{stdout}");
+    assert!(stdout.contains("M src/main.rs"), "{stdout}");
+    assert!(stdout.contains("One file modified."), "{stdout}");
+    assert!(stdout.contains("Finished (succeeded)"), "{stdout}");
+}
+
+#[cfg(unix)]
+#[test]
+fn jobs_cancel_and_trace_reject_ambiguous_prefixes() {
+    let env = Env::new();
+    let cfg = env.config(json!([]), sh("echo ok", &[]));
+    let mut store = zora_core::store::Store::open(&env.db(), false).unwrap();
+    store.record_command("desk-aaaa1111", "first", "desktop", "queued");
+    store.record_command("desk-aaaa2222", "second", "desktop", "queued");
+    drop(store);
+
+    let cancel = env
+        .cmd()
+        .args(["jobs", "cancel", "desk-aaaa"])
+        .output()
+        .unwrap();
+    assert_eq!(cancel.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&cancel.stderr).contains("ambiguous job id"),
+        "{}",
+        String::from_utf8_lossy(&cancel.stderr)
+    );
+
+    let trace = env
+        .cmd()
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "jobs",
+            "trace",
+            "desk-aaaa",
+            "--no-open",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(trace.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&trace.stderr).contains("ambiguous job id"),
+        "{}",
+        String::from_utf8_lossy(&trace.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn jobs_trace_shows_failure_reason_even_with_trace_output_and_separates_shared_session_turns() {
+    let env = Env::new();
+    let cfg = env.config(json!([]), sh("echo ok", &[]));
+    let custom_sessions = env.home.join("custom-pi-sessions");
+    std::fs::create_dir_all(&custom_sessions).unwrap();
+    let ws = env.home.join("ws-shared");
+    std::fs::create_dir_all(&ws).unwrap();
+    edit_config(&cfg, |doc| {
+        doc["harnesses"]["pi"] = json!({
+            "type": "pi",
+            "workspace": ws.to_str().unwrap(),
+            "extraArgs": ["--session-dir", custom_sessions.to_str().unwrap()]
+        });
+    });
+
+    let sess_id = "22222222-3333-4444-8555-666666666666";
+    let sess_file = custom_sessions.join(format!("2026-12-28T23-00-00-000Z_{sess_id}.jsonl"));
+    // Turn 1 happened at 2020-01-01T00:00:00Z, turn 2 (the selected job) happens between
+    // `record_command_with_meta` and `finish_command`, and turn 3 happens far in the future.
+    let mut store = zora_core::store::Store::open(&env.db(), false).unwrap();
+    store.record_command_with_meta(
+        "77777777-aaaa-4bbb-8ccc-dddddddddddd",
+        "second turn prompt",
+        "pi",
+        "running",
+        Some(sess_id),
+        Some(ws.to_str().unwrap()),
+    );
+    std::thread::sleep(Duration::from_millis(5));
+    let mid_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    std::thread::sleep(Duration::from_millis(5));
+    store.finish_command(
+        "77777777-aaaa-4bbb-8ccc-dddddddddddd",
+        "failed",
+        None,
+        "timed out after 900s",
+    );
+    drop(store);
+
+    let jsonl = [
+        json!({"type":"message","timestamp":"2020-01-01T00:00:00.000Z","message":{"role":"assistant","content":[{"type":"text","text":"OLD_TURN_SECRET"}]}}),
+        json!({"type":"message","message":{"role":"assistant","timestamp":mid_ms,"content":[{"type":"text","text":"CURRENT_TURN_OUTPUT"}]}}),
+        json!({"type":"message","timestamp":"2099-01-01T00:00:00.000Z","message":{"role":"assistant","content":[{"type":"text","text":"FUTURE_TURN_SECRET"}]}}),
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n";
+    std::fs::write(&sess_file, jsonl).unwrap();
+
+    let out = env
+        .cmd()
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "jobs",
+            "trace",
+            "77777777",
+            "--no-open",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("OLD_TURN_SECRET"), "{stdout}");
+    assert!(!stdout.contains("FUTURE_TURN_SECRET"), "{stdout}");
+    assert!(stdout.contains("CURRENT_TURN_OUTPUT"), "{stdout}");
+    assert!(stdout.contains("1 earlier entry"), "{stdout}");
+    assert!(stdout.contains("1 later follow-up entry"), "{stdout}");
+    assert!(stdout.contains("Reason: timed out after 900s"), "{stdout}");
+}

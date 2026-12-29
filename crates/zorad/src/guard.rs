@@ -27,6 +27,12 @@ pub struct JobSpec {
     /// Unix: the file `zorad jobs cancel` creates to tell the guard (Windows uses a named event).
     #[serde(default)]
     pub cancel_marker: String,
+    /// Optional private log file where stdout/stderr are tee'd live for `zorad jobs trace`.
+    #[serde(default)]
+    pub trace_path: String,
+    /// Optional private log file where stderr alone is tee'd live (created lazily on first stderr byte).
+    #[serde(default)]
+    pub stderr_trace_path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -74,11 +80,103 @@ fn send(out: &Mutex<std::io::Stdout>, msg: &GuardMsg) {
 
 type Captured = Arc<Mutex<(Vec<u8>, bool)>>;
 
-/// Drains a pipe into a capped buffer (keeping the tail). The returned receiver fires at EOF; callers wait on it with a deadline
-/// because an escaped process can hold the pipe open forever.
+/// Hard cap on per-job live trace file size (2 MiB) so a noisy process cannot fill disk.
+const MAX_TRACE_BYTES: usize = 2 * 1024 * 1024;
+
+struct TraceSink {
+    path: std::path::PathBuf,
+    file: Option<std::fs::File>,
+    written: usize,
+    truncated: bool,
+    failed: bool,
+}
+
+impl TraceSink {
+    fn open(path: &str, eager: bool) -> Option<Arc<Mutex<TraceSink>>> {
+        if path.is_empty() {
+            return None;
+        }
+        let mut sink = TraceSink {
+            path: std::path::PathBuf::from(path),
+            file: None,
+            written: 0,
+            truncated: false,
+            failed: false,
+        };
+        if eager && !sink.ensure_open() {
+            return None;
+        }
+        Some(Arc::new(Mutex::new(sink)))
+    }
+
+    fn ensure_open(&mut self) -> bool {
+        if self.file.is_some() {
+            return true;
+        }
+        if self.failed {
+            return false;
+        }
+        let Some(dir) = self.path.parent() else {
+            self.failed = true;
+            return false;
+        };
+        if crate::os::ensure_traces_dir(dir).is_err() {
+            self.failed = true;
+            return false;
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        match opts.open(&self.path) {
+            Ok(f) => {
+                self.file = Some(f);
+                true
+            }
+            Err(_) => {
+                self.failed = true;
+                false
+            }
+        }
+    }
+
+    fn append(&mut self, data: &[u8]) {
+        if self.truncated || data.is_empty() || !self.ensure_open() {
+            return;
+        }
+        let Some(ref mut file) = self.file else {
+            return;
+        };
+        let avail = MAX_TRACE_BYTES.saturating_sub(self.written);
+        if avail == 0 {
+            let _ = file.write_all(b"\n[zora: trace truncated at 2 MiB]\n");
+            let _ = file.flush();
+            self.truncated = true;
+            return;
+        }
+        let take = data.len().min(avail);
+        if file.write_all(&data[..take]).is_ok() {
+            self.written += take;
+            if data.len() > avail {
+                let _ = file.write_all(b"\n[zora: trace truncated at 2 MiB]\n");
+                self.truncated = true;
+            }
+            let _ = file.flush();
+        }
+    }
+}
+
+/// Drains a pipe into a capped buffer (keeping the tail), optionally teeing live output to trace sinks.
+/// The returned receiver fires at EOF; callers wait on it with a deadline because an escaped process
+/// can hold the pipe open forever.
 fn capped_reader(
     mut r: impl Read + Send + 'static,
     limit: usize,
+    trace: Option<Arc<Mutex<TraceSink>>>,
+    extra_trace: Option<Arc<Mutex<TraceSink>>>,
 ) -> (Captured, mpsc::Receiver<()>) {
     let buf: Captured = Arc::new(Mutex::new((Vec::new(), false)));
     let (done_tx, done_rx) = mpsc::channel();
@@ -89,6 +187,16 @@ fn capped_reader(
             match r.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
+                    if let Some(ref sink) = trace
+                        && let Ok(mut s) = sink.lock()
+                    {
+                        s.append(&chunk[..n]);
+                    }
+                    if let Some(ref sink) = extra_trace
+                        && let Ok(mut s) = sink.lock()
+                    {
+                        s.append(&chunk[..n]);
+                    }
                     // Keep the most recent `limit` bytes: agents print their final answer last.
                     let mut b = shared.lock().unwrap_or_else(|e| e.into_inner());
                     b.0.extend_from_slice(&chunk[..n]);
@@ -178,8 +286,10 @@ pub fn guard_main() -> i32 {
     let pgid = group.id();
     let grace = Duration::from_millis(spec.kill_grace_ms);
     let (job_out, job_err) = held.take_output();
-    let stdout_h = capped_reader(job_out, spec.capture_limit);
-    let stderr_h = capped_reader(job_err, spec.capture_limit);
+    let trace_sink = TraceSink::open(&spec.trace_path, true);
+    let stderr_sink = TraceSink::open(&spec.stderr_trace_path, false);
+    let stdout_h = capped_reader(job_out, spec.capture_limit, trace_sink.clone(), None);
+    let stderr_h = capped_reader(job_err, spec.capture_limit, trace_sink, stderr_sink);
     let me = std::process::id() as i32;
     send(
         &out,

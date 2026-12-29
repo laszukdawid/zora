@@ -635,9 +635,11 @@ impl Front {
             return true;
         }
         let id = format!("desk-{}", uuid::Uuid::new_v4());
-        let (rid, text) = (id.clone(), cmd.text.clone());
-        store.send_critical(move |s| s.record_command(&rid, &text, "desktop", "queued"));
-        let workspace = spec.workspace.clone();
+        let workspace = absolute_workspace(&spec.workspace);
+        let (rid, text, ws) = (id.clone(), cmd.text.clone(), workspace.clone());
+        store.send_critical(move |s| {
+            s.record_command_with_meta(&rid, &text, "desktop", "queued", None, Some(&ws))
+        });
         match jobs.submit_to(
             Lane::Desktop,
             Some(self.desk_timeout),
@@ -703,13 +705,64 @@ impl Front {
         }
         // The agent is chosen before anything is recorded, so history and the workspace lock see it.
         let routed = self.router.dispatch(&cmd);
+        // Reserve the session across DB admission so an interactive `zorad jobs trace` cannot
+        // observe an idle session between this check and the queued row commit.
+        let session_guard = if routed.resume {
+            match crate::os::try_reserve_session(&crate::jobs::sessions_dir(), &routed.session) {
+                Ok(guard) => Some(guard),
+                Err(crate::os::ReserveError::Busy) => {
+                    eprintln!(
+                        "[zorad] held id={}: session {} is open interactively",
+                        cmd.id, routed.session
+                    );
+                    store.send_terminal(|_| {});
+                    let window = self.window_after(&cmd);
+                    self.reply(
+                        false,
+                        "That session is open interactively. Close it first or start a new request.",
+                        window,
+                        notify,
+                    );
+                    return;
+                }
+                Err(crate::os::ReserveError::Io(why)) => {
+                    eprintln!(
+                        "[zorad] warning: session reservation unavailable for {}: {why}",
+                        routed.session
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let handing = matches!(carry, Carry::Said { .. });
         eprintln!(
             "[zorad] route id={} harness={} resume={} answer={} followUp={} carry={}",
             cmd.id, routed.harness, routed.resume, cmd.answer, cmd.follow_up, handing
         );
-        let (id, text, h) = (cmd.id.clone(), cmd.text.clone(), routed.harness.clone());
-        store.send_critical(move |s| s.record_command(&id, &text, &h, "queued"));
+        let workspace = absolute_workspace(&routed.spec.workspace);
+        let trace_meta = crate::trace::serialize_job_meta(&routed.spec, &workspace, cmd.answer);
+        let (id, text, h, sess, ws, meta_json) = (
+            cmd.id.clone(),
+            cmd.text.clone(),
+            routed.harness.clone(),
+            routed.session.clone(),
+            workspace.clone(),
+            trace_meta,
+        );
+        store.send_critical(move |s| {
+            s.record_command_full(
+                &id,
+                &text,
+                &h,
+                "queued",
+                Some(&sess),
+                Some(&ws),
+                Some(&meta_json),
+            );
+            drop(session_guard);
+        });
         let t = Instant::now();
         let mut spec = routed.spec;
         let mut block = self.context.describe(&cmd.id);
@@ -724,7 +777,6 @@ impl Front {
                 t.elapsed().as_millis()
             );
         }
-        let workspace = spec.workspace.clone();
         match jobs.submit(cmd.id.clone(), prompt, spec) {
             Submit::Accepted => {
                 self.context.job_queued(&cmd.id, &cmd.text);
@@ -823,9 +875,11 @@ impl Front {
             store.send_terminal(|_| {});
             return;
         };
-        let (rid, text) = (id.clone(), asked.clone());
-        store.send_critical(move |s| s.record_command(&rid, &text, "talk", "queued"));
-        let workspace = spec.workspace.clone();
+        let workspace = absolute_workspace(&spec.workspace);
+        let (rid, text, ws) = (id.clone(), asked.clone(), workspace.clone());
+        store.send_critical(move |s| {
+            s.record_command_with_meta(&rid, &text, "talk", "queued", None, Some(&ws))
+        });
         match jobs.submit_to(
             Lane::Talk,
             Some(self.talk_timeout),
@@ -1402,4 +1456,16 @@ fn words(s: &str, n: usize) -> String {
     } else {
         format!("{}…", w[..n].join(" "))
     }
+}
+
+/// Resolves relative configured workspaces against the daemon's working directory so persisted
+/// `commands.workspace` rows remain valid when inspected from another terminal directory.
+fn absolute_workspace(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    std::path::absolute(trimmed)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| trimmed.to_string())
 }

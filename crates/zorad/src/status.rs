@@ -166,9 +166,54 @@ pub fn spoken_duration(d: Duration) -> String {
     }
 }
 
-/// Pi's session for `session` (`~/.pi/agent/sessions/<cwd>/<time>_<session>.jsonl`).
+/// Pi's session for `session` (`~/.pi/agent/sessions/<cwd>/<time>_<session>.jsonl`), or under an
+/// explicit `session_dir` / `agent_dir` configured on the harness.
 /// Pi keeps a workspace's sessions in one folder named after its path: `/Users/me/ws` → `--Users-me-ws--`.
-fn pi_session(session: &str, workspace: &str) -> Option<PathBuf> {
+pub fn pi_session(session: &str, workspace: &str) -> Option<PathBuf> {
+    pi_session_in(session, workspace, None, None)
+}
+
+/// Strips Windows verbatim path prefixes (`\\?\UNC\`, `\\?\`) so path encoding matches external tools.
+pub fn strip_verbatim_prefix(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        path.to_string()
+    }
+}
+
+/// Pi's per-workspace session folder name:
+/// - Unix: `/Users/me/ws` → `--Users-me-ws--`, `/` → `----`
+/// - Windows: `C:\work\repo` (or `\\?\C:\work\repo`) → `--C--work-repo--`
+pub fn pi_workspace_folder(workspace: &str) -> Option<String> {
+    if workspace.trim().is_empty() {
+        return None;
+    }
+    let resolved = std::fs::canonicalize(workspace)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| workspace.to_string());
+    let cleaned = strip_verbatim_prefix(&resolved);
+    let trimmed = cleaned.trim_matches(['/', '\\']);
+    let encoded: String = trimmed
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' => '-',
+            _ => c,
+        })
+        .collect();
+    Some(format!("--{encoded}--"))
+}
+
+/// Resolves a Pi session file honoring optional `--session-dir` / `PI_CODING_AGENT_SESSION_DIR` and
+/// `--agent-dir` / `PI_CODING_AGENT_DIR` overrides.
+pub fn pi_session_in(
+    session: &str,
+    workspace: &str,
+    session_dir: Option<&Path>,
+    agent_dir: Option<&Path>,
+) -> Option<PathBuf> {
     if session.is_empty()
         || !session
             .chars()
@@ -176,29 +221,36 @@ fn pi_session(session: &str, workspace: &str) -> Option<PathBuf> {
     {
         return None;
     }
-    // Pi names it after its working folder as the system reports it: absolute, links resolved.
-    let workspace = std::fs::canonicalize(workspace).ok()?;
-    let folder = format!(
-        "--{}--",
-        workspace
-            .to_string_lossy()
-            .trim_matches('/')
-            .replace('/', "-")
-    );
-    let dir = zora_core::config::home_dir()?
-        .join(".pi/agent/sessions")
-        .join(folder);
+    let folder = pi_workspace_folder(workspace);
+    let mut dirs = Vec::new();
+    if let Some(sd) = session_dir {
+        dirs.push(sd.to_path_buf());
+        if let Some(ref f) = folder {
+            dirs.push(sd.join(f));
+        }
+    } else if let Some(ad) = agent_dir {
+        if let Some(ref f) = folder {
+            dirs.push(ad.join("sessions").join(f));
+        }
+        dirs.push(ad.join("sessions"));
+    } else if let (Some(home), Some(f)) = (zora_core::config::home_dir(), folder) {
+        dirs.push(home.join(".pi/agent/sessions").join(f));
+    }
     let suffix = format!("_{session}.jsonl");
-    std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .take(10_000)
-        .map(|e| e.path())
-        .find(|p| {
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        if let Some(found) = entries.flatten().take(10_000).map(|e| e.path()).find(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.ends_with(&suffix))
-        })
+                && std::fs::metadata(p).is_ok_and(|m| m.is_file())
+        }) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 /// The last step of Pi session `session`, run in `workspace`, taken since `since`, as a fixed phrase.
@@ -265,7 +317,7 @@ pub fn last_step_in(path: &Path, since: SystemTime) -> Option<String> {
 }
 
 /// "2026-12-06T23:47:45.493Z" → milliseconds since the epoch.
-fn iso_millis(s: &str) -> Option<i64> {
+pub fn iso_millis(s: &str) -> Option<i64> {
     let b = s.as_bytes();
     if b.len() < 20 || b[4] != b'-' || b[10] != b'T' || !s.ends_with('Z') {
         return None;

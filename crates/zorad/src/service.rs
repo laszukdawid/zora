@@ -383,6 +383,7 @@ pub async fn run(config: Config, opts: Options) -> i32 {
         // Pause is applied before the item, so speech arriving with a due pause is already dropped.
         if last_pause_check.elapsed() >= Duration::from_secs(1) {
             last_pause_check = Instant::now();
+            jobs.cancel_marked_queued();
             let next = crate::pause::read(&pause_path, crate::pause::wall_now());
             if next != listen && shutting_down.is_none() {
                 if !next.listening {
@@ -766,7 +767,12 @@ pub async fn run(config: Config, opts: Options) -> i32 {
         }
         if last_maintenance.elapsed() >= Duration::from_secs(60) {
             last_maintenance = Instant::now();
-            store.send(move |s| s.maintenance(retention));
+            store.send(move |s| {
+                s.maintenance(retention);
+                if let Ok(ids) = s.command_ids() {
+                    crate::jobs::prune_traces(&ids);
+                }
+            });
             let dropped = store.take_dropped();
             if dropped > 0 {
                 notifier.notify(

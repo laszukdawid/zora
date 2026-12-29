@@ -16,6 +16,76 @@ var ALLOWED_STATES = {
   stopped: true
 }
 
+var ACTIVE_JOB_STATUSES = {
+  queued: true,
+  starting: true,
+  running: true
+}
+
+function validJobId(id) {
+  return /^[A-Za-z0-9_-]{1,80}$/.test(String(id === undefined || id === null ? "" : id))
+}
+
+function isFullJobId(id) {
+  return /^(?:(?:desk|turn)-)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+    String(id === undefined || id === null ? "" : id)
+  )
+}
+
+// IPC callers do not have access to the full database (only the 10 newest
+// executions are cached in the popup), so require a full canonical job ID
+// rather than expanding a short prefix against a bounded cache.
+function validateIpcJobId(input) {
+  var id = String(input === undefined || input === null ? "" : input).trim()
+  if (!isFullJobId(id)) return { ok: false, reason: "invalid", id: "" }
+  return { ok: true, reason: "ok", id: id }
+}
+
+function isActiveStatus(status) {
+  return ACTIVE_JOB_STATUSES[String(status || "")] === true
+}
+
+function isCancelledExecution(item) {
+  if (!item || typeof item !== "object") return false
+  return item.status === "failed" && String(item.summary || "").trim().toLowerCase() === "cancelled"
+}
+
+function canStopExecution(item, allowQueued) {
+  if (!item || typeof item !== "object" || !validJobId(item.id)) return false
+  if (!isActiveStatus(item.status)) return false
+  if (item.status === "queued" && allowQueued === false) return false
+  return true
+}
+
+function canInspectExecution(item, supportsTrace) {
+  if (supportsTrace === false) return false
+  return Boolean(item && typeof item === "object" && validJobId(item.id))
+}
+
+function parseZoradHelpCapabilities(raw) {
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > MAX_STATUS_BYTES) {
+    return { known: false, trace: false, queuedCancel: false }
+  }
+  var hasTrace = /\bjobs\b[^\n]*\btrace\b/.test(raw)
+  var hasQueuedCancel = hasTrace || /cancel a running or queued/i.test(raw)
+  return { known: true, trace: hasTrace, queuedCancel: hasQueuedCancel }
+}
+
+function resolveLocalPath(rawPath, homeDir, baseDir, treatBareAsRelative) {
+  var p = String(rawPath === undefined || rawPath === null ? "" : rawPath).trim()
+  if (p.length === 0) return ""
+  var home = String(homeDir || "").replace(/\/+$/, "")
+  var base = String(baseDir || home || "").replace(/\/+$/, "")
+  if (p === "~") return home || p
+  if (p.indexOf("~/") === 0) return home ? (home + p.slice(1)) : p
+  if (p.charAt(0) === "/") return p
+  if (p.indexOf("/") >= 0 || treatBareAsRelative === true) {
+    var rel = p.replace(/^\.\//, "")
+    return base ? (base + "/" + rel) : p
+  }
+  return p
+}
+
 function clampString(value, maxLen) {
   var limit = maxLen > 0 ? maxLen : MAX_TEXT_LEN
   var text = String(value === undefined || value === null ? "" : value)
@@ -85,30 +155,80 @@ function parseStatus(raw) {
 }
 
 function parseCommands(raw, formatTimeFn) {
+  var empty = {
+    ok: false,
+    items: [],
+    activeIds: {},
+    capabilities: { known: false, trace: false, queuedCancel: false }
+  }
   if (typeof raw !== "string" || raw.length === 0 || raw.length > MAX_COMMANDS_BYTES) {
-    return { ok: false, items: [] }
+    return empty
   }
   var fmt = typeof formatTimeFn === "function" ? formatTimeFn : function() { return "" }
   try {
     var data = JSON.parse(raw)
     var list = Array.isArray(data && data.commands) ? data.commands : []
+    var caps = data && data.capabilities && typeof data.capabilities === "object" && !Array.isArray(data.capabilities)
+      ? {
+          known: true,
+          trace: data.capabilities.trace === true,
+          queuedCancel: data.capabilities.queuedCancel === true
+        }
+      : { known: false, trace: false, queuedCancel: false }
+    var activeIds = {}
+    var activeCount = 0
+    for (var j = 0; j < list.length; j++) {
+      var row = list[j]
+      if (!row || typeof row !== "object") continue
+      var rowStatus = clampString(row.status || "", 24)
+      var rowId = clampString(String(row.id || "").trim(), 80)
+      if (isActiveStatus(rowStatus) && validJobId(rowId) && activeCount < 1024) {
+        if (!activeIds[rowId]) activeCount++
+        activeIds[rowId] = true
+      }
+    }
     var out = []
     var start = Math.max(0, list.length - MAX_COMMANDS)
     for (var i = list.length - 1; i >= start; i--) {
       var c = list[i]
       if (!c || typeof c !== "object") continue
+      var id = clampString(String(c.id || "").trim(), 80)
+      var summary = clampString(String(c.summary || c.error || "").trim(), 320)
       out.push({
+        id: validJobId(id) ? id : "",
         time: clampString(fmt(c.finished_at || c.captured_at), 16),
         harness: clampString(c.harness || "", 24),
         prompt: clampString(String(c.text || "").trim(), 120),
         status: clampString(c.status || "", 24),
-        summary: clampString(String(c.summary || c.error || "").trim(), 320)
+        summary: summary,
+        sessionId: clampString(String(c.session_id || "").trim(), 80),
+        workspace: clampString(String(c.workspace || "").trim(), 240)
       })
     }
-    return { ok: true, items: out }
+    return { ok: true, items: out, activeIds: activeIds, capabilities: caps }
   } catch (e) {
-    return { ok: false, items: [] }
+    return empty
   }
+}
+
+// Keep a stop tracked while its CLI request is still queued/running or while the full
+// `commands --json` payload still reports the job as active (even if outside the 10-row view).
+function reconcileStoppingJobs(stoppingJobs, activeIds, activeCancelId, pendingCancels) {
+  var next = {}
+  var changed = false
+  var active = activeIds && typeof activeIds === "object" ? activeIds : {}
+  var pending = Array.isArray(pendingCancels) ? pendingCancels : []
+  var src = stoppingJobs && typeof stoppingJobs === "object" ? stoppingJobs : {}
+  for (var key in src) {
+    if (!src[key]) continue
+    var inFlight = key === activeCancelId || pending.indexOf(key) >= 0
+    if (inFlight || active[key] === true) {
+      next[key] = src[key]
+    } else {
+      changed = true
+    }
+  }
+  return { next: next, changed: changed }
 }
 
 function parseTranscript(raw, formatTimeFn) {
@@ -168,6 +288,21 @@ function buildZoradCommand(zoradBin, zoradConfig, args) {
   return cmd
 }
 
+function buildCancelJobCommand(zoradBin, zoradConfig, jobId) {
+  if (!validJobId(jobId)) return []
+  return buildZoradCommand(zoradBin, zoradConfig, ["jobs", "cancel", String(jobId)])
+}
+
+function buildTraceLaunchCommand(zoradBin, zoradConfig, jobId, homeDir, baseDir) {
+  if (!validJobId(jobId)) return []
+  var bin = resolveLocalPath(zoradBin, homeDir, baseDir, false)
+  if (bin.length === 0) return []
+  var cfg = resolveLocalPath(zoradConfig, homeDir, baseDir, true)
+  var zorad = buildZoradCommand(bin, cfg, ["jobs", "trace", String(jobId), "--wait"])
+  if (zorad.length === 0 || zorad[0].length === 0) return []
+  return ["omarchy-launch-terminal", "--app-id=org.omarchy.zora-trace", "-e"].concat(zorad)
+}
+
 function tooltipText(statusTooltip, title, localizedStatus) {
   var dynamicTip = String(statusTooltip || "").trim()
   if (dynamicTip.length > 0) {
@@ -188,14 +323,27 @@ function formatExecutionMeta(item, statusLabel) {
 if (typeof module !== "undefined") {
   module.exports = {
     ALLOWED_STATES: ALLOWED_STATES,
+    ACTIVE_JOB_STATUSES: ACTIVE_JOB_STATUSES,
+    validJobId: validJobId,
+    isFullJobId: isFullJobId,
+    validateIpcJobId: validateIpcJobId,
+    isActiveStatus: isActiveStatus,
+    isCancelledExecution: isCancelledExecution,
+    canStopExecution: canStopExecution,
+    canInspectExecution: canInspectExecution,
+    parseZoradHelpCapabilities: parseZoradHelpCapabilities,
+    resolveLocalPath: resolveLocalPath,
     clampString: clampString,
     plainText: plainText,
     defaultStatus: defaultStatus,
     parseStatus: parseStatus,
     parseCommands: parseCommands,
+    reconcileStoppingJobs: reconcileStoppingJobs,
     parseTranscript: parseTranscript,
     parseSettingsProblems: parseSettingsProblems,
     buildZoradCommand: buildZoradCommand,
+    buildCancelJobCommand: buildCancelJobCommand,
+    buildTraceLaunchCommand: buildTraceLaunchCommand,
     tooltipText: tooltipText,
     formatExecutionMeta: formatExecutionMeta
   }
