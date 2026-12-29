@@ -231,7 +231,7 @@ or turn the monitor off (below).
   For `"openai"` (any server implementing `POST /v1/audio/transcriptions`, such as Voxtype's local API at
   `http://127.0.0.1:8573/v1/audio/transcriptions`, `whisper.cpp` server, or hosted OpenAI-compatible APIs):
   `url`, `model` (default `"whisper-1"`), optional `language`, optional `apiKeyEnv` or `apiKeyFile`,
-  `endpointSeconds` (default 1.0), `vadThreshold` (default 0.015), `maxUtteranceSeconds` (default 30), and
+  `endpointSeconds` (default 1.0), `vadThreshold` (default 0.008, with 0.5× sustain hysteresis), `maxUtteranceSeconds` (default 30), and
   `timeoutSeconds` (default 15).
 - `linuxApps` names the program that actually records for your dictation tool, by process binary, application name
   or id. That is often not the tool itself: Nerd Dictation, for one, records through a helper such as `parec` by
