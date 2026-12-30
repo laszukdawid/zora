@@ -185,28 +185,25 @@ impl DetectorConfig {
         self
     }
 
-    /// First (earliest) match of any phrase in a token sequence, including fused greeting+name tokens.
+    /// First (earliest) match of any phrase in a token sequence, including fused tokens
+    /// (e.g. "heyzora", "answered mizora", "ansermi zora"). On equal start index, prefers the longer span
+    /// so "answer me zora" consumes the name instead of leaving it behind after "answer me".
     pub fn find(&self, toks: &[&str], phrases: &[Vec<String>]) -> Option<(usize, usize)> {
         let mut best: Option<(usize, usize)> = None;
         for phrase in phrases {
-            if let Some(i) = toks.iter().position(|t| self.fused_match(t, phrase))
-                && best.is_none_or(|(b, _)| i < b)
-            {
-                best = Some((i, i));
-            }
-            if phrase.len() > toks.len() {
+            if phrase.is_empty() {
                 continue;
             }
-            for i in 0..=(toks.len() - phrase.len()) {
-                if best.is_some_and(|(b, _)| i >= b) {
+            let has_name = phrase.iter().any(|p| self.is_name_slot(p));
+            for i in 0..toks.len() {
+                if best.is_some_and(|(b_start, _)| i > b_start) {
                     break;
                 }
-                if phrase
-                    .iter()
-                    .enumerate()
-                    .all(|(k, p)| self.token_matches(toks[i + k], p))
+                if let Some(end) = self.match_phrase_at(toks, i, phrase, has_name)
+                    && best
+                        .is_none_or(|(b_start, b_end)| i < b_start || (i == b_start && end > b_end))
                 {
-                    best = Some((i, i + phrase.len() - 1));
+                    best = Some((i, end));
                     break;
                 }
             }
@@ -216,33 +213,84 @@ impl DetectorConfig {
 
     /// Whether `text` contains any start phrase (used on live, unfinished transcripts for early feedback only).
     pub fn mentions_start(&self, text: &str) -> bool {
-        let toks = tokens(text);
-        self.start.iter().any(|phrase| {
-            toks.iter().any(|t| self.fused_match(t, phrase))
-                || phrase.len() <= toks.len()
-                    && (0..=toks.len() - phrase.len()).any(|i| {
-                        phrase
-                            .iter()
-                            .enumerate()
-                            .all(|(k, p)| self.token_matches(&toks[i + k], p))
-                    })
-        })
+        let owned = tokens(text);
+        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+        self.find(&refs, &self.start).is_some()
     }
 
-    /// "hazora", "heyzora", "anova": a greeting fused onto a name by the speech engine. Matches a two-word
-    /// phrase `[greeting, name-slot]` with a single transcribed token.
-    fn fused_match(&self, token: &str, phrase: &[String]) -> bool {
-        let [greeting, name] = phrase else {
-            return false;
-        };
-        if !self.is_name_slot(name) {
-            return false;
+    fn match_phrase_at(
+        &self,
+        toks: &[&str],
+        start: usize,
+        phrase: &[String],
+        has_name: bool,
+    ) -> Option<usize> {
+        self.match_phrase_rec(toks, start, phrase, 0, has_name)
+    }
+
+    fn match_phrase_rec(
+        &self,
+        toks: &[&str],
+        ti: usize,
+        phrase: &[String],
+        pi: usize,
+        has_name: bool,
+    ) -> Option<usize> {
+        if pi == phrase.len() {
+            return ti.checked_sub(1);
         }
-        let own = [greeting.as_str()];
-        let prefixes: &[&str] = match greeting.as_str() {
+        if ti >= toks.len() {
+            return None;
+        }
+        let tok = toks[ti];
+        let p = &phrase[pi];
+        let mut best: Option<usize> = None;
+        let mut try_branch = |end: Option<usize>| {
+            if let Some(e) = end
+                && best.is_none_or(|b| e > b)
+            {
+                best = Some(e);
+            }
+        };
+
+        // 1. Single token match (exact, name slot, or name-anchored "answer"/"me" STT variants).
+        if self.token_matches_in_phrase(tok, p, has_name) {
+            try_branch(self.match_phrase_rec(toks, ti + 1, phrase, pi + 1, has_name));
+        }
+
+        // 2. Two phrase words fused into one token: `[word, name]` ("heyzora", "mizora", "itzora")
+        //    or `["answer", "me"]` ("ansermi", "answerme").
+        if pi + 1 < phrase.len() {
+            if self.is_name_slot(&phrase[pi + 1]) && self.fused_word_name(tok, p) {
+                try_branch(self.match_phrase_rec(toks, ti + 1, phrase, pi + 2, has_name));
+            }
+            if p == "answer" && phrase[pi + 1] == "me" && fused_answer_me(tok) {
+                try_branch(self.match_phrase_rec(toks, ti + 1, phrase, pi + 2, has_name));
+            }
+        }
+
+        // 3. Three phrase words fused into one token: `["answer", "me", name]` ("ansermizora").
+        if pi + 2 < phrase.len()
+            && p == "answer"
+            && phrase[pi + 1] == "me"
+            && self.is_name_slot(&phrase[pi + 2])
+            && self.fused_answer_me_name(tok)
+        {
+            try_branch(self.match_phrase_rec(toks, ti + 1, phrase, pi + 3, has_name));
+        }
+
+        best
+    }
+
+    /// "hazora", "heyzora", "anova", "mizora", "itzora": a short word fused onto a name by the speech engine.
+    fn fused_word_name(&self, token: &str, word: &str) -> bool {
+        let prefixes: &[&str] = match word {
             "hey" | "hay" | "hi" => &["hey", "hay", "hei", "he", "ha", "hi", "a"],
             "okay" | "ok" => &["okay", "okey", "ok", "oke"],
-            _ => &own,
+            "me" => &["me", "mi", "my"],
+            "it" => &["it"],
+            "to" => &["to"],
+            _ => return false,
         };
         prefixes.iter().any(|p| {
             token
@@ -251,8 +299,39 @@ impl DetectorConfig {
         })
     }
 
-    fn token_matches(&self, t: &str, p: &str) -> bool {
-        t == p || (self.is_name_slot(p) && self.matches_name(t))
+    fn fused_answer_me_name(&self, token: &str) -> bool {
+        const PREFIXES: &[&str] = &[
+            "answerme",
+            "answermi",
+            "answermy",
+            "anserme",
+            "ansermi",
+            "ansermy",
+            "answeredme",
+            "answeredmi",
+        ];
+        PREFIXES.iter().any(|p| {
+            token
+                .strip_prefix(p)
+                .is_some_and(|rest| rest.len() >= 3 && self.matches_name(rest))
+        })
+    }
+
+    fn token_matches_in_phrase(&self, t: &str, p: &str, has_name: bool) -> bool {
+        if t == p || (self.is_name_slot(p) && self.matches_name(t)) {
+            return true;
+        }
+        // Only allow tense/phonetic slips of "answer"/"me" when the phrase also carries the assistant's name,
+        // so ordinary questions ("has John answered me yet?") don't end a capture early.
+        if has_name {
+            if p == "answer" && matches!(t, "answered" | "answers" | "anser" | "ansered") {
+                return true;
+            }
+            if p == "me" && t == "mi" {
+                return true;
+            }
+        }
+        false
     }
 
     fn is_name_slot(&self, phrase_token: &str) -> bool {
@@ -294,6 +373,15 @@ fn phrases(list: &[String]) -> Vec<Vec<String>> {
         .map(|p| tokens(p))
         .filter(|t| !t.is_empty())
         .collect()
+}
+
+/// "ansermi", "answerme", "answermi": STT fusion of "answer me". None of these are real English words.
+fn fused_answer_me(token: &str) -> bool {
+    ["answer", "answered", "anser"].iter().any(|stem| {
+        token
+            .strip_prefix(stem)
+            .is_some_and(|rest| matches!(rest, "me" | "mi" | "my"))
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -622,35 +710,8 @@ impl CommandDetector {
     }
 
     fn first_match(&self, phrases: &[Vec<String>]) -> Option<(usize, usize)> {
-        let mut best: Option<(usize, usize)> = None;
-        for phrase in phrases {
-            if let Some(i) = self
-                .units
-                .iter()
-                .position(|u| self.config.fused_match(&u.text.norm, phrase))
-                && best.is_none_or(|(b, _)| i < b)
-            {
-                best = Some((i, i));
-            }
-            if phrase.len() > self.units.len() {
-                continue;
-            }
-            for i in 0..=(self.units.len() - phrase.len()) {
-                if best.is_some_and(|(b, _)| i >= b) {
-                    break;
-                }
-                let cfg = &self.config;
-                if phrase
-                    .iter()
-                    .enumerate()
-                    .all(|(k, p)| cfg.token_matches(&self.units[i + k].text.norm, p))
-                {
-                    best = Some((i, i + phrase.len() - 1));
-                    break;
-                }
-            }
-        }
-        best
+        let norms: Vec<&str> = self.units.iter().map(|u| u.text.norm.as_str()).collect();
+        self.config.find(&norms, phrases)
     }
 }
 
