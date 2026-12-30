@@ -278,8 +278,7 @@ or turn the monitor off (below).
   `zorad settings set`.
 - **Testing without a microphone.** `zora-listen --file x.wav` plays a WAV file as the microphone (in real time, so
   it goes through the same pause handling). `zora-listen transcribe x.wav` prints what the model hears.
-  `--fake-stt <script>` (tests only) replaces the model: each stretch of sound becomes the next line of the script;
-  `crates/zora-listen/tests/e2e_file.rs` runs `zorad` with it.
+  `--fake-stt <script>` (tests only) replaces the model: each stretch of sound becomes the next line of the script.
 
 ## Windows
 

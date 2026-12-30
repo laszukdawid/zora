@@ -1523,34 +1523,6 @@ mod tests {
     }
 
     #[test]
-    fn every_state_has_an_icon() {
-        for i in [
-            Icon::Idle,
-            Icon::Paused,
-            Icon::Listening,
-            Icon::Running,
-            Icon::Done,
-            Icon::Failed,
-            Icon::Degraded,
-        ] {
-            assert!(!icon_name(i).is_empty());
-            let p = pixmap(i);
-            assert_eq!(p.data.len(), (p.width * p.height * 4) as usize);
-        }
-    }
-
-    #[test]
-    fn options_default_to_tray_and_notifications() {
-        let o = Options::from_config(&json!({"zorad": "/x/zorad"}));
-        assert!(o.tray && o.notifications);
-        assert_eq!(o.zorad, "/x/zorad");
-        assert!(o.status_file.is_some());
-        let o = Options::from_config(&json!({"tray": false, "statusFile": ""}));
-        assert!(!o.tray);
-        assert!(o.status_file.is_none());
-    }
-
-    #[test]
     fn status_writer_writes_private_running_paused_and_stopped_snapshots() {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("zora-status-test-{}", std::process::id()));

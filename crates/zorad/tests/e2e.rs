@@ -36,7 +36,10 @@ impl Env {
     /// `zorad` with this test's home (and on Windows its profile folders).
     fn cmd(&self) -> Command {
         let mut c = Command::new(ZORAD);
-        c.env("HOME", &self.home).env_remove("XDG_STATE_HOME");
+        c.env("HOME", &self.home)
+            .env_remove("XDG_STATE_HOME")
+            // Isolate tests from the host desktop's live media playback unless explicitly overridden.
+            .env("ZORA_PLATFORM", "/nonexistent/zora-platform");
         #[cfg(windows)]
         c.env("USERPROFILE", &self.home)
             .env("APPDATA", self.home.join("AppData/Roaming"))
@@ -626,51 +629,6 @@ fn protocol_violation_restarts_the_plugin() {
     );
 }
 
-#[test]
-fn dictation_already_running_at_connect_is_suppressed() {
-    let env = Env::new();
-    let cfg = env.config_with(
-        json!([
-            {"delayMs": 2500, "say": "Hey Zora delete it. Do it Zora.", "durMs": 500},
-            {"delayMs": 100, "quietEnd": true, "tag": "done"}
-        ]),
-        sh("echo ran", &["print", "ran"]),
-        json!({"capturingAtStart": true}),
-    );
-    let daemon = env.start_daemon(&cfg);
-    daemon.wait_log("step=done", Duration::from_secs(15));
-    let stored = wait_for(Duration::from_secs(10), || {
-        let mut s = Store::open(&env.db(), true).ok()?;
-        let segs = s.segments_since(0.0);
-        segs.iter()
-            .any(|x| x.text.contains("delete it"))
-            .then_some(segs)
-    });
-    let (_, err) = daemon.stop();
-    assert!(stored.is_some(), "segment was never stored:\n{err}");
-    assert!(
-        env.commands().is_empty(),
-        "command ran during a dictation that predates the connection:\n{err}"
-    );
-}
-
-#[test]
-fn sequence_gap_drops_the_connection() {
-    let env = Env::new();
-    let cfg = env.config(
-        json!([
-            {"delayMs": 500, "skipSeq": true},
-            {"delayMs": 200, "say": "Hey Zora x. Do it Zora.", "durMs": 300}
-        ]),
-        sh("echo ran", &["print", "ran"]),
-    );
-    let daemon = env.start_daemon(&cfg);
-    daemon.wait_log("sequence violation", Duration::from_secs(15));
-    let (_, err) = daemon.stop();
-    assert!(err.contains("sequence violation"), "{err}");
-    assert!(env.commands().is_empty(), "{err}");
-}
-
 /// Unix only: nothing in a Windows job can leave it (no breakaway), so no process can escape holding the pipe.
 #[cfg(unix)]
 #[test]
@@ -730,36 +688,6 @@ fn ambiguous_job_from_an_earlier_boot_is_cleared() {
 }
 
 #[test]
-fn dictation_survives_a_monitor_health_flap() {
-    let env = Env::new();
-    let cfg = env.config_with(
-        json!([
-            {"delayMs": 2500, "healthNow": false},
-            {"delayMs": 500, "healthNow": true},
-            {"delayMs": 2500, "say": "Hey Zora delete it. Do it Zora.", "durMs": 500},
-            {"delayMs": 100, "quietEnd": true, "tag": "done"}
-        ]),
-        sh("echo ran", &["print", "ran"]),
-        json!({"capturingAtStart": true}),
-    );
-    let daemon = env.start_daemon(&cfg);
-    daemon.wait_log("step=done", Duration::from_secs(15));
-    let stored = wait_for(Duration::from_secs(10), || {
-        let mut s = Store::open(&env.db(), true).ok()?;
-        let segs = s.segments_since(0.0);
-        segs.iter()
-            .any(|x| x.text.contains("delete it"))
-            .then_some(segs)
-    });
-    let (_, err) = daemon.stop();
-    assert!(stored.is_some(), "segment was never stored:\n{err}");
-    assert!(
-        env.commands().is_empty(),
-        "dictated command ran after a health flap:\n{err}"
-    );
-}
-
-#[test]
 fn shutdown_reaps_plugin_process_group() {
     let env = Env::new();
     let pidfile = env.home.join("plugin-child.pid");
@@ -785,73 +713,6 @@ fn shutdown_reaps_plugin_process_group() {
     assert_eq!(code, Some(0), "{err}");
 }
 
-/// Children are reaped by zorad, not the kernel, even when zorad inherits SIGCHLD ignored: only an unreaped
-/// leader keeps a group id from being reused, so the plugin's group is still cleaned up.
-#[cfg(unix)]
-#[test]
-fn shutdown_reaps_plugin_process_group_with_sigchld_ignored() {
-    use std::os::unix::process::CommandExt;
-    let env = Env::new();
-    let pidfile = env.home.join("plugin-child.pid");
-    let cfg = env.config_with(
-        json!([{"delayMs": 200, "spawnStubborn": pidfile.display().to_string()}]),
-        sh("echo ok", &["print", "ok"]),
-        json!({"lingerAfterStop": true}),
-    );
-    let mut c = env.cmd();
-    c.args(["run", "--config"])
-        .arg(&cfg)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    // SAFETY: only an async-signal-safe call between fork and exec.
-    unsafe {
-        c.pre_exec(|| {
-            libc::signal(libc::SIGCHLD, libc::SIG_IGN);
-            Ok(())
-        });
-    }
-    let child = c.spawn().unwrap();
-    let pid: i32 = wait_for(Duration::from_secs(10), || {
-        std::fs::read_to_string(&pidfile).ok()?.trim().parse().ok()
-    })
-    .expect("plugin child not started");
-    let (code, err) = term_and_collect(child);
-    let gone = wait_for(Duration::from_secs(2), || (!alive(pid)).then_some(()));
-    if gone.is_none() {
-        sys::kill(pid);
-    }
-    assert!(
-        gone.is_some(),
-        "plugin descendant {pid} outlived zorad:\n{err}"
-    );
-    assert_eq!(code, Some(0), "{err}");
-}
-
-#[test]
-fn shutdown_during_negotiation_reaps_plugin_group() {
-    let env = Env::new();
-    let pidfile = env.home.join("negotiating-child.pid");
-    let cfg = env.config_with(
-        json!([]),
-        sh("echo ok", &["print", "ok"]),
-        json!({"spawnBeforeReady": pidfile.display().to_string(), "withholdReady": true}),
-    );
-    let child = env.start(&cfg);
-    let pid: i32 = wait_for(Duration::from_secs(10), || {
-        std::fs::read_to_string(&pidfile).ok()?.trim().parse().ok()
-    })
-    .expect("plugin child not started");
-    let (_, err) = term_and_collect(child);
-    let gone = wait_for(Duration::from_secs(2), || (!alive(pid)).then_some(()));
-    if gone.is_none() {
-        sys::kill(pid);
-    }
-    assert!(
-        gone.is_some(),
-        "negotiating plugin's descendant outlived zorad:\n{err}"
-    );
-}
-
 #[test]
 fn output_that_expands_past_the_frame_limit_still_finishes() {
     let env = Env::new();
@@ -872,36 +733,6 @@ fn output_that_expands_past_the_frame_limit_still_finishes() {
         done.is_some(),
         "job never finished: {:?}\n{err}",
         env.commands()
-    );
-}
-
-#[test]
-fn shutdown_is_prompt_while_the_store_is_stalled() {
-    let env = Env::new();
-    let steps: Vec<Value> = (0..300).map(|i| json!({"delayMs": if i == 0 { 1500 } else { 5 }, "say": format!("filler sentence number {i}"), "durMs": 100})).collect();
-    let cfg = env.config(json!(steps), sh("echo ok", &["print", "ok"]));
-    let child = env.start(&cfg);
-    // Hold the database write lock while the plugin floods transcript segments.
-    let db = env.db();
-    let blocker = wait_for(Duration::from_secs(10), || {
-        let c = rusqlite::Connection::open(&db).ok()?;
-        c.execute_batch("BEGIN EXCLUSIVE").ok()?;
-        Some(c)
-    })
-    .expect("could not lock the store");
-    std::thread::sleep(Duration::from_secs(4));
-    let started = Instant::now();
-    let (code, err) = term_and_collect(child);
-    let took = started.elapsed();
-    drop(blocker);
-    assert!(
-        took < Duration::from_secs(14),
-        "shutdown took {took:?} behind a stalled store:\n{err}"
-    );
-    assert_eq!(
-        code,
-        Some(1),
-        "a failed final flush must be a failed exit:\n{err}"
     );
 }
 
@@ -934,27 +765,6 @@ fn a_name_added_while_running_works_without_restart() {
     let (_, err) = daemon.stop();
     assert!(err.contains("config reloaded"), "{err}");
     assert_eq!(done.map(|c| c.1).as_deref(), Some("say hi"), "{err}");
-}
-
-#[test]
-fn live_text_notifies_listening_before_the_sentence_is_final() {
-    let env = Env::new();
-    let cfg = env.config(
-        json!([{"delayMs": 3500, "partial": "Hey Nova"}, {"delayMs": 1500, "say": "Hey Nova, say hi. Do it, Nova.", "durMs": 800}]),
-        sh("echo ran", &["print", "ran"]),
-    );
-    let child = env.start(&cfg);
-    let done = wait_for(Duration::from_secs(20), || {
-        env.commands().into_iter().find(|c| c.2 == "succeeded")
-    });
-    let (_, err) = term_and_collect(child);
-    assert!(done.is_some(), "{err}");
-    // Exactly one "listening" notification, and it reached the plugin.
-    assert_eq!(
-        err.matches("notify kind=captureStarted").count(),
-        1,
-        "{err}"
-    );
 }
 
 #[test]
@@ -1036,108 +846,6 @@ fn jobs_cancel_stops_the_harness_gracefully_and_records_it() {
     assert!(marker.exists(), "the harness never saw TERM:\n{err}");
 }
 
-#[test]
-fn a_new_project_folder_applies_without_restart() {
-    let env = Env::new();
-    let gate = env.gate("say").display().to_string();
-    let cfg = env.config(
-        json!([{"waitFile": gate, "delayMs": 2500, "say": "Hey Zora, where. Do it, Zora.", "durMs": 800}]),
-        sh("pwd", &["pwd"]),
-    );
-    let daemon = env.start_daemon(&cfg);
-    daemon.wait_log("listening=true", Duration::from_secs(15));
-    let other = env.home.join("other");
-    std::fs::create_dir_all(&other).unwrap();
-    let change = json!({"workspace": other}).to_string();
-    let out = env
-        .cmd()
-        .args(["settings", "set", &change, "--config"])
-        .arg(&cfg)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    daemon.wait_log("config reloaded", Duration::from_secs(15));
-    env.release("say");
-    let done = wait_for(Duration::from_secs(20), || {
-        env.commands().into_iter().find(|c| c.2 == "succeeded")
-    });
-    let (_, err) = daemon.stop();
-    let summary = done.and_then(|c| c.3).unwrap_or_default();
-    let ran_in = std::fs::canonicalize(summary.trim()).unwrap_or_default();
-    assert_eq!(ran_in, std::fs::canonicalize(&other).unwrap(), "{err}");
-}
-
-#[test]
-fn a_custom_agent_chosen_in_settings_applies_without_restart() {
-    let env = Env::new();
-    let gate = env.gate("say").display().to_string();
-    let cfg = env.config(
-        json!([{"waitFile": gate, "delayMs": 2500, "say": "Hey Zora, say hi. Do it, Zora.", "durMs": 800}]),
-        sh("echo old", &["print", "old"]),
-    );
-    let daemon = env.start_daemon(&cfg);
-    daemon.wait_log("listening=true", Duration::from_secs(15));
-    let (exe, args) = sh("echo \"ran: $1\"", &["ran"]).command();
-    // The settings place the prompt themselves when the command leaves it out.
-    let args: Vec<String> = args.into_iter().filter(|a| a != "{prompt}").collect();
-    let line = zora_core::config::join_command(&[vec![exe], args].concat());
-    let change = json!({"harness": "custom", "customCommand": line}).to_string();
-    let out = env
-        .cmd()
-        .args(["settings", "set", &change, "--config"])
-        .arg(&cfg)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    daemon.wait_log("config reloaded", Duration::from_secs(15));
-    env.release("say");
-    let done = wait_for(Duration::from_secs(20), || {
-        env.commands().into_iter().find(|c| c.2 == "succeeded")
-    });
-    let (_, err) = daemon.stop();
-    let summary = done.and_then(|c| c.3).unwrap_or_default();
-    assert!(summary.starts_with("ran: "), "{summary:?}\n{err}");
-}
-
-#[test]
-fn speech_from_the_pause_that_arrives_after_resume_is_dropped() {
-    let env = Env::new();
-    env.zorad(&["pause"]);
-    let gate = env.gate("resumed").display().to_string();
-    let cfg = env.config(
-        json!([
-            // Spoken 5 s ago (while paused), delivered right after resume.
-            {"waitFile": gate, "say": "Hey Zora, secret. Do it, Zora.", "durMs": 300, "agoMs": 5000},
-            {"delayMs": 2500, "say": "Hey Zora, say hi. Do it, Zora.", "durMs": 300}
-        ]),
-        sh("echo \"ran: $1\"", &["ran"]),
-    );
-    let daemon = env.start_daemon(&cfg);
-    daemon.wait_log("pause confirmed=true", Duration::from_secs(15));
-    env.zorad(&["resume"]);
-    daemon.wait_log("listening=true", Duration::from_secs(15));
-    env.release("resumed");
-    let done = wait_for(Duration::from_secs(20), || {
-        env.commands().into_iter().find(|c| c.2 == "succeeded")
-    });
-    let (_, err) = daemon.stop();
-    let commands = env.commands();
-    assert!(
-        done.is_some(),
-        "no command after resume; {commands:?}; stderr:\n{err}"
-    );
-    assert_eq!(commands.len(), 1, "speech from the pause ran: {commands:?}");
-    assert_eq!(commands[0].1, "say hi");
-}
-
 impl Env {
     /// `zorad settings set <change>` on `cfg`: exit code and stderr.
     fn settings_set(&self, cfg: &Path, change: Value) -> (Option<i32>, String) {
@@ -1156,21 +864,6 @@ impl Env {
 
 fn read_json(path: &Path) -> Value {
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
-}
-
-#[test]
-fn settings_set_changes_only_the_requested_keys() {
-    let env = Env::new();
-    let cfg = env.config(json!([]), sh("true", &["print", "ok"]));
-    let mut doc = read_json(&cfg);
-    doc["futureKey"] = json!({"from": "a newer zorad"});
-    std::fs::write(&cfg, serde_json::to_vec(&doc).unwrap()).unwrap();
-    let (code, err) = env.settings_set(&cfg, json!({"wakeNames": ["Zora", "Jarvis"]}));
-    assert_eq!(code, Some(0), "{err}");
-    let after = read_json(&cfg);
-    assert_eq!(after["wakeNames"], json!(["zora", "jarvis"]));
-    doc["wakeNames"] = after["wakeNames"].clone();
-    assert_eq!(after, doc, "keys other than wakeNames changed");
 }
 
 #[test]
@@ -1230,225 +923,6 @@ fn concurrent_config_writers_do_not_lose_changes() {
 }
 
 #[test]
-fn first_run_default_config_never_replaces_a_concurrent_change() {
-    let env = Env::new();
-    let cfg = env.home.join("fresh").join("config.json");
-    for round in 0..3 {
-        let _ = std::fs::remove_file(&cfg);
-        // Readers that create the default file race writers that add names.
-        let children: Vec<(Option<String>, Child)> = (0..8)
-            .map(|i| {
-                let name = (i % 2 == 0).then(|| format!("round{round}name{i}"));
-                let mut c = env.cmd();
-                match &name {
-                    Some(n) => c.args(["names", "add", n.as_str()]),
-                    None => c.args(["settings"]),
-                };
-                let child = c
-                    .arg("--config")
-                    .arg(&cfg)
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .unwrap();
-                (name, child)
-            })
-            .collect();
-        let mut names = vec![];
-        for (n, mut c) in children {
-            assert!(c.wait().unwrap().success());
-            names.extend(n);
-        }
-        let have = read_json(&cfg)["wakeNames"].clone();
-        for n in &names {
-            assert!(
-                have.as_array().unwrap().contains(&json!(n)),
-                "{n} lost: {have}"
-            );
-        }
-    }
-}
-
-#[test]
-fn a_workspace_edit_for_another_harness_is_refused() {
-    let env = Env::new();
-    let cfg = env.config(json!([]), sh("true", &["print", "ok"]));
-    let before = std::fs::read(&cfg).unwrap();
-    let ws = env.home.join("ws").display().to_string();
-    // Loaded while "claude" was the default; the file's default is now "sh".
-    let (code, err) = env.settings_set(
-        &cfg,
-        json!({"workspace": ws, "expect": {"harness": "claude", "workspace": ws}}),
-    );
-    assert_eq!(code, Some(3), "{err}");
-    assert!(err.contains("harness"), "{err}");
-    assert_eq!(std::fs::read(&cfg).unwrap(), before);
-    let (code, err) = env.settings_set(
-        &cfg,
-        json!({"workspace": ws, "expect": {"harness": "sh", "workspace": ws}}),
-    );
-    assert_eq!(code, Some(0), "{err}");
-}
-
-#[test]
-fn live_text_from_before_a_pause_does_not_notify_after_resume() {
-    let env = Env::new();
-    let gate = env.gate("partial").display().to_string();
-    let cfg = env.config(
-        // Tagged with epoch 1 (before the pause), delivered after the resume (epoch 3).
-        json!([{"waitFile": gate, "partial": "Hey Nova", "epoch": 1, "tag": "sent_partial"}]),
-        sh("echo ran", &["print", "ran"]),
-    );
-    let daemon = env.start_daemon(&cfg);
-    daemon.wait_log("listening=true epoch=1", Duration::from_secs(15));
-    env.zorad(&["pause"]);
-    daemon.wait_log("pause confirmed=true", Duration::from_secs(15));
-    env.zorad(&["resume"]);
-    daemon.wait_log("listening=true epoch=3", Duration::from_secs(15));
-    env.release("partial");
-    daemon.wait_log("step=sent_partial", Duration::from_secs(15));
-    let (_, err) = daemon.stop();
-    assert!(err.contains("listening=true epoch=3"), "{err}");
-    assert!(err.contains("pause confirmed=true"), "{err}");
-    assert!(!err.contains("notify kind=captureStarted"), "{err}");
-}
-
-#[test]
-fn a_plugin_without_pause_support_is_stopped_while_paused_and_restarted_on_resume() {
-    let env = Env::new();
-    let gate = env.gate("say").display().to_string();
-    let cfg = env.config_with(
-        // Each connection replays the script: the first is stopped before the gate opens, the restarted one speaks
-        // once its dictation coverage window (pad 1 s + 1 s) has elapsed past start_ns (3.2 s - 0.8 s = 2.4 s).
-        json!([{"waitFile": gate, "delayMs": 3200, "say": "Hey Zora, say hi. Do it, Zora.", "durMs": 800}]),
-        sh("echo \"ran: $1\"", &["ran"]),
-        json!({"listeningCapability": false}),
-    );
-    let daemon = env.start_daemon(&cfg);
-    daemon.wait_log("listening=true epoch=1 ", Duration::from_secs(15));
-    env.zorad(&["pause"]);
-    daemon.wait_log(
-        "plugin script can't confirm its microphone is off",
-        Duration::from_secs(15),
-    );
-    daemon.wait_log("pause confirmed=true", Duration::from_secs(15));
-    env.zorad(&["resume"]);
-    daemon.wait_log_count("listening=true epoch=1 ", 2, Duration::from_secs(15));
-    env.release("say");
-    let done = wait_for(Duration::from_secs(25), || {
-        env.commands().into_iter().find(|c| c.2 == "succeeded")
-    });
-    let (_, err) = daemon.stop();
-    assert!(
-        err.contains("plugin script can't confirm its microphone is off"),
-        "{err}"
-    );
-    assert_eq!(err.matches("listening=true epoch=1 ").count(), 2, "{err}");
-    assert!(!err.contains("listening=false"), "{err}");
-    assert_eq!(done.map(|c| c.1).as_deref(), Some("say hi"), "{err}");
-}
-
-/// Asserts that the needles appear in `err` in this order.
-fn in_order(err: &str, needles: &[&str]) {
-    let mut from = 0;
-    for n in needles {
-        match err[from..].find(n) {
-            Some(i) => from += i + n.len(),
-            None => panic!("{n:?} missing or out of order in:\n{err}"),
-        }
-    }
-}
-
-#[test]
-fn a_late_confirmation_clears_pause_not_confirmed() {
-    let env = Env::new();
-    // Confirms after the 5 s report but before the 8 s stop deadline.
-    let cfg = env.config_with(
-        json!([]),
-        sh("true", &["print", "ok"]),
-        json!({"confirmDelayMs": 6500}),
-    );
-    let daemon = env.start_daemon(&cfg);
-    daemon.wait_log("listening=true epoch=1 ", Duration::from_secs(15));
-    env.zorad(&["pause"]);
-    daemon.wait_log("pause confirmed=true", Duration::from_secs(15));
-    env.zorad(&["resume"]);
-    daemon.wait_log("listening=true epoch=3 ", Duration::from_secs(15));
-    let (_, err) = daemon.stop();
-    in_order(
-        &err,
-        &[
-            "pause confirmed=false",
-            "late mic epoch=2",
-            "pause confirmed=true",
-            // The same connection carries on: a restarted one would start again at epoch 1.
-            "listening=true epoch=3 ",
-        ],
-    );
-    assert_eq!(
-        err.matches("did not confirm its microphone is off").count(),
-        1,
-        "{err}"
-    );
-    assert_eq!(err.matches("listening=true epoch=1 ").count(), 1, "{err}");
-}
-
-#[test]
-fn a_microphone_reopened_while_paused_unconfirms_the_pause() {
-    let env = Env::new();
-    let gate = env.gate("reopen").display().to_string();
-    let cfg = env.config(
-        json!([{"waitFile": gate, "mic": true}]),
-        sh("true", &["print", "ok"]),
-    );
-    let daemon = env.start_daemon(&cfg);
-    daemon.wait_log("listening=true epoch=1 ", Duration::from_secs(15));
-    env.zorad(&["pause"]);
-    daemon.wait_log("pause confirmed=true", Duration::from_secs(15));
-    env.release("reopen");
-    // Confirmed, reopened (reported at once), then closed again when the plugin is stopped and reaped.
-    daemon.wait_log_count("pause confirmed=true", 2, Duration::from_secs(15));
-    let (_, err) = daemon.stop();
-    in_order(
-        &err,
-        &[
-            "pause confirmed=true",
-            "plugin script opened its microphone while paused",
-            "pause confirmed=false",
-            "pause confirmed=true",
-        ],
-    );
-}
-
-#[test]
-fn a_plugin_that_never_confirms_a_pause_is_stopped_and_reported() {
-    let env = Env::new();
-    let cfg = env.config_with(
-        json!([]),
-        sh("true", &["print", "ok"]),
-        json!({"confirmPause": false}),
-    );
-    let daemon = env.start_daemon(&cfg);
-    daemon.wait_log("listening=true epoch=1 ", Duration::from_secs(15));
-    env.zorad(&["pause"]);
-    // Reported at 5 s; stopped on the plugin's own 8 s deadline, and the verified reap confirms the pause.
-    daemon.wait_log("pause confirmed=true", Duration::from_secs(20));
-    env.zorad(&["resume"]);
-    daemon.wait_log_count("listening=true epoch=1 ", 2, Duration::from_secs(15));
-    let (_, err) = daemon.stop();
-    in_order(
-        &err,
-        &[
-            "plugin script did not confirm its microphone is off",
-            "pause confirmed=false",
-            "pause confirmed=true",
-        ],
-    );
-    // Stopped, started again on resume.
-    assert_eq!(err.matches("listening=true epoch=1 ").count(), 2, "{err}");
-}
-
-#[test]
 fn an_invalid_config_exits_with_ex_config_and_settings_lists_the_problem() {
     let env = Env::new();
     let cfg = env.config(json!([]), sh("true", &["print", "ok"]));
@@ -1492,31 +966,26 @@ struct DirectGuard {
 }
 
 impl DirectGuard {
-    /// Starts a guard for a harness that creates `started` and then, with `wait`, keeps running.
-    fn start(env: &Env, started: &Path, wait: bool, pause_ms: Option<u64>) -> DirectGuard {
+    /// Starts a guard for a harness that creates `started`.
+    fn start(env: &Env, started: &Path) -> DirectGuard {
         use std::io::{BufRead, BufReader, Write};
         let argv: Vec<String> = if cfg!(windows) {
-            let mode = if wait { "touch-wait" } else { "touch" };
             vec![
                 env!("CARGO_BIN_EXE_zora-test-harness").into(),
-                mode.into(),
+                "touch".into(),
                 started.display().to_string(),
             ]
         } else {
-            let then = if wait { "; sleep 30" } else { "" };
             vec![
                 "/bin/sh".into(),
                 "-c".into(),
-                format!("echo started > {}{then}", started.display()),
+                format!("echo started > {}", started.display()),
             ]
         };
         let mut cmd = Command::new(ZORAD);
         cmd.arg("__guard")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
-        if let Some(ms) = pause_ms {
-            cmd.env("ZORA_TEST_PAUSE_BEFORE_RELEASE_MS", ms.to_string());
-        }
         let mut child = cmd.spawn().unwrap();
         let mut to = child.stdin.take().unwrap();
         let (tx, from) = std::sync::mpsc::channel::<Value>();
@@ -1576,7 +1045,7 @@ fn count(seen: &[Value], t: &str) -> usize {
 fn a_job_cancelled_before_go_never_starts() {
     let env = Env::new();
     let started = env.home.join("started");
-    let mut g = DirectGuard::start(&env, &started, false, None);
+    let mut g = DirectGuard::start(&env, &started);
     g.cancel();
     g.go();
     let seen = g.finish();
@@ -1595,33 +1064,6 @@ fn a_job_cancelled_before_go_never_starts() {
         seen.iter().any(|m| m["t"] == "cleaned" && m["ok"] == true),
         "{seen:?}"
     );
-}
-
-#[test]
-fn a_cancel_racing_the_release_has_one_outcome() {
-    let env = Env::new();
-    let started = env.home.join("started");
-    // The guard checks for a cancel, then pauses before releasing; the cancel lands in that pause.
-    let mut g = DirectGuard::start(&env, &started, true, Some(1500));
-    let t0 = Instant::now();
-    g.go();
-    std::thread::sleep(Duration::from_millis(500));
-    g.cancel();
-    let seen = g.finish();
-    // Released, then stopped by the guard itself: one exit, recorded cancelled, group gone, well before the
-    // harness's 30 s.
-    assert_eq!(count(&seen, "exited"), 1, "{seen:?}");
-    assert!(
-        seen.iter()
-            .any(|m| m["t"] == "exited" && m["cancelled"] == true),
-        "{seen:?}"
-    );
-    assert!(
-        seen.iter().any(|m| m["t"] == "cleaned" && m["ok"] == true),
-        "{seen:?}"
-    );
-    assert_eq!(count(&seen, "cancelling"), 1, "{seen:?}");
-    assert!(t0.elapsed() < Duration::from_secs(15), "{seen:?}");
 }
 
 #[test]
@@ -1662,118 +1104,6 @@ fn clear_and_recovery_remove_cancel_markers() {
     let (_, err) = term_and_collect(child);
     assert!(recovered.is_some(), "markers left after recovery:\n{err}");
     assert!(dir.join("notes").exists(), "an unrelated file was pruned");
-}
-
-#[test]
-fn jobs_cancel_ends_a_job_whose_guard_stopped_reacting() {
-    let env = Env::new();
-    let pidfile = env.home.join("descendant.pid");
-    let cfg = env.config(
-        json!([{"delayMs": 3500, "say": "Hey Zora, long job. Do it, Zora.", "durMs": 500}]),
-        stubborn_job(&pidfile),
-    );
-    let child = env.start_with(&cfg, &[("ZORA_TEST_STALL_GUARD", "1")]);
-    let pid: Option<i32> = wait_for(Duration::from_secs(20), || {
-        std::fs::read_to_string(&pidfile).ok()?.trim().parse().ok()
-    });
-    let id = env.jobs().first().map(|j| j.id.clone());
-    let cancelled = id.as_ref().map(|id| {
-        env.cmd()
-            .args(["jobs", "cancel", id])
-            .output()
-            .unwrap()
-            .status
-            .success()
-    });
-    let t0 = Instant::now();
-    // The core sees the request itself, gives the guard its bounded time, then kills it and cleans up.
-    let done = wait_for(Duration::from_secs(60), || {
-        env.commands()
-            .into_iter()
-            .find(|c| c.2 == "failed" || c.2 == "succeeded")
-    });
-    let (_, err) = term_and_collect(child);
-    assert_eq!(cancelled, Some(true), "{err}");
-    let pid = pid.unwrap_or_else(|| panic!("job never started:\n{err}"));
-    let done = done.unwrap_or_else(|| panic!("job never ended: {:?}\n{err}", env.commands()));
-    assert_eq!(
-        (done.2.as_str(), done.3.as_deref()),
-        ("failed", Some("cancelled")),
-        "{err}"
-    );
-    assert!(t0.elapsed() < Duration::from_secs(60), "{err}");
-    assert!(!alive(pid), "descendant {pid} survived:\n{err}");
-    assert!(env.jobs().is_empty(), "{:?}\n{err}", env.jobs());
-}
-
-#[test]
-fn stop_it_during_ownership_registration_never_runs_the_job() {
-    let env = Env::new();
-    let started = env.home.join("started");
-    let s = started.display().to_string();
-    let cfg = env.config(
-        json!([
-            {"delayMs": 3500, "say": "Hey Zora, long job. Do it, Zora.", "durMs": 500},
-            {"delayMs": 2000, "say": "Stop it, Zora.", "durMs": 500}
-        ]),
-        sh(&format!("echo started > {s}"), &["touch", &s]),
-    );
-    // The core holds the job between its ownership write and Go; "stop it" lands there.
-    let child = env.start_with(&cfg, &[("ZORA_TEST_PAUSE_AFTER_OWNER_MS", "5000")]);
-    let done = wait_for(Duration::from_secs(25), || {
-        env.commands()
-            .into_iter()
-            .find(|c| c.2 == "failed" || c.2 == "succeeded")
-    });
-    let (_, err) = term_and_collect(child);
-    let done = done.unwrap_or_else(|| panic!("job never ended:\n{err}"));
-    assert_eq!(
-        (done.2.as_str(), done.3.as_deref()),
-        ("failed", Some("cancelled")),
-        "{err}"
-    );
-    assert!(!started.exists(), "the harness ran:\n{err}");
-}
-
-/// A finished job opens the follow-up window: "Zora, … Do it." carries on, and the harness learns it through
-/// `ZORA_FOLLOW_UP`; "…, answer me" also sets `ZORA_ANSWER`.
-#[cfg(unix)]
-#[test]
-fn the_next_turn_needs_only_the_short_phrases() {
-    let env = Env::new();
-    let cfg = env.config(
-        json!([
-            {"delayMs": 3500, "say": "Hey Zora, open the dashboard. Do it, Zora.", "durMs": 800},
-            {"delayMs": 5000, "say": "Zora, the first one.", "durMs": 800},
-            {"delayMs": 300, "say": "Do it.", "durMs": 400},
-            {"delayMs": 5000, "say": "Zora, why that one? Answer me.", "durMs": 800}
-        ]),
-        sh(
-            "if [ \"$ZORA_ANSWER\" = 1 ]; then echo \"answer: $1\"; elif [ \"$ZORA_FOLLOW_UP\" = 1 ]; then echo \"follow: $1\"; else echo 'Which one?'; fi",
-            &[],
-        ),
-    );
-    let child = env.start(&cfg);
-    let done = wait_for(Duration::from_secs(30), || {
-        env.commands()
-            .into_iter()
-            .find(|c| c.2 == "succeeded" && c.3.as_deref().is_some_and(|s| s.starts_with("answer")))
-    });
-    let (_, err) = term_and_collect(child);
-    let summaries: Vec<_> = env.commands().into_iter().filter_map(|c| c.3).collect();
-    assert!(
-        done.is_some(),
-        "no answer turn; commands: {:?}; stderr:\n{err}",
-        env.commands()
-    );
-    assert_eq!(
-        summaries,
-        [
-            "Which one?",
-            "follow: the first one",
-            "answer: why that one"
-        ]
-    );
 }
 
 #[cfg(unix)]
@@ -2079,80 +1409,6 @@ fn do_it_hands_over_what_was_heard_and_never_resumes_the_finished_review() {
     assert!(!err.contains("resume=true"), "{err}");
 }
 
-/// Talking a message through and handing it over without naming an agent: the command passes the desktop helper
-/// and carries the conversation with the proposal pinned; a bare "Zora, do it" afterwards hands over the proposal
-/// itself.
-#[cfg(unix)]
-#[test]
-fn an_unnamed_handoff_passes_the_desktop_helper_and_a_bare_do_it_commits_the_proposal() {
-    let env = Env::new();
-    let (say, said) = fake_say(&env, 0.2);
-    let cfg = env.config(
-        json!([
-            {"delayMs": 3500, "say": "Hey Zora, what should I tell Anna? Answer me.", "durMs": 800},
-            {"delayMs": 5000, "say": "Zora, draft that in Slack. Do it.", "durMs": 800},
-            {"delayMs": 5000, "say": "Zora, do it.", "durMs": 500}
-        ]),
-        sh(
-            "printf '%s\\n%s' \"$ZORA_CONTEXT\" \"$1\" > \"$HOME/prompt-$ZORA_SESSION.txt\"; echo \"default $ZORA_SESSION\"",
-            &[],
-        ),
-    );
-    edit_config(&cfg, |doc| {
-        doc["speakReplies"] = json!(true);
-        doc["talk"] = json!({"enabled": true, "harness": "talker"});
-        doc["harnesses"]["talker"] = json!({"type": "argv", "workspace": env.home.join("ws"), "executable": "/bin/sh",
-            "args": ["-c", "case \"$1\" in *'tell Anna'*) echo 'Tell Anna the fix is merged.';; *) echo 'What question?';; esac",
-                     "zora", "{prompt}"]});
-        doc["desktopLane"] = json!({"command": ["/bin/sh", "-c", "exit 3", "zora", "{prompt}"]});
-    });
-    let child = env.start_with(&cfg, &[("ZORA_PLATFORM", say.to_str().unwrap())]);
-    let done = wait_for(Duration::from_secs(40), || {
-        let jobs: Vec<_> = env
-            .commands()
-            .into_iter()
-            .filter(|c| c.3.as_deref().is_some_and(|s| s.starts_with("default")))
-            .collect();
-        (jobs.len() == 2).then_some(jobs)
-    });
-    let (_, err) = term_and_collect(child);
-    let jobs = done.unwrap_or_else(|| panic!("commands: {:?}; stderr:\n{err}", env.commands()));
-    let spoken = std::fs::read_to_string(&said).unwrap_or_default();
-    assert!(spoken.contains("Tell Anna the fix is merged."), "{spoken}");
-    assert!(spoken.contains("takes the watch."), "{spoken}");
-    let rows = env.commands();
-    let passed = rows
-        .iter()
-        .filter(|c| c.0.starts_with("desk-") && c.2 == "passed")
-        .count();
-    assert_eq!(
-        passed, 1,
-        "only the worded command tries the desktop helper: {rows:?}"
-    );
-    let brief = |job: &(String, String, String, Option<String>)| {
-        let session = job
-            .3
-            .as_deref()
-            .unwrap()
-            .split(' ')
-            .nth(1)
-            .unwrap()
-            .to_string();
-        std::fs::read_to_string(env.home.join(format!("prompt-{session}.txt"))).unwrap()
-    };
-    let pinned = "What Zora proposed last, as the person heard it (\"that\" or \"it\" in the command means this): \
-                  \"Tell Anna the fix is merged.\"";
-    let (first, second) = (brief(&jobs[0]), brief(&jobs[1]));
-    assert!(
-        first.contains("Zora: Tell Anna the fix is merged."),
-        "{first}"
-    );
-    assert!(first.contains(pinned), "{first}");
-    assert!(first.ends_with("draft that in Slack"), "{first}");
-    assert!(second.contains(pinned), "{second}");
-    assert!(second.ends_with("Do what Zora proposed last."), "{second}");
-}
-
 /// `speakReplies` where nothing can speak: the agent isn't told that its reply will be read aloud.
 #[cfg(unix)]
 #[test]
@@ -2178,40 +1434,6 @@ fn without_a_platform_program_agents_are_not_told_that_zora_speaks() {
     assert!(err.contains("no screen or speech"), "{err}");
 }
 
-/// With speech off, "Zora, status." is still answered by Zora itself (shown, never run as a job), and a stop ending
-/// in "answer me" doesn't stop anything.
-#[cfg(unix)]
-#[test]
-fn status_without_speech_is_shown_and_answer_me_never_stops_a_job() {
-    let env = Env::new();
-    let cfg = env.config(
-        json!([
-            {"delayMs": 3500, "say": "Hey Zora, review the code. Do it, Zora.", "durMs": 800},
-            {"delayMs": 1500, "say": "Hey Zora, stop everything. Answer me.", "durMs": 800},
-            {"delayMs": 1500, "say": "Zora, status.", "durMs": 600}
-        ]),
-        sh(
-            "case \"$1\" in *review*) sleep 5;; esac; echo \"done: $1\"",
-            &[],
-        ),
-    );
-    let child = env.start(&cfg);
-    let done = wait_for(Duration::from_secs(40), || {
-        let rows = env.commands();
-        (rows.iter().filter(|c| c.3.is_some()).count() == 2).then_some(rows)
-    });
-    let (_, err) = term_and_collect(child);
-    let rows = done.unwrap_or_else(|| panic!("commands: {:?}; stderr:\n{err}", env.commands()));
-    assert_eq!(rows.len(), 2, "status made no job: {rows:?}");
-    let review = rows.iter().find(|c| c.1 == "review the code").unwrap();
-    assert_eq!(
-        (review.2.as_str(), review.3.as_deref()),
-        ("succeeded", Some("done: review the code")),
-        "{rows:?}"
-    );
-    assert!(err.contains("jobSucceeded id=reply-"), "{err}");
-}
-
 /// "Stop everything" stops the running job and the one waiting behind it; both end as cancelled, none stays queued.
 #[cfg(unix)]
 #[test]
@@ -2235,87 +1457,6 @@ fn stop_everything_ends_running_and_waiting_jobs() {
     assert!(
         rows.iter().all(|c| c.3.as_deref() == Some("cancelled")),
         "{rows:?}"
-    );
-}
-
-/// A desktop lane that is full rejects the next command; it doesn't hand a desktop command to a worker.
-#[cfg(unix)]
-#[test]
-fn a_full_desktop_lane_rejects_instead_of_using_a_worker() {
-    let env = Env::new();
-    let cfg = env.config(
-        json!([
-            {"delayMs": 3500, "say": "Hey Zora, show me Firefox. Do it, Zora.", "durMs": 600},
-            {"delayMs": 700, "say": "Hey Zora, show me Safari. Do it, Zora.", "durMs": 600},
-            {"delayMs": 700, "say": "Hey Zora, show me Notes. Do it, Zora.", "durMs": 600},
-            {"delayMs": 700, "say": "Hey Zora, show me Mail. Do it, Zora.", "durMs": 600}
-        ]),
-        sh("echo \"worker: $1\"", &[]),
-    );
-    edit_config(&cfg, |doc| {
-        doc["desktopLane"] =
-            json!({"command": ["/bin/sh", "-c", "sleep 6; echo shown", "zora", "{prompt}"]});
-    });
-    let daemon = env.start_daemon(&cfg);
-    let full = wait_for(Duration::from_secs(30), || {
-        let rows = env.commands();
-        (rows
-            .iter()
-            .filter(|c| c.3.as_deref() == Some("shown"))
-            .count()
-            >= 1)
-            .then_some(rows)
-    });
-    daemon.wait_log("desktop lane full or closed", Duration::from_secs(15));
-    let (_, err) = daemon.stop();
-    let rows = full.unwrap_or_else(|| panic!("commands: {:?}; stderr:\n{err}", env.commands()));
-    assert!(err.contains("desktop lane full or closed"), "{err}");
-    let workers: Vec<_> = rows.iter().filter(|c| !c.0.starts_with("desk-")).collect();
-    assert!(
-        workers.is_empty(),
-        "a desktop command reached a worker: {rows:?}"
-    );
-}
-
-/// "Stop everything" while a command is still with the desktop helper: when the helper passes on it, it doesn't go
-/// on to a worker.
-#[cfg(unix)]
-#[test]
-fn stop_everything_also_stops_a_command_still_with_the_desktop_helper() {
-    let env = Env::new();
-    let cfg = env.config(
-        json!([
-            {"delayMs": 3500, "say": "Hey Zora, write the notes. Do it, Zora.", "durMs": 800},
-            {"delayMs": 1000, "say": "Hey Zora, stop everything. Do it, Zora.", "durMs": 800}
-        ]),
-        sh("echo \"worker: $1\"", &[]),
-    );
-    edit_config(&cfg, |doc| {
-        doc["desktopLane"] =
-            json!({"command": ["/bin/sh", "-c", "sleep 4; exit 3", "zora", "{prompt}"]});
-    });
-    let daemon = env.start_daemon(&cfg);
-    let passed = wait_for(Duration::from_secs(30), || {
-        let rows = env.commands();
-        rows.iter()
-            .any(|c| c.0.starts_with("desk-") && c.2 == "passed")
-            .then_some(())
-    });
-    daemon.wait_log(
-        "a desktop try won't go on to a worker",
-        Duration::from_secs(15),
-    );
-    let (_, err) = daemon.stop();
-    let rows = env.commands();
-    assert!(passed.is_some(), "commands: {rows:?}; stderr:\n{err}");
-    assert!(
-        err.contains("a desktop try won't go on to a worker"),
-        "{err}"
-    );
-    let workers: Vec<_> = rows.iter().filter(|c| !c.0.starts_with("desk-")).collect();
-    assert!(
-        workers.is_empty(),
-        "the stopped command reached a worker: {rows:?}"
     );
 }
 

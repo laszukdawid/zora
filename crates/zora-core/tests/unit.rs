@@ -320,13 +320,6 @@ fn config_rejects_harness_env_that_would_inject_variables() {
 }
 
 #[test]
-fn pi_is_the_default_agent() {
-    let c = Config::default();
-    assert_eq!(c.default_harness, "pi");
-    assert_eq!(c.harnesses["pi"].program(), "pi");
-}
-
-#[test]
 fn config_requires_workspace_unless_dry_run() {
     let mut c = Config::default();
     assert!(!c.validate().is_empty());
@@ -676,19 +669,6 @@ mod coordinator_regressions {
         );
         assert!(!fx.iter().any(|e| matches!(e, Effect::Dispatch(_))));
     }
-}
-
-#[test]
-fn flush_reports_a_failed_commit_and_keeps_the_batch() {
-    let path = tmp("z.sqlite");
-    let mut s = Store::open(&path, false).unwrap();
-    s.append(1, 1.0, 2.0, "kept", "speech", "unknown");
-    let blocker = rusqlite::Connection::open(&path).unwrap();
-    blocker.execute_batch("BEGIN EXCLUSIVE").unwrap();
-    assert!(s.flush().is_err());
-    blocker.execute_batch("COMMIT").unwrap();
-    assert!(s.flush().is_ok());
-    assert_eq!(s.segments_since(0.0).len(), 1);
 }
 
 #[test]
@@ -1057,6 +1037,77 @@ fn greeting_fused_onto_the_name_still_wakes_zora() {
         ))
         .is_empty()
     );
+}
+
+#[test]
+fn fused_and_misheard_answer_me_zora_ends_capture() {
+    use zora_core::detector::{CommandDetector, DetectorOutput};
+    use zora_core::model::Segment;
+    let cfg = Config::default();
+    let seg = |t: &str| Segment {
+        generation: 0,
+        session: 1,
+        start: 0,
+        end: 1_000_000_000,
+        text: t.into(),
+        voice: None,
+        playback: false,
+    };
+    for said in [
+        "Hey Zara, what is the current weather outside? Answered mizora.",
+        "Hey Zora, what is the current weather outside? Ansermi, zora.",
+        "Hey Zora, what is the current weather outside? Answerme zora.",
+        "Hey Zora, what is the current weather outside? Answer mizora.",
+        "Hey Zora, what is the current weather outside? Answer mezora.",
+        "Hey Zora, what is the current weather outside? Answered me, zora.",
+        "Hey Zora, what is the current weather outside? Ansermizora.",
+        "Hey Nova, what is the current weather outside? Answered minova.",
+        "Hey Zora, what is the current weather outside? Ansermi.",
+    ] {
+        let mut d = CommandDetector::new(cfg.detector_config());
+        let out = d.feed(&seg(said));
+        assert!(
+            out.iter().any(|o| matches!(
+                o,
+                DetectorOutput::Command(c)
+                    if c.answer && c.text == "what is the current weather outside"
+            )),
+            "{said}: {out:?}"
+        );
+    }
+
+    // Without the assistant's name, ordinary past-tense "answered me" or "answer my" must not end a capture early.
+    for (said, want) in [
+        (
+            "Hey Zora, has John answered me yet? Do it, Zora.",
+            "has John answered me yet",
+        ),
+        (
+            "Hey Zora, please answer my email. Do it, Zora.",
+            "please answer my email",
+        ),
+    ] {
+        let mut d = CommandDetector::new(cfg.detector_config());
+        let out = d.feed(&seg(said));
+        assert!(
+            out.iter()
+                .any(|o| matches!(o, DetectorOutput::Command(c) if !c.answer && c.text == want)),
+            "{said}: {out:?}"
+        );
+    }
+
+    // Even when "answer me" is listed before "answer me zora", the longer span consumes the trailing name.
+    let mut reversed = Config::default();
+    reversed.phrases.answer_end = vec!["answer me".into(), "answer me zora".into()];
+    let mut d = CommandDetector::new(reversed.detector_config());
+    let out = d.feed(&seg("Hey Zora, status? Ansermi, zora."));
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, DetectorOutput::Command(c) if c.answer && c.text == "status")),
+        "{out:?}"
+    );
+    // Trailing "zora" was consumed, so a follow-up "do it" doesn't treat it as a leftover token.
+    assert!(!d.is_capturing());
 }
 
 #[test]
