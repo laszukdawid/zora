@@ -1060,6 +1060,77 @@ fn greeting_fused_onto_the_name_still_wakes_zora() {
 }
 
 #[test]
+fn fused_and_misheard_answer_me_zora_ends_capture() {
+    use zora_core::detector::{CommandDetector, DetectorOutput};
+    use zora_core::model::Segment;
+    let cfg = Config::default();
+    let seg = |t: &str| Segment {
+        generation: 0,
+        session: 1,
+        start: 0,
+        end: 1_000_000_000,
+        text: t.into(),
+        voice: None,
+        playback: false,
+    };
+    for said in [
+        "Hey Zara, what is the current weather outside? Answered mizora.",
+        "Hey Zora, what is the current weather outside? Ansermi, zora.",
+        "Hey Zora, what is the current weather outside? Answerme zora.",
+        "Hey Zora, what is the current weather outside? Answer mizora.",
+        "Hey Zora, what is the current weather outside? Answer mezora.",
+        "Hey Zora, what is the current weather outside? Answered me, zora.",
+        "Hey Zora, what is the current weather outside? Ansermizora.",
+        "Hey Nova, what is the current weather outside? Answered minova.",
+        "Hey Zora, what is the current weather outside? Ansermi.",
+    ] {
+        let mut d = CommandDetector::new(cfg.detector_config());
+        let out = d.feed(&seg(said));
+        assert!(
+            out.iter().any(|o| matches!(
+                o,
+                DetectorOutput::Command(c)
+                    if c.answer && c.text == "what is the current weather outside"
+            )),
+            "{said}: {out:?}"
+        );
+    }
+
+    // Without the assistant's name, ordinary past-tense "answered me" or "answer my" must not end a capture early.
+    for (said, want) in [
+        (
+            "Hey Zora, has John answered me yet? Do it, Zora.",
+            "has John answered me yet",
+        ),
+        (
+            "Hey Zora, please answer my email. Do it, Zora.",
+            "please answer my email",
+        ),
+    ] {
+        let mut d = CommandDetector::new(cfg.detector_config());
+        let out = d.feed(&seg(said));
+        assert!(
+            out.iter()
+                .any(|o| matches!(o, DetectorOutput::Command(c) if !c.answer && c.text == want)),
+            "{said}: {out:?}"
+        );
+    }
+
+    // Even when "answer me" is listed before "answer me zora", the longer span consumes the trailing name.
+    let mut reversed = Config::default();
+    reversed.phrases.answer_end = vec!["answer me".into(), "answer me zora".into()];
+    let mut d = CommandDetector::new(reversed.detector_config());
+    let out = d.feed(&seg("Hey Zora, status? Ansermi, zora."));
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, DetectorOutput::Command(c) if c.answer && c.text == "status")),
+        "{out:?}"
+    );
+    // Trailing "zora" was consumed, so a follow-up "do it" doesn't treat it as a leftover token.
+    assert!(!d.is_capturing());
+}
+
+#[test]
 fn claude_plain_text_answer_is_the_whole_summary() {
     let spec = HarnessSpec::from_config(
         "claude",
