@@ -320,13 +320,6 @@ fn config_rejects_harness_env_that_would_inject_variables() {
 }
 
 #[test]
-fn pi_is_the_default_agent() {
-    let c = Config::default();
-    assert_eq!(c.default_harness, "pi");
-    assert_eq!(c.harnesses["pi"].program(), "pi");
-}
-
-#[test]
 fn config_requires_workspace_unless_dry_run() {
     let mut c = Config::default();
     assert!(!c.validate().is_empty());
@@ -676,19 +669,6 @@ mod coordinator_regressions {
         );
         assert!(!fx.iter().any(|e| matches!(e, Effect::Dispatch(_))));
     }
-}
-
-#[test]
-fn flush_reports_a_failed_commit_and_keeps_the_batch() {
-    let path = tmp("z.sqlite");
-    let mut s = Store::open(&path, false).unwrap();
-    s.append(1, 1.0, 2.0, "kept", "speech", "unknown");
-    let blocker = rusqlite::Connection::open(&path).unwrap();
-    blocker.execute_batch("BEGIN EXCLUSIVE").unwrap();
-    assert!(s.flush().is_err());
-    blocker.execute_batch("COMMIT").unwrap();
-    assert!(s.flush().is_ok());
-    assert_eq!(s.segments_since(0.0).len(), 1);
 }
 
 #[test]

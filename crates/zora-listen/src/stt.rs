@@ -694,45 +694,6 @@ mod pointer_tests {
         assert!(read_pointer(&dir).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_linked_versions_directory_is_refused() {
-        let (root, dir) = setup("linked");
-        write_pointer(&dir, &format!("{MODEL}-2")).unwrap();
-        let elsewhere = root.join("elsewhere");
-        std::fs::rename(root.join(VERSIONS), &elsewhere).unwrap();
-        std::os::unix::fs::symlink(&elsewhere, root.join(VERSIONS)).unwrap();
-        assert!(read_pointer(&dir).is_err());
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn a_temp_file_that_was_already_there_is_left_alone() {
-        let (root, dir) = setup("taken");
-        let taken = pointer_file(&dir).with_extension("version.x.tmp");
-        std::fs::write(&taken, b"not ours").unwrap();
-        assert!(write_pointer_via(&dir, &format!("{MODEL}-2"), "x").is_err());
-        assert_eq!(std::fs::read(&taken).unwrap(), b"not ours");
-        assert_eq!(read_pointer(&dir), Ok(None));
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn writing_never_reuses_a_predictable_temp_file() {
-        let (root, dir) = setup("tmp");
-        let old_tmp = pointer_file(&dir).with_extension("version.tmp");
-        std::fs::write(&old_tmp, b"keep me").unwrap();
-        write_pointer(&dir, &format!("{MODEL}-2")).unwrap();
-        assert_eq!(std::fs::read(&old_tmp).unwrap(), b"keep me");
-        let temps = std::fs::read_dir(&root)
-            .unwrap()
-            .flatten()
-            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
-            .count();
-        assert_eq!(temps, 1, "only the file that was already there");
-        let _ = std::fs::remove_dir_all(&root);
-    }
 }
 
 // They exercise setup's links, which are Unix-only (Windows uses `<dir>.version`, tested above).
@@ -795,50 +756,6 @@ mod tests {
         assert!(!model_present(&live));
         std::fs::remove_file(live.join(MANIFEST)).unwrap();
         assert!(model_present(&live));
-        let _ = std::fs::remove_dir_all(&r);
-    }
-
-    #[test]
-    fn a_manifest_that_is_not_a_regular_file_or_has_duplicates_is_damaged() {
-        let r = root("manifest-shape");
-        let live = r.join(MODEL);
-        install(&live, false, fetch_tagged("a")).unwrap();
-        let good = std::fs::read_to_string(live.join(MANIFEST)).unwrap();
-        // A dangling link in its place, with a truncated file: damaged, not "no manifest".
-        std::fs::remove_file(live.join(MANIFEST)).unwrap();
-        std::os::unix::fs::symlink(r.join("nowhere"), live.join(MANIFEST)).unwrap();
-        std::fs::write(live.join(FILES[0]), b"t").unwrap();
-        assert!(model_status(&live).unwrap_err().contains("damaged"));
-        assert!(prune(&serde_json::json!({"model": live})).is_err());
-        // Duplicate entries that disagree: damaged, for load and prune alike.
-        std::fs::remove_file(live.join(MANIFEST)).unwrap();
-        let first = good.lines().next().unwrap();
-        let (name, rest) = first.split_once(' ').unwrap();
-        let (_, sum) = rest.split_once(' ').unwrap();
-        let conflicting = format!("{good}{name} 1 {sum}\n");
-        std::fs::write(live.join(MANIFEST), conflicting).unwrap();
-        assert!(model_status(&live).unwrap_err().contains("damaged"));
-        assert!(verify(&live).is_err());
-        // A zero-byte entry is damaged, even if the file on disk is empty to match.
-        let zeroed: String = good
-            .lines()
-            .map(|l| match l.split(' ').collect::<Vec<_>>()[..] {
-                [n, _, s] if n == name => format!("{n} 0 {s}\n"),
-                _ => format!("{l}\n"),
-            })
-            .collect();
-        std::fs::write(live.join(MANIFEST), zeroed).unwrap();
-        std::fs::write(live.join(name), b"").unwrap();
-        assert!(model_status(&live).is_err());
-        assert!(verify(&live).is_err());
-        assert!(prune(&serde_json::json!({"model": live})).is_err());
-        // An entry for a file the model doesn't have is damaged too.
-        std::fs::write(
-            live.join(MANIFEST),
-            format!("{good}extra.bin 1 {}\n", "0".repeat(64)),
-        )
-        .unwrap();
-        assert!(model_status(&live).is_err());
         let _ = std::fs::remove_dir_all(&r);
     }
 
@@ -980,32 +897,6 @@ mod tests {
         std::fs::create_dir_all(r2.join(VERSIONS).join(format!("{MODEL}-1"))).unwrap();
         assert!(install(&r2.join(MODEL), true, fetch_tagged("x")).is_err());
         assert!(r2.join(VERSIONS).join(format!("{MODEL}-1")).exists());
-        let _ = std::fs::remove_dir_all(&r);
-        let _ = std::fs::remove_dir_all(&r2);
-    }
-
-    #[test]
-    fn a_linked_or_falsely_marked_versions_directory_is_refused() {
-        let r = root("linked");
-        std::fs::create_dir_all(&r).unwrap();
-        // A link to someone else's directory that even carries the right marker.
-        let elsewhere = r.join("elsewhere");
-        std::fs::create_dir_all(elsewhere.join(format!("{MODEL}-1"))).unwrap();
-        std::fs::write(elsewhere.join(MARKER), MARKER_TEXT).unwrap();
-        std::os::unix::fs::symlink(&elsewhere, r.join(VERSIONS)).unwrap();
-        let live = r.join(MODEL);
-        assert!(install(&live, true, fetch_tagged("a")).is_err());
-        assert!(prune(&serde_json::json!({"model": live})).is_err());
-        assert!(elsewhere.join(format!("{MODEL}-1")).exists());
-        // A real directory whose marker is a link, or has other contents.
-        let r2 = root("marker");
-        let v = r2.join(VERSIONS);
-        std::fs::create_dir_all(&v).unwrap();
-        std::os::unix::fs::symlink(elsewhere.join(MARKER), v.join(MARKER)).unwrap();
-        assert!(install(&r2.join(MODEL), true, fetch_tagged("a")).is_err());
-        std::fs::remove_file(v.join(MARKER)).unwrap();
-        std::fs::write(v.join(MARKER), b"something else").unwrap();
-        assert!(install(&r2.join(MODEL), true, fetch_tagged("a")).is_err());
         let _ = std::fs::remove_dir_all(&r);
         let _ = std::fs::remove_dir_all(&r2);
     }

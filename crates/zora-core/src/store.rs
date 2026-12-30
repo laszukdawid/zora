@@ -595,3 +595,25 @@ fn set_mode(path: &Path, mode: u32) {
 /// Windows: the store lives under `%LOCALAPPDATA%`, whose ACL already limits it to the user.
 #[cfg(windows)]
 fn set_mode(_path: &Path, _mode: u32) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flush_reports_a_failed_commit_and_keeps_the_batch() {
+        let dir = std::env::temp_dir().join(format!("zora-store-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("z.sqlite");
+        let mut s = Store::open(&path, false).unwrap();
+        s.db.busy_timeout(Duration::from_millis(50)).unwrap();
+        s.append(1, 1.0, 2.0, "kept", "speech", "unknown");
+        let blocker = rusqlite::Connection::open(&path).unwrap();
+        blocker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        assert!(s.flush().is_err());
+        blocker.execute_batch("COMMIT").unwrap();
+        assert!(s.flush().is_ok());
+        assert_eq!(s.segments_since(0.0).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
