@@ -2,8 +2,9 @@
 //!
 //! Works with any server implementing the OpenAI Audio Transcriptions API — local servers such as
 //! Voxtype (`http://127.0.0.1:8573/v1/audio/transcriptions`), whisper.cpp server, speaches, or
-//! hosted endpoints. Captures 16 kHz mono audio in memory, segments utterances via energy VAD with
-//! a short pre-roll, encodes WAV in memory, and sends it as `multipart/form-data`.
+//! hosted endpoints. Captures 16 kHz mono audio in memory, segments utterances via adaptive
+//! high-pass energy VAD with a short pre-roll, encodes WAV in memory, and sends it as
+//! `multipart/form-data`.
 
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -15,12 +16,33 @@ const FRAME_SAMPLES: usize = (RATE / 100) as usize; // 10 ms at 16 kHz (160 samp
 const PRE_ROLL_SAMPLES: usize = (RATE as usize * 6) / 10; // 600 ms pre-roll so soft starts aren't clipped
 const TRAIL_SAMPLES: usize = (RATE as usize * 35) / 100; // keep 350 ms after last voice for soft endings
 const MIN_VOICE_SAMPLES: u64 = (RATE as u64 * 2) / 10; // ignore < 200 ms pops/clicks
+const MIN_ACTIVE_FRAMES: u32 = 10; // require >= 100 ms of speech-band energy so spaced clicks don't trigger STT
 
 const DEFAULT_MODEL: &str = "whisper-1";
 const DEFAULT_ENDPOINT_SECS: f64 = 1.0;
 const DEFAULT_VAD_THRESHOLD: f32 = 0.008;
 /// Once an utterance is active, quieter syllables down to `vad_threshold * SUSTAIN_RATIO` keep it open.
 const VAD_SUSTAIN_RATIO: f32 = 0.5;
+/// First-order high-pass filter (~150 Hz at 16 kHz) applied only to VAD energy estimation so DC offset
+/// and low-frequency mains/HVAC/desk rumble don't hold utterances open; raw PCM is sent to STT unchanged.
+const VAD_HP_ALPHA: f32 = 0.9444;
+/// Rolling 30 ms (3 × 10 ms) RMS window so isolated 10 ms ambient spikes don't trigger or reset endpoint silence.
+const SMOOTH_FRAMES: usize = 3;
+/// Adaptive thresholds relative to the tracked ambient noise floor (~+10.9 dB trigger, ~+7.2 dB sustain).
+const NOISE_TRIGGER_MULT: f32 = 3.5;
+const NOISE_SUSTAIN_MULT: f32 = 2.3;
+/// Asymmetric EMA rates for idle ambient noise tracking (3:1 down:up tracks ~35th percentile; slow upward rise
+/// prevents a brief soft spoken lead-in from inflating the floor).
+const NOISE_ALPHA_DOWN: f32 = 0.015;
+const NOISE_ALPHA_UP: f32 = 0.005;
+/// Cap on adaptive noise floor (~-22 dBFS) so loud sustained audio never masks real speech.
+const MAX_ADAPTIVE_NOISE_FLOOR: f32 = 0.08;
+/// While an utterance is active, inspect 1.5 s windows for flat stationary noise (e.g. HVAC/fan kicking on)
+/// above the sustain threshold; two consistent stationary windows raise the floor so the utterance endpoints.
+const STATIONARY_WINDOW_FRAMES: usize = 150;
+const STATIONARY_SPREAD_MAX: f32 = 2.5;
+const STATIONARY_CONSISTENCY_MAX: f32 = 1.5;
+
 const DEFAULT_MAX_UTTERANCE_SECS: f64 = 30.0;
 const DEFAULT_TIMEOUT_SECS: f64 = 15.0;
 
@@ -149,11 +171,29 @@ pub struct OpenAiRecognizer {
     pre_roll: VecDeque<f32>,
     /// Start sample index of the active utterance, if voice has been detected.
     start: Option<u64>,
-    /// First and last sample index where RMS exceeded `vad_threshold` in the current utterance.
+    /// First and last sample index where VAD energy exceeded threshold in the current utterance.
     first_voice: u64,
     last_voice: u64,
+    /// Number of 10 ms frames exceeding VAD threshold in the current utterance.
+    active_frames: u32,
     /// Buffered 16 kHz mono samples for the active utterance.
     utterance: Vec<f32>,
+    /// High-pass filter state (VAD path only).
+    hp_initialized: bool,
+    hp_prev_x: f32,
+    hp_prev_y: f32,
+    /// Rolling 30 ms mean-square buffer for smoothed VAD energy.
+    msq_ring: [f32; SMOOTH_FRAMES],
+    msq_idx: usize,
+    msq_count: usize,
+    /// Adaptive estimate of ambient room noise (HP-filtered 30 ms RMS).
+    noise_floor: Option<f32>,
+    /// Current 1.5 s window of smoothed RMS values collected while an utterance is active.
+    active_window: Vec<f32>,
+    /// Median RMS of the immediately preceding stationary active window, if any.
+    prev_stationary_p50: Option<f32>,
+    /// Smoothed RMS values seen during the current utterance (for max-duration empty-transcript rescue).
+    utterance_rms: Vec<f32>,
 }
 
 impl OpenAiRecognizer {
@@ -173,15 +213,115 @@ impl OpenAiRecognizer {
             start: None,
             first_voice: 0,
             last_voice: 0,
+            active_frames: 0,
             utterance: Vec::new(),
+            hp_initialized: false,
+            hp_prev_x: 0.0,
+            hp_prev_y: 0.0,
+            msq_ring: [0.0; SMOOTH_FRAMES],
+            msq_idx: 0,
+            msq_count: 0,
+            noise_floor: None,
+            active_window: Vec::with_capacity(STATIONARY_WINDOW_FRAMES),
+            prev_stationary_p50: None,
+            utterance_rms: Vec::new(),
         })
     }
 
-    fn flush(&mut self) -> Option<Utterance> {
+    fn thresholds(&self) -> (f32, f32) {
+        let nf = self.noise_floor.unwrap_or(0.0);
+        let trigger = self.cfg.vad_threshold.max(nf * NOISE_TRIGGER_MULT);
+        let sustain = (self.cfg.vad_threshold * VAD_SUSTAIN_RATIO).max(nf * NOISE_SUSTAIN_MULT);
+        (trigger, sustain)
+    }
+
+    fn hp_frame_rms30(&mut self) -> f32 {
+        let mut sq = 0.0f32;
+        for &raw in &self.frame {
+            let x = if raw.is_finite() { raw } else { 0.0 };
+            let y = if !self.hp_initialized {
+                self.hp_initialized = true;
+                self.hp_prev_x = x;
+                self.hp_prev_y = 0.0;
+                0.0
+            } else {
+                let y = VAD_HP_ALPHA * (self.hp_prev_y + x - self.hp_prev_x);
+                self.hp_prev_x = x;
+                self.hp_prev_y = y;
+                y
+            };
+            sq += y * y;
+        }
+        self.msq_ring[self.msq_idx] = sq / FRAME_SAMPLES as f32;
+        self.msq_idx = (self.msq_idx + 1) % SMOOTH_FRAMES;
+        self.msq_count = (self.msq_count + 1).min(SMOOTH_FRAMES);
+        let mean_sq = self.msq_ring[..self.msq_count].iter().sum::<f32>() / self.msq_count as f32;
+        mean_sq.sqrt()
+    }
+
+    fn update_idle_noise_floor(&mut self, rms: f32) {
+        let clamped = rms.min(MAX_ADAPTIVE_NOISE_FLOOR);
+        match self.noise_floor {
+            None => self.noise_floor = Some(clamped),
+            Some(nf) => {
+                let alpha = if clamped < nf {
+                    NOISE_ALPHA_DOWN
+                } else {
+                    NOISE_ALPHA_UP
+                };
+                self.noise_floor =
+                    Some((nf + alpha * (clamped - nf)).min(MAX_ADAPTIVE_NOISE_FLOOR));
+            }
+        }
+    }
+
+    fn update_active_noise_floor(&mut self, rms: f32) {
+        // Always let the noise floor track downward if the room goes quieter mid-utterance.
+        if let Some(nf) = self.noise_floor
+            && rms < nf
+        {
+            self.noise_floor = Some(nf + NOISE_ALPHA_DOWN * (rms - nf));
+        }
+        self.active_window.push(rms);
+        if self.active_window.len() < STATIONARY_WINDOW_FRAMES {
+            return;
+        }
+        self.active_window.sort_by(|a, b| a.total_cmp(b));
+        let n = self.active_window.len();
+        let p15 = self.active_window[n * 15 / 100];
+        let p50 = self.active_window[n / 2];
+        let p85 = self.active_window[n * 85 / 100];
+        self.active_window.clear();
+
+        let nf = self.noise_floor.unwrap_or(0.0);
+        let stationary =
+            p15 > 0.0 && p85 <= p15 * STATIONARY_SPREAD_MAX && p50 <= MAX_ADAPTIVE_NOISE_FLOOR;
+        if stationary && p50 > nf {
+            if let Some(prev) = self.prev_stationary_p50
+                && p50 <= prev * STATIONARY_CONSISTENCY_MAX
+                && prev <= p50 * STATIONARY_CONSISTENCY_MAX
+            {
+                self.noise_floor = Some(nf.max(p50).min(MAX_ADAPTIVE_NOISE_FLOOR));
+                self.prev_stationary_p50 = None;
+            } else {
+                self.prev_stationary_p50 = Some(p50);
+            }
+        } else {
+            self.prev_stationary_p50 = None;
+        }
+    }
+
+    fn flush(&mut self, forced_max: bool) -> Option<Utterance> {
         let start = self.start.take()?;
         let samples = std::mem::take(&mut self.utterance);
+        let active_frames = self.active_frames;
+        self.active_frames = 0;
+        self.active_window.clear();
+        self.prev_stationary_p50 = None;
+        let mut utterance_rms = std::mem::take(&mut self.utterance_rms);
+
         let voice_span = self.last_voice.saturating_sub(self.first_voice);
-        if voice_span < MIN_VOICE_SAMPLES {
+        if voice_span < MIN_VOICE_SAMPLES || active_frames < MIN_ACTIVE_FRAMES {
             return None;
         }
         let end = self.last_voice.min(self.total);
@@ -194,7 +334,19 @@ impl OpenAiRecognizer {
         }
         match self.transcribe_samples(trimmed) {
             Ok(Some(text)) => Some(Utterance { text, start, end }),
-            Ok(None) => None,
+            Ok(None) => {
+                // Safety net: if a max-length chunk transcribed to zero words, lift the noise floor
+                // to its lower quantile so non-stationary room noise cannot loop forever.
+                if forced_max && !utterance_rms.is_empty() {
+                    utterance_rms.sort_by(|a, b| a.total_cmp(b));
+                    let p20 = utterance_rms[utterance_rms.len() / 5].min(MAX_ADAPTIVE_NOISE_FLOOR);
+                    let nf = self.noise_floor.unwrap_or(0.0);
+                    if p20 > nf {
+                        self.noise_floor = Some(p20);
+                    }
+                }
+                None
+            }
             Err(e) => {
                 eprintln!("zora-listen: openai transcribe error: {e}");
                 None
@@ -240,26 +392,35 @@ impl Recognizer for OpenAiRecognizer {
             self.frame.push(s);
             self.total += 1;
             if self.frame.len() == FRAME_SAMPLES {
-                let rms =
-                    (self.frame.iter().map(|x| x * x).sum::<f32>() / FRAME_SAMPLES as f32).sqrt();
+                let rms = self.hp_frame_rms30();
                 let frame_start = self.total - FRAME_SAMPLES as u64;
+                let (trigger, sustain) = self.thresholds();
                 let threshold = if self.start.is_some() {
-                    self.cfg.vad_threshold * VAD_SUSTAIN_RATIO
+                    sustain
                 } else {
-                    self.cfg.vad_threshold
+                    trigger
                 };
                 if rms >= threshold {
                     if self.start.is_none() {
                         let pre_len = self.pre_roll.len() as u64;
                         self.start = Some(frame_start.saturating_sub(pre_len));
                         self.first_voice = frame_start;
+                        self.active_frames = 0;
+                        self.active_window.clear();
+                        self.prev_stationary_p50 = None;
+                        self.utterance_rms.clear();
                         self.utterance.clear();
                         self.utterance.extend(self.pre_roll.drain(..));
                     }
                     self.last_voice = self.total;
+                    self.active_frames = self.active_frames.saturating_add(1);
+                } else if self.start.is_none() {
+                    self.update_idle_noise_floor(rms);
                 }
                 if self.start.is_some() {
                     self.utterance.extend_from_slice(&self.frame);
+                    self.utterance_rms.push(rms);
+                    self.update_active_noise_floor(rms);
                 } else {
                     self.pre_roll.extend(self.frame.iter().copied());
                     while self.pre_roll.len() > PRE_ROLL_SAMPLES {
@@ -278,16 +439,17 @@ impl Recognizer for OpenAiRecognizer {
     fn endpoint(&mut self) -> Option<Utterance> {
         self.start?;
         let silence = self.total.saturating_sub(self.last_voice);
-        if silence >= self.cfg.endpoint_samples
-            || self.utterance.len() >= self.cfg.max_utterance_samples
-        {
-            return self.flush();
+        if silence >= self.cfg.endpoint_samples {
+            return self.flush(false);
+        }
+        if self.utterance.len() >= self.cfg.max_utterance_samples {
+            return self.flush(true);
         }
         None
     }
 
     fn finish(&mut self) -> Option<Utterance> {
-        self.flush()
+        self.flush(false)
     }
 
     fn reset(&mut self) {
@@ -297,7 +459,18 @@ impl Recognizer for OpenAiRecognizer {
         self.start = None;
         self.first_voice = 0;
         self.last_voice = 0;
+        self.active_frames = 0;
         self.utterance.clear();
+        self.hp_initialized = false;
+        self.hp_prev_x = 0.0;
+        self.hp_prev_y = 0.0;
+        self.msq_ring = [0.0; SMOOTH_FRAMES];
+        self.msq_idx = 0;
+        self.msq_count = 0;
+        self.noise_floor = None;
+        self.active_window.clear();
+        self.prev_stationary_p50 = None;
+        self.utterance_rms.clear();
     }
 }
 
@@ -539,6 +712,182 @@ mod tests {
         assert!(
             dur_secs >= 1.6,
             "expected pre-roll + loud + soft tail (>= 1.6s), got {dur_secs:.2}s"
+        );
+        let _ = server.join().unwrap();
+    }
+
+    /// Deterministic pseudo-random stationary noise with target RMS (LCG in [-1, 1] scaled by sqrt(3)).
+    fn steady_noise(seconds: f64, target_rms: f32, seed: u64) -> Vec<f32> {
+        let n = (seconds * RATE as f64) as usize;
+        let mut state = seed;
+        let scale = target_rms * 3.0f32.sqrt();
+        (0..n)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let unit = ((state >> 32) as f32 / (u32::MAX as f32 / 2.0)) - 1.0;
+                unit * scale
+            })
+            .collect()
+    }
+
+    #[test]
+    fn elevated_ambient_noise_floor_does_not_lock_utterance_open() {
+        let (url, server) = spawn_mock_server(r#"{"text": "hey zora status"}"#);
+        let mut rec = OpenAiRecognizer::load(&json!({
+            "url": url,
+            "endpointSeconds": 1.0,
+        }))
+        .unwrap();
+
+        // Simulate a Blue Yeti-style elevated room floor (~0.005 broadband + 60 Hz hum) that used
+        // to exceed the fixed 0.004 sustain threshold and pin utterances to maxUtteranceSeconds.
+        let mut idle_ambient = steady_noise(3.0, 0.005, 42);
+        for (i, s) in idle_ambient.iter_mut().enumerate() {
+            *s += 0.004 * (2.0 * std::f32::consts::PI * 60.0 * i as f32 / RATE as f32).sin();
+        }
+        rec.accept(&idle_ambient);
+        assert!(
+            rec.start.is_none(),
+            "ambient room floor must not trigger speech"
+        );
+        assert!(rec.endpoint().is_none());
+
+        // Speak over the same ambient floor, then return to ambient room noise.
+        let speech_ambient = steady_noise(0.8, 0.005, 99);
+        let speech_tone = tone(0.8, 0.08);
+        let speech: Vec<f32> = speech_ambient
+            .iter()
+            .zip(speech_tone.iter())
+            .map(|(a, b)| a + b)
+            .collect();
+        rec.accept(&speech);
+        assert!(rec.start.is_some());
+
+        let tail_ambient = steady_noise(1.5, 0.005, 1337);
+        rec.accept(&tail_ambient);
+        let u = rec
+            .endpoint()
+            .expect("utterance must endpoint cleanly on ambient room floor");
+        assert_eq!(u.text, "hey zora status");
+        let dur_secs = (u.end - u.start) as f64 / RATE as f64;
+        assert!(
+            dur_secs < 3.0,
+            "expected short endpointed utterance, got {dur_secs:.2}s"
+        );
+
+        // Continued room noise after endpointing stays idle.
+        rec.accept(&steady_noise(4.0, 0.005, 777));
+        assert!(rec.start.is_none());
+        let _ = server.join().unwrap();
+    }
+
+    #[test]
+    fn dc_offset_and_low_frequency_hum_do_not_trigger_vad() {
+        let mut rec = OpenAiRecognizer::load(&json!({
+            "url": "http://127.0.0.1:1/v1/audio/transcriptions",
+            "endpointSeconds": 0.5,
+        }))
+        .unwrap();
+
+        let n = 2 * RATE as usize;
+        let hum: Vec<f32> = (0..n)
+            .map(|i| {
+                0.05 + 0.012 * (2.0 * std::f32::consts::PI * 60.0 * i as f32 / RATE as f32).sin()
+            })
+            .collect();
+        rec.accept(&hum);
+        assert!(rec.start.is_none());
+        assert!(rec.endpoint().is_none());
+    }
+
+    #[test]
+    fn mid_utterance_fan_noise_step_up_recovers_and_endpoints() {
+        let (url, server) = spawn_mock_server(r#"{"text": "hey zora run tests"}"#);
+        let mut rec = OpenAiRecognizer::load(&json!({
+            "url": url,
+            "endpointSeconds": 1.0,
+            "maxUtteranceSeconds": 30.0,
+        }))
+        .unwrap();
+
+        rec.accept(&silence(0.5));
+        rec.accept(&tone(0.6, 0.12));
+        assert!(rec.start.is_some());
+
+        // A steady HVAC/fan noise source (~0.018 RMS, above default 0.008 trigger & 0.004 sustain)
+        // kicks in right after speech finishes. Stationary active-window detection should raise
+        // the floor and endpoint well before the 30 s cap.
+        let mut got = None;
+        for step in 0..8 {
+            rec.accept(&steady_noise(1.0, 0.018, 500 + step));
+            if let Some(u) = rec.endpoint() {
+                got = Some(u);
+                break;
+            }
+        }
+        let u = got.expect("expected active floor rescue to endpoint before 30 s");
+        assert_eq!(u.text, "hey zora run tests");
+        assert!(
+            rec.noise_floor.is_some_and(|nf| nf >= 0.012),
+            "expected raised noise floor, got {:?}",
+            rec.noise_floor
+        );
+
+        // Steady fan noise afterwards stays idle.
+        rec.accept(&steady_noise(3.0, 0.018, 900));
+        assert!(rec.start.is_none());
+
+        // When the fan shuts off, noise_floor decays back down so soft speech works again.
+        rec.accept(&steady_noise(3.0, 0.002, 950));
+        assert!(
+            rec.noise_floor.is_some_and(|nf| nf < 0.004),
+            "expected noise_floor to decay when room quiets, got {:?}",
+            rec.noise_floor
+        );
+        let _ = server.join().unwrap();
+    }
+
+    #[test]
+    fn spaced_short_clicks_do_not_trigger_transcription() {
+        let mut rec = OpenAiRecognizer::load(&json!({
+            "url": "http://127.0.0.1:1/v1/audio/transcriptions",
+            "endpointSeconds": 0.5,
+        }))
+        .unwrap();
+
+        // Two 20 ms pops spaced 350 ms apart exceed MIN_VOICE_SAMPLES (200 ms) in span,
+        // but stay below MIN_ACTIVE_FRAMES so no HTTP call is attempted.
+        rec.accept(&silence(0.2));
+        rec.accept(&tone(0.02, 0.5));
+        rec.accept(&silence(0.35));
+        rec.accept(&tone(0.02, 0.5));
+        rec.accept(&silence(0.6));
+        assert!(rec.endpoint().is_none());
+    }
+
+    #[test]
+    fn forced_max_empty_transcript_lifts_noise_floor() {
+        let (url, server) = spawn_mock_server(r#"{"text": ""}"#);
+        let mut rec = OpenAiRecognizer::load(&json!({
+            "url": url,
+            "endpointSeconds": 1.0,
+            "maxUtteranceSeconds": 3.0,
+        }))
+        .unwrap();
+
+        // Alternating loud non-stationary noise (high spread so stationary rescue doesn't fire first)
+        // hits the 3 s cap and transcribes to empty text; flush should lift noise_floor to p20.
+        for step in 0..7 {
+            let amp = if step % 2 == 0 { 0.015 } else { 0.06 };
+            rec.accept(&steady_noise(0.5, amp, 200 + step));
+            let _ = rec.endpoint();
+        }
+        assert!(
+            rec.noise_floor.is_some_and(|nf| nf >= 0.012),
+            "expected empty max-length flush to raise noise_floor, got {:?}",
+            rec.noise_floor
         );
         let _ = server.join().unwrap();
     }
