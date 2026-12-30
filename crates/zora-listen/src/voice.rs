@@ -403,7 +403,8 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
 }
 
-/// Keeps the 100 ms frames within 20 dB of the 95th-percentile loudest frame (and above near-silence).
+/// Keeps voiced 100 ms frames above both the dynamic speech gate (-20 dB below peak) and any elevated
+/// ambient room noise floor, so quiet pauses and mic hum don't pollute 3 s speaker-verification windows.
 pub fn voiced(audio: &[f32]) -> Vec<f32> {
     let frame = (RATE as usize) / 10;
     if audio.len() < frame {
@@ -411,7 +412,7 @@ pub fn voiced(audio: &[f32]) -> Vec<f32> {
     }
     let frames: Vec<&[f32]> = audio.chunks_exact(frame).collect();
     let rms: Vec<f32> = frames.iter().map(|f| frame_rms(f)).collect();
-    let gate = voiced_gate(&rms);
+    let (_, gate) = voiced_loud_and_gate(&rms);
     let mut out = Vec::new();
     for (f, r) in frames.into_iter().zip(rms) {
         if r > gate {
@@ -429,15 +430,27 @@ pub fn frame_rms(frame: &[f32]) -> f32 {
     mean_sq.sqrt()
 }
 
-fn voiced_gate(rms: &[f32]) -> f32 {
+fn voiced_loud_and_gate(rms: &[f32]) -> (f32, f32) {
     if rms.is_empty() {
-        return 0.002;
+        return (0.0, 0.002);
     }
     let mut sorted = rms.to_vec();
     sorted.sort_by(|a, b| a.total_cmp(b));
-    let idx = (sorted.len() - 1).min(sorted.len() * 95 / 100);
-    let loud = sorted[idx];
-    (loud * 0.1).max(0.002)
+    let n = sorted.len();
+    // Skip up to 3 loudest frames (300 ms) so isolated clicks don't dominate, while still finding short
+    // speech inside long segments (where raw p95 would land in room noise when speech is < 5% of audio).
+    let loud_idx = n - 1 - (n / 20).min(3);
+    let loud = sorted[loud_idx];
+    // When at least ~10% of frames represent an ambient floor well below speech peak, set the gate safely
+    // above that ambient hum so room noise doesn't leak into 3 s verification windows.
+    let floor = sorted[n / 10];
+    let noise_gate = if floor < loud * 0.30 {
+        (floor * 2.0).min(loud * 0.35)
+    } else {
+        0.0
+    };
+    let gate = (loud * 0.1).max(noise_gate).max(0.002);
+    (loud, gate)
 }
 
 /// Exact voiced speech duration (in seconds) computed from collected 100 ms frame RMS values.
@@ -446,13 +459,10 @@ pub fn voiced_seconds_from_rms(rms: &[f32]) -> f64 {
     if rms.is_empty() {
         return 0.0;
     }
-    let mut sorted = rms.to_vec();
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    let loud = sorted[(sorted.len() - 1).min(sorted.len() * 95 / 100)];
+    let (loud, gate) = voiced_loud_and_gate(rms);
     if loud < 0.008 {
         return 0.0;
     }
-    let gate = (loud * 0.1).max(0.002);
     let kept = rms.iter().filter(|&&r| r > gate).count();
     kept as f64 * 0.1
 }
@@ -1675,6 +1685,47 @@ mod tests {
             .map(|f| frame_rms(f))
             .collect();
         assert!((voiced_seconds_from_rms(&rms) - 2.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn voiced_strips_elevated_ambient_noise_floor_around_soft_speech() {
+        // Condenser mic ambient floor (~0.0055 RMS) surrounding soft speech (~0.035 RMS):
+        // previously `0.035 * 0.1 = 0.0035 < 0.0055`, leaking all 4 s of room hum into 3 s windows.
+        let mut audio = tone(2.0, 0.0055 * 2.0f32.sqrt());
+        audio.extend(tone(2.0, 0.035 * 2.0f32.sqrt()));
+        audio.extend(tone(2.0, 0.0055 * 2.0f32.sqrt()));
+        let v = voiced(&audio);
+        let secs = v.len() as f64 / RATE as f64;
+        assert!(
+            (secs - 2.0).abs() < 0.15,
+            "expected only ~2.0 s of speech kept, got {secs:.2} s"
+        );
+    }
+
+    #[test]
+    fn voiced_finds_short_speech_inside_long_noisy_segment() {
+        // 1.5 s of speech inside 30 s of 0.005 RMS ambient room noise (< 5% speech):
+        // raw p95 used to land in room noise and keep all 30 s.
+        let mut audio = tone(14.0, 0.005 * 2.0f32.sqrt());
+        audio.extend(tone(1.5, 0.04 * 2.0f32.sqrt()));
+        audio.extend(tone(14.5, 0.005 * 2.0f32.sqrt()));
+        let v = voiced(&audio);
+        let secs = v.len() as f64 / RATE as f64;
+        assert!(
+            (secs - 1.5).abs() < 0.15,
+            "expected ~1.5 s of speech kept, got {secs:.2} s"
+        );
+    }
+
+    #[test]
+    fn voiced_keeps_continuous_speech_without_pauses() {
+        let speech = tone(3.0, 0.15);
+        let v = voiced(&speech);
+        let secs = v.len() as f64 / RATE as f64;
+        assert!(
+            (secs - 3.0).abs() < 0.05,
+            "continuous speech must not be dropped, got {secs:.2} s"
+        );
     }
 
     #[test]
